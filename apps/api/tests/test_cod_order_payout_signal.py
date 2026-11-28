@@ -82,8 +82,10 @@ async def test_a_payout_utr_makes_the_order_initiated_never_success(db_session):
     async with await _client(db_session, ADMIN) as client:
         data = await _kpis(client)
         k = data["kpis"]
-        assert (k["payment_success"]["count"], k["payment_initiated"]["count"]) == (0, 1)
-        assert k["payment_pending"]["count"] == 0
+        # No amount was reported, so the order's money is still Pending, not Initiated.
+        assert (k["payment_success"]["count"], k["payment_initiated"]["count"]) == (0, 0)
+        assert k["payment_pending"]["count"] == 1
+        assert k["payment_pending"]["amount"] == "1000.00"
         # The reconciliation status is untouched: no amount was reported.
         assert k["pending"]["count"] == 1 and k["short"]["count"] == 0
         assert k["remittance_received"]["count"] == 0
@@ -93,7 +95,7 @@ async def test_a_payout_utr_makes_the_order_initiated_never_success(db_session):
         rows = (
             await client.get(
                 f"{RECON}/cod/records",
-                params={**PARAMS, "kpi": "payment_initiated", "page_size": 50},
+                params={**PARAMS, "kpi": "payment_pending", "page_size": 50},
             )
         ).json()
     assert rows["meta"]["total_items"] == 1
@@ -108,7 +110,7 @@ async def test_remittance_date_alone_counts_as_reported(db_session):
     await _sync(db_session, docs_order_body(remittance_date="2026-11-20"))
     async with await _client(db_session, ADMIN) as client:
         k = (await _kpis(client))["kpis"]
-    assert k["payment_initiated"]["count"] == 1 and k["payment_pending"]["count"] == 0
+    assert k["payment_initiated"]["count"] == 0 and k["payment_pending"]["count"] == 1
 
 
 async def test_status_text_alone_is_not_used_because_its_values_are_undocumented(db_session):
@@ -182,7 +184,8 @@ async def test_success_initiated_pending_partition_the_delivered_orders(db_sessi
             n: k[n]["count"] for n in ("payment_success", "payment_initiated", "payment_pending")
         }
         assert sum(counts.values()) == total == 3
-        assert counts == {"payment_success": 0, "payment_initiated": 1, "payment_pending": 2}
+        # A payout reference with no amount is no money moved: all 3 stay Pending.
+        assert counts == {"payment_success": 0, "payment_initiated": 0, "payment_pending": 3}
         seen: set[str] = set()
         for kpi, expected in counts.items():
             body = (
@@ -204,4 +207,4 @@ async def test_a_date_in_a_common_format_is_not_lost(db_session, stamp):
     await _sync(db_session, docs_order_body(remittance_date=stamp))
     async with await _client(db_session, ADMIN) as client:
         k = (await _kpis(client))["kpis"]
-    assert k["payment_initiated"]["count"] == 1 and k["payment_pending"]["count"] == 0
+    assert k["payment_initiated"]["count"] == 0 and k["payment_pending"]["count"] == 1

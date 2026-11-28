@@ -264,8 +264,10 @@ async def test_processed_is_initiated_never_success_without_bank_confirmation(db
         before = await _kpis(client)
         assert _amt(before, "payment_initiated") == D("1000")
         assert _amt(before, "payment_success") == D("0")  # processed alone is NOT success
+        # Failed money never reached the bank, so it is still Pending; the Failed card is
+        # the informational subset of Pending on failed payouts (not added again).
         assert _amt(before, "payment_failed") == D("400")
-        assert _amt(before, "payment_pending") == D("900")  # pending 600 + unreported 300
+        assert _amt(before, "payment_pending") == D("1300")  # pending 600 + failed 400 + none 300
 
         credit = await _credit(db_session, "1000", "NEFT AWB-T1", "t1")
         line = await _line(db_session, "AWB-T1", "1000")
@@ -273,7 +275,7 @@ async def test_processed_is_initiated_never_success_without_bank_confirmation(db
         after = await _kpis(client)
         assert _amt(after, "payment_success") == D("1000")
         assert _amt(after, "payment_initiated") == D("0")
-        assert _amt(after, "payment_pending") == D("900")
+        assert _amt(after, "payment_pending") == D("1300")
 
 
 # ---------------------------------- scheduled task and manual sync are one path

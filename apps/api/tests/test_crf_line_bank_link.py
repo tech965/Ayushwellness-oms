@@ -170,12 +170,16 @@ async def test_partial_credits_and_multiple_crf_entries_per_awb(db_session):
         assert (await _link(client, first, c1, "400")).status_code >= 400
         assert (await _link(client, first, c1, "400", confirm=True)).status_code == 201
         mid = await _kpis(client)
-        # Only 400 of 1000 bank-confirmed: not Success yet.
-        assert _amt(mid, "payment_success") == D("0")
-        assert _amt(mid, "payment_initiated") == D("1000")
+        # 400 of the 1000 processed is bank-confirmed: exactly that 400 is Success,
+        # the other processed 600 stays Initiated, and nothing is left Pending.
+        assert _amt(mid, "payment_success") == D("400")
+        assert _amt(mid, "payment_initiated") == D("600")
+        assert _amt(mid, "payment_pending") == D("0")
 
         assert (await _link(client, second, c2, "600")).status_code == 201
-        assert _amt(await _kpis(client), "payment_success") == D("1000")
+        final = await _kpis(client)
+        assert _amt(final, "payment_success") == D("1000")
+        assert _amt(final, "payment_initiated") == D("0")
 
     refs = {
         (await db_session.get(CodRemittanceLine, ln.id)).remittance_reference
@@ -192,8 +196,10 @@ async def test_partial_bank_credit_for_one_line_stays_initiated(db_session):
     async with _client(db_session, await _admin(db_session)) as client:
         assert (await _link(client, line, credit, "300")).status_code == 201
         kpis = await _kpis(client)
-        assert _amt(kpis, "payment_success") == D("0")
-        assert _amt(kpis, "payment_initiated") == D("1000")
+        # Only the 300 actually received is Success; the other 700 stays Initiated.
+        assert _amt(kpis, "payment_success") == D("300")
+        assert _amt(kpis, "payment_initiated") == D("700")
+        assert _amt(kpis, "payment_pending") == D("0")
 
 
 async def test_duplicate_and_over_allocation_are_rejected(db_session):

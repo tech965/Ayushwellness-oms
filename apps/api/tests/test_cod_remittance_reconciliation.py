@@ -205,16 +205,18 @@ async def test_payment_status_kpis_group_statuses_and_total_cod_orders_is_wider(
     # matched=[C1]; partially_reconciled=[C2,C6]; short=[C3]; excess=[C4]; pending=[C5].
     assert k["payment_success"]["count"] == 1
     assert Decimal(k["payment_success"]["amount"]) == Decimal("1000.00")
+    # Initiated = the courier-processed money NOT yet bank-confirmed (not the order totals):
+    # C2 + C6 + the short C3 (600) + the excess C4 (1200) = 3,800.
     assert k["payment_initiated"]["count"] == 4  # 2 partially_reconciled + short + excess
-    assert Decimal(k["payment_initiated"]["amount"]) == Decimal("4000.00")
-    assert k["payment_pending"]["count"] == 1
-    assert Decimal(k["payment_pending"]["amount"]) == Decimal("1000.00")
-    success_initiated_pending = (
-        k["payment_success"]["count"]
-        + k["payment_initiated"]["count"]
-        + k["payment_pending"]["count"]
-    )
-    assert success_initiated_pending == k["delivered_orders"]["count"] == 6
+    assert Decimal(k["payment_initiated"]["amount"]) == Decimal("3800.00")
+    # Pending = expected - initiated - success: C5's full 1,000 plus the short C3's unpaid 400.
+    assert k["payment_pending"]["count"] == 2
+    assert Decimal(k["payment_pending"]["amount"]) == Decimal("1400.00")
+    # Money identity: everything the courier remitted is either bank-confirmed or not.
+    assert Decimal(k["payment_success"]["amount"]) + Decimal(
+        k["payment_initiated"]["amount"]
+    ) == Decimal(k["remittance_received"]["amount"])
+    assert k["delivered_orders"]["count"] == 6
     # total_cod_orders = the 6 delivered COD orders + the 1 in-transit COD order
     # ("TRN") -- wider than every delivered-only figure, including this module's
     # own "COD Delivered Orders" card.
@@ -263,9 +265,10 @@ async def test_payment_status_drilldowns_match_their_counts_with_no_overlap(db_s
         for kpi in ("payment_success", "payment_initiated", "payment_pending"):
             rows, total = await _records(client, kpi=kpi)
             assert total == k[kpi]["count"] == len(rows), kpi
-            ids = {r["order_id"] for r in rows}
-            assert not (ids & seen), f"{kpi} overlaps a previous bucket"
-            seen |= ids
+            seen |= {r["order_id"] for r in rows}
+        # An order can be in two cards (a part-paid order has an Initiated AND a Pending
+        # amount) but every delivered order is in at least one, and Success is a subset
+        # only of orders that have bank-confirmed money.
         assert len(seen) == k["delivered_orders"]["count"]
 
 
@@ -398,9 +401,10 @@ async def test_hover_text_alone_is_initiated_never_success_or_pending(db_session
         assert Decimal(rows[0]["remittance_amount"]) == 0
         s = await _summary(client)
     k = s["kpis"]
-    assert k["payment_initiated"]["count"] == 1
+    # Presence of a hover text is no amount: the 1,000 stays Pending, never Initiated.
+    assert k["payment_initiated"]["count"] == 0
     assert k["payment_success"]["count"] == 0
-    assert k["payment_pending"]["count"] == 0
+    assert k["payment_pending"]["count"] == 1
 
 
 async def test_empty_hover_text_and_garbage_payload_stay_pending_without_crashing(db_session):
