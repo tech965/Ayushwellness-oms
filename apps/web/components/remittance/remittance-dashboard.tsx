@@ -417,15 +417,15 @@ const CRF_STATUS_META: Record<
     accent: "green",
   },
   initiated: {
-    label: "Initiated COD Amount",
+    label: "Raw CRF Initiated Amount",
     kpiKey: "crf_initiated_amount",
-    description: "Sum of Shiprocket CRF records reported \"initiated\" -- a transfer the courier says is in progress, not yet completed.",
+    description: "Raw courier CRF-feed figure: Shiprocket CRF records reported \"initiated\" (a transfer the courier says is in progress). Not the authoritative order-level Payment Initiated total above.",
     accent: "amber",
   },
   pending: {
-    label: "Pending COD Amount",
+    label: "Raw CRF Pending Amount",
     kpiKey: "crf_pending_amount",
-    description: "Sum of Shiprocket CRF records reported \"pending\" -- a real, courier-reported \"not yet\", distinct from no CRF data having been synced at all.",
+    description: "Raw courier CRF-feed figure: Shiprocket CRF records reported \"pending\" (a courier-reported \"not yet\"). Not the authoritative order-level Payment Pending total above.",
     accent: "red",
   },
 }
