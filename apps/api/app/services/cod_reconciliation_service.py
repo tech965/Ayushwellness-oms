@@ -17,6 +17,7 @@ verified" (a human matched it to a bank credit).
 from __future__ import annotations
 
 import hashlib
+import json
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -55,6 +56,14 @@ ZERO = Decimal("0")
 MAX_EXPORT_ROWS = 10_000
 SYNC_MAX_PAGES = 50
 TRACKING_URL = "https://shiprocket.co/tracking/{awb}"
+
+
+def _crf_minimal(raw: dict) -> dict:
+    """What is persisted of one Shiprocket CRF entry: ONLY the three fields the
+    confirmed contract documents (`awb`, `amount`, `status`), never the full
+    external payload. These are also the only keys the reconciliation reads
+    back from the stored JSON."""
+    return {k: raw[k] for k in ("awb", "amount", "status") if k in raw}
 
 
 def _cod_entry_dedupe_key(*, crf_id: str | None, awb: str, amount: Decimal, status: str) -> str:
@@ -262,8 +271,17 @@ class CodReconciliationService:
         created = updated = skipped = seen = 0
         lines_created = lines_updated = lines_matched = lines_unmatched = 0
         page = 1
+        previous_page: tuple | None = None
         while page <= SYNC_MAX_PAGES:
             records, has_more = await adapter.fetch_cod_remittances(page=page)
+            fingerprint = tuple(json.dumps(r, sort_keys=True, default=str) for r in records)
+            if records and fingerprint == previous_page:
+                # The API returned the identical page again (e.g. it ignored
+                # the page parameter): stop instead of re-reading it up to the
+                # page cap. Everything seen so far is already stored.
+                logger.warning("cod_remittance_sync_repeated_page", page=page)
+                break
+            previous_page = fingerprint
             seen += len(records)
             for raw in records:
                 values = normalize_cod_remittance(raw)
@@ -292,7 +310,7 @@ class CodReconciliationService:
                             remittance_amount=amount,
                             remittance_date=values.get("settlement_date"),
                             dedupe_key=dedupe_key,
-                            raw_row=raw,
+                            raw_row=_crf_minimal(raw),
                         )
                         self.session.add(line)
                         lines_created += 1
@@ -302,7 +320,7 @@ class CodReconciliationService:
                         line.remittance_reference = (
                             values.get("remittance_reference") or line.remittance_reference
                         )
-                        line.raw_row = raw
+                        line.raw_row = _crf_minimal(raw)
                         lines_updated += 1
                     await self.session.flush()
                     if line.matched_order_id is None:
@@ -332,7 +350,9 @@ class CodReconciliationService:
                 ).scalar_one_or_none()
                 if existing is None:
                     self.session.add(
-                        CodRemittance(**values, synced_at=now, raw_external_payload=raw)
+                        CodRemittance(
+                            **values, synced_at=now, raw_external_payload=_crf_minimal(raw)
+                        )
                     )
                     created += 1
                 else:
@@ -358,12 +378,17 @@ class CodReconciliationService:
                             setattr(existing, key, value)
                     existing.synced_at = now
                     if not downgrade_to_pending:
-                        existing.raw_external_payload = raw
+                        existing.raw_external_payload = _crf_minimal(raw)
                     updated += 1
                 await self.session.flush()
+            # Per-page commit: every write above is an idempotent upsert, so a
+            # failure on a later page must not discard the pages already read.
+            await self.session.commit()
             if not has_more:
                 break
             page += 1
+        else:
+            logger.warning("cod_remittance_sync_page_cap_reached", max_pages=SYNC_MAX_PAGES)
         await self.session.commit()
         if seen and created + updated + lines_created + lines_updated == 0:
             raise ValidationError(
