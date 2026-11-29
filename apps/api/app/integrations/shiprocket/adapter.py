@@ -18,7 +18,7 @@ from app.core.logging import get_logger
 from app.integrations.base import FetchPage, HealthCheckResult, IntegrationAdapter
 from app.integrations.shiprocket.client import ShiprocketClient
 from app.integrations.shiprocket.config import ShiprocketConfig
-from app.integrations.shiprocket.errors import ShiprocketApiError
+from app.integrations.shiprocket.errors import ShiprocketApiError, _safe_shape
 from app.integrations.shiprocket.normalizer import (
     NDR_NORMALIZER,
     ORDER_PUSH_NORMALIZER,
@@ -489,12 +489,26 @@ class ShiprocketAdapter(IntegrationAdapter):
                     **exc.details,
                 },
             ) from exc
+        # The response SHAPE is not independently verified (only the record
+        # fields awb/amount/status are). Accept a bare list, or a list at the
+        # top level / under `data`; anything else is NOT silently treated as
+        # "no records" -- that would make a changed or error response look
+        # like a successful empty sync. Key names/types only are reported.
         body = data.get("data", data) if isinstance(data, dict) else data
         if isinstance(body, dict):
-            body = next((v for v in body.values() if isinstance(v, list)), [])
-        records = [r for r in body if isinstance(r, dict)] if isinstance(body, list) else []
-        meta = data.get("meta", {}).get("pagination", {}) if isinstance(data, dict) else {}
-        total_pages = meta.get("total_pages") if isinstance(meta, dict) else None
+            body = next((v for v in body.values() if isinstance(v, list)), None)
+        if not isinstance(body, list) or any(not isinstance(r, dict) for r in body):
+            raise IntegrationError(
+                "Shiprocket COD remittance response has an unexpected format.",
+                details={
+                    "error_type": "unexpected_response_shape",
+                    "response_shape": _safe_shape(data),
+                },
+            )
+        records = body
+        meta = data.get("meta") if isinstance(data, dict) else None
+        pagination = meta.get("pagination") if isinstance(meta, dict) else None
+        total_pages = pagination.get("total_pages") if isinstance(pagination, dict) else None
         has_more = bool(records) and (
             page < total_pages if total_pages else len(records) >= effective_limit
         )

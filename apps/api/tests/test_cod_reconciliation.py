@@ -540,9 +540,12 @@ async def test_crf_initiated_counts_as_payment_initiated_not_success(
 
     dash = CodRemittanceReconciliationService(db_session)
     s = await dash.summary(Filters())
-    assert s["kpis"]["payment_initiated"]["count"] == 1
+    # A legacy "initiated" entry carries no amount: nothing is processed money, so the
+    # order's expected 500 stays Pending (never Success, and no Initiated amount invented).
+    assert s["kpis"]["payment_initiated"]["count"] == 0
     assert s["kpis"]["payment_success"]["count"] == 0
-    assert s["kpis"]["payment_pending"]["count"] == 0
+    assert s["kpis"]["payment_pending"]["count"] == 1
+    assert s["kpis"]["payment_pending"]["amount"] == Decimal("500.00")
 
 
 async def test_crf_pending_is_real_data_not_no_data(db_session: AsyncSession) -> None:
@@ -605,7 +608,10 @@ async def test_crf_failed_counts_as_payment_failed_never_pending_or_success(
     dash = CodRemittanceReconciliationService(db_session)
     s = await dash.summary(Filters())
     assert s["kpis"]["payment_failed"]["count"] == 1
-    assert s["kpis"]["payment_pending"]["count"] == 0
+    # Failed money has not reached the bank, so it is still outstanding in Pending; the
+    # Failed card is the informational subset of Pending that sits on failed payouts.
+    assert s["kpis"]["payment_pending"]["count"] == 1
+    assert s["kpis"]["payment_pending"]["amount"] == s["kpis"]["payment_failed"]["amount"]
     assert s["kpis"]["payment_success"]["count"] == 0
     assert s["kpis"]["payment_initiated"]["count"] == 0
 
@@ -619,12 +625,8 @@ async def test_crf_failed_is_never_downgraded_back_to_pending(db_session: AsyncS
     await _order(
         db_session, "C1", PaymentType.COD, "500", fulfillment=FulfillmentStatus.FULFILLED, awb="A1"
     )
-    await sync.sync_remittances(
-        _FakeAdapter([[{"awb": "A1", "amount": 500, "status": "failed"}]])
-    )
-    await sync.sync_remittances(
-        _FakeAdapter([[{"awb": "A1", "amount": 500, "status": "pending"}]])
-    )
+    await sync.sync_remittances(_FakeAdapter([[{"awb": "A1", "amount": 500, "status": "failed"}]]))
+    await sync.sync_remittances(_FakeAdapter([[{"awb": "A1", "amount": 500, "status": "pending"}]]))
 
     existing = (
         await db_session.execute(select(CodRemittance).where(CodRemittance.awb == "A1"))

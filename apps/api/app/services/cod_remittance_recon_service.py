@@ -163,34 +163,40 @@ COD_STATUSES = ("pending", "partially_reconciled", "matched", "short", "excess")
 PAYMENT_INITIATED_STATUSES = ("partially_reconciled", "short", "excess")
 
 
+# The three payment amounts are computed ONCE per delivered order in `_records`
+# and every card, drill-down selector and drill-down measure reads those same
+# fields, so a card always equals the sum of the records behind it:
+#   success_amount   = bank-confirmed money allocated to the order's CRF lines
+#                      (never more than was remitted; never an adjustment)
+#   initiated_amount = processed CRF remittance NOT yet bank-confirmed
+#                      = remitted - success_amount
+#   pending_amount   = expected - initiated - success, never below zero. Failed
+#                      payouts and orders showing only a payout reference/date (no
+#                      amount) are therefore still Pending: money that has not been
+#                      remitted or bank-confirmed is outstanding. Adjustments change
+#                      none of the three; they have their own card.
+# The Failed card is INFORMATIONAL: it shows how much of Pending sits on orders with a
+# failed payout (a subset of Pending, never added to it). Initiated, Success and
+# Pending amounts never overlap; an order can still appear in several cards, each
+# time with different money (a part-paid order has Initiated and Pending amounts).
 def _is_payment_success(r: dict) -> bool:
-    """Only bank-confirmed reconciliation. `matched` also covers an order settled
-    purely by a manual adjustment (no courier remittance, no bank credit); that is
-    a write-off, not a payment, so it needs actual bank-confirmed money behind it."""
-    return r["status"] == "matched" and r["amount_received"] > 0
+    return r["success_amount"] > 0
 
 
 def _is_payment_initiated(r: dict) -> bool:
-    return r["status"] in PAYMENT_INITIATED_STATUSES or bool(r.get("payout_reported"))
+    return r["initiated_amount"] > 0
 
 
 def _is_payment_failed(r: dict) -> bool:
-    """A confirmed Shiprocket `"failed"` CRF entry for this order's AWB.
-    Checked before Payment Pending so a failure is never silently counted
-    as "no data yet" -- see `payout_failed` in `_records()`."""
+    """A confirmed Shiprocket `"failed"` CRF entry for this order's AWB, whether or
+    not processed lines also exist for it. Informational: the money is already in
+    Pending (see the block above); this makes the failure visible, never hidden."""
     return bool(r.get("payout_failed"))
 
 
 def _is_payment_pending(r: dict) -> bool:
-    """Everything that is neither Success, Initiated, nor Failed, so the
-    four always partition the delivered orders: no courier remittance or
-    payout reported (including an adjustment-only `matched` order with no
-    bank-confirmed money), and no confirmed failure either."""
-    return (
-        not _is_payment_success(r)
-        and not _is_payment_initiated(r)
-        and not _is_payment_failed(r)
-    )
+    """Money still outstanding on the order (see the block above)."""
+    return r["pending_amount"] > 0
 
 
 # KPI / percentage drill selector -> predicate over a record.
@@ -220,18 +226,18 @@ MEASURES = {
     "pending": ("Pending COD", lambda r: r["expected_amount"] + r["adjustment_amount"]),
     "short": ("Short amount", lambda r: -r["difference"]),
     "excess": ("Excess amount", lambda r: r["difference"]),
-    "payment_success": ("Payment success (bank-confirmed COD)", lambda r: r["expected_amount"]),
+    "payment_success": ("Payment success (bank-confirmed COD)", lambda r: r["success_amount"]),
     "payment_initiated": (
-        "Payment initiated (reported, not yet bank-confirmed)",
-        lambda r: r["expected_amount"],
+        "Payment initiated (processed by the courier, not yet bank-confirmed)",
+        lambda r: r["initiated_amount"],
     ),
     "payment_failed": (
-        "Payment failed (Shiprocket reported the payout attempt failed)",
-        lambda r: r["expected_amount"],
+        "Payment failed (outstanding on orders where Shiprocket reported a failed payout)",
+        lambda r: r["pending_amount"],
     ),
     "payment_pending": (
-        "Payment pending (no remittance reported yet)",
-        lambda r: r["expected_amount"],
+        "Payment pending (expected minus initiated and success)",
+        lambda r: r["pending_amount"],
     ),
     **BANK_MEASURES,
 }
@@ -792,7 +798,21 @@ class CodRemittanceReconciliationService:
                     remitted_on = rem.settlement_date
                     if rem.remittance_reference:
                         references.append(rem.remittance_reference)
+            if lines and shipment is not None and shipment.awb in api:
+                # Processed lines exist for this AWB, but a FAILED entry for it must
+                # not be hidden by them: flag it (the processed money still counts).
+                failed_row = api[shipment.awb]
+                failed_status = (failed_row.remittance_status or "").strip().lower()
+                payload_status = str((failed_row.raw_external_payload or {}).get("status", ""))
+                if "failed" in (failed_status, payload_status.strip().lower()):
+                    payout_failed = True
             status = cod_status(expected, remitted, adj, confirmed, covered)
+            success_amount = max(min(confirmed, remitted), ZERO)
+            initiated_amount = max(remitted - success_amount, ZERO)
+            # Failed payouts and payout-reference-only orders carry no processed or
+            # bank-confirmed money, so their expected amount stays Pending.
+            payout_reported = status == "pending" and payout_indicator
+            pending_amount = max(expected - remitted, ZERO)
             before = remitted - expected
             order_dt = delivery_date or order.order_datetime
             age_days = max((now - order_dt).days, 0)
@@ -812,6 +832,9 @@ class CodRemittanceReconciliationService:
                     "expected_amount": money(expected),
                     "remittance_amount": money(remitted),
                     "amount_received": money(confirmed),
+                    "success_amount": money(success_amount),
+                    "initiated_amount": money(initiated_amount),
+                    "pending_amount": money(pending_amount),
                     "adjustment_amount": money(adj),
                     "difference": money(remitted + adj - expected),
                     "difference_before_adjustments": money(before),
@@ -828,7 +851,7 @@ class CodRemittanceReconciliationService:
                     "status": status,
                     "status_label": STATUS_LABELS[status],
                     "source": source,
-                    "payout_reported": status == "pending" and payout_indicator,
+                    "payout_reported": payout_reported,
                     "payout_failed": payout_failed,
                     "age_days": age_days,
                     "line_count": len(lines),
@@ -1131,13 +1154,13 @@ class CodRemittanceReconciliationService:
         excess_amount = money(sum((r["difference"] for r in excess), ZERO))
         matched = by_status["matched"]
         initiated = [r for r in records if _is_payment_initiated(r)]
-        initiated_amount = money(sum((r["expected_amount"] for r in initiated), ZERO))
+        initiated_amount = money(sum((r["initiated_amount"] for r in initiated), ZERO))
         payment_failed = [r for r in records if _is_payment_failed(r)]
-        payment_failed_amount = money(sum((r["expected_amount"] for r in payment_failed), ZERO))
+        payment_failed_amount = money(sum((r["pending_amount"] for r in payment_failed), ZERO))
         payment_pending = [r for r in records if _is_payment_pending(r)]
-        payment_pending_amount = money(sum((r["expected_amount"] for r in payment_pending), ZERO))
+        payment_pending_amount = money(sum((r["pending_amount"] for r in payment_pending), ZERO))
         payment_success = [r for r in records if _is_payment_success(r)]
-        payment_success_amount = money(sum((r["expected_amount"] for r in payment_success), ZERO))
+        payment_success_amount = money(sum((r["success_amount"] for r in payment_success), ZERO))
         matched_amount = money(sum((r["expected_amount"] for r in matched), ZERO))
         total_cod_orders, total_cod_amount = await self._total_cod_orders(f)
         unmatched_lines = [u for u in unmatched if u["kind"] == "remittance_line"]

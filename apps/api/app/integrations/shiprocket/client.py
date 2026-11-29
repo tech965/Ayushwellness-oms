@@ -93,8 +93,16 @@ class ShiprocketClient:
             )
             raise error from exc
 
-        body = response.json()
-        token = body.get("token")
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise ShiprocketApiError(
+                "Shiprocket login returned a non-JSON response.",
+                error_type="invalid_response",
+                status_code=response.status_code,
+                details={"response_body_type": "non_json"},
+            ) from exc
+        token = body.get("token") if isinstance(body, dict) else None
         if not token:
             logger.warning(
                 "shiprocket_login_failed",
@@ -165,7 +173,21 @@ class ShiprocketClient:
                     headers={"Authorization": f"Bearer {token}"},
                 )
                 response.raise_for_status()
-                return response.json()
+                try:
+                    return response.json()
+                except ValueError as exc:
+                    # A 2xx that is not JSON (HTML error page, proxy page): a
+                    # classified, non-retryable error instead of a raw
+                    # JSONDecodeError escaping as an opaque 500.
+                    raise ShiprocketApiError(
+                        "Shiprocket returned a non-JSON response.",
+                        error_type="invalid_response",
+                        status_code=response.status_code,
+                        details={
+                            "response_body_type": "non_json",
+                            "response_body_length": len(response.text),
+                        },
+                    ) from exc
 
             except httpx.HTTPStatusError as exc:
                 error = classify_http_error(exc)
