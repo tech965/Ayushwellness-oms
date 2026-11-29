@@ -427,92 +427,125 @@ class ShiprocketAdapter(IntegrationAdapter):
         )
         return records, has_more
 
-    # CONFIRMED DIRECTLY BY SHIPROCKET SUPPORT (current, correct, in
-    # effect). This is an ABSOLUTE URL, not a path relative to
-    # `api_base_url`: the host is `api.shiprocket.in` (NOT `apiv2.
-    # shiprocket.in`, which every other Shiprocket call in this codebase
-    # correctly uses), and the method is POST with a JSON body, not a GET
-    # with query params. `ShiprocketClient.request()` uses an
-    # `http(s)://`-prefixed path as-is instead of joining it onto
-    # `api_base_url`, specifically so this one call can use a different
-    # host/base without changing anything for any other integration.
-    #
-    # Two earlier attempts, in order, both turned out to be wrong:
-    #   1. `GET https://apiv2.shiprocket.in/v1/account/details/remittance`
-    #      -- wrong endpoint entirely, 500'd on every real sync call.
-    #   2. `GET https://apiv2.shiprocket.in/v1/cod/remittance` -- right
-    #      path, wrong base (joined onto the shared `/v1/external` base,
-    #      producing `.../v1/external/cod/remittance`), which 404'd.
+    # CONFIRMED BY SHIPROCKET SUPPORT: two GET endpoints, both authenticated with
+    # the Bearer token (`cod_remittance_read` scope) plus an `X-API-KEY` header,
+    # both paginated with `limit` / `offset`. They are absolute URLs on
+    # `api.shiprocket.in` -- not under the shared `/v1/external` base -- which
+    # `ShiprocketClient.request()` uses as-is.
+    #   * remittances:      `remittance_id`, `awb`, `order_id`, `cod_amount`, `status`
+    #   * settlement report: `remittance_id`, `awb`, `settlement_date`, `bank_amount`
+    # (The earlier `POST ... {"page","limit"}` form is superseded.)
     _COD_REMITTANCE_PATH = "https://api.shiprocket.in/v1/cod/remittance"
-    _COD_REMITTANCE_MAX_LIMIT = 100
+    _COD_SETTLEMENT_PATH = "https://api.shiprocket.in/v1/cod/settlement_report"
+    _COD_REMITTANCE_MAX_LIMIT = 500  # confirmed maximum for both endpoints
 
-    async def fetch_cod_remittances(
-        self, *, page: int = 1, limit: int = 100
+    async def _fetch_cod_page(
+        self, url: str, *, page: int, limit: int, what: str, paging: str = "offset"
     ) -> tuple[list[dict[str, Any]], bool]:
-        """One page of COD remittance records via the shared client/token
-        (same credentials as every other Shiprocket call). Returns
-        `(records, has_more)`.
-
-        Endpoint: `POST https://api.shiprocket.in/v1/cod/remittance`
-        (`_COD_REMITTANCE_PATH` -- an absolute URL, different host from
-        every other Shiprocket call, see its comment), with a JSON body
-        `{"page": page, "limit": limit}` -- confirmed by Shiprocket
-        Support, who also confirmed the maximum `limit` is 100 (clamped
-        here defensively via `_COD_REMITTANCE_MAX_LIMIT`, never sent
-        larger even if a caller passes one). The sync is NOT gated on any
-        env var: the legacy `SHIPROCKET_REMITTANCE_PATH` setting defaulted
-        to empty and, since the URL became a confirmed constant, silently
-        disabled the sync in every deployment that never set it. Whether
-        Shiprocket is usable at all is decided by the credentials check in
-        `get_adapter()` / `_get_client()`.
-
-        Response entries are confirmed to carry exactly `awb`, `amount`,
-        `status` (one of `pending` / `processed` / `failed`) -- no CRF id,
-        UTR, transaction date, or order id. `normalize_cod_remittance()`
-        in `remittance.py` correctly returns `None` for those absent
-        fields rather than inventing them; see that module's docstring.
-        """
-        effective_limit = min(limit, self._COD_REMITTANCE_MAX_LIMIT)
+        """`paging` is each endpoint's own documented request style: remittances
+        take `limit` + `offset`; the settlement report takes `page` + `limit` (and
+        answers with `page`, `total_pages`, `has_more`)."""
+        effective_limit = max(1, min(limit, self._COD_REMITTANCE_MAX_LIMIT))
+        page = max(page, 1)
+        if paging == "page":
+            query = {"page": page, "limit": effective_limit}
+        else:
+            query = {"limit": effective_limit, "offset": (page - 1) * effective_limit}
         client = self._get_client()
+        api_key = getattr(client, "api_key", None)
+        extra = {"headers": {"X-API-KEY": api_key}} if api_key else {}
         try:
             data = await client.request(
-                "POST",
-                self._COD_REMITTANCE_PATH,
-                json={"page": page, "limit": effective_limit},
+                "GET",
+                url,
+                params=query,
+                **extra,
             )
         except ShiprocketApiError as exc:
+            message = exc.message
+            if exc.status_code in (401, 403):
+                message = (
+                    f"Shiprocket refused the {what} request ({exc.status_code}). The API "
+                    "token needs the `cod_remittance_read` scope, and the X-API-KEY "
+                    "(SHIPROCKET_API_KEY) must be set if Shiprocket requires one."
+                )
             raise IntegrationError(
-                exc.message,
+                message,
                 details={
                     "error_type": exc.error_type,
                     "status_code": exc.status_code,
                     **exc.details,
                 },
             ) from exc
-        # The response SHAPE is not independently verified (only the record
-        # fields awb/amount/status are). Accept a bare list, or a list at the
-        # top level / under `data`; anything else is NOT silently treated as
-        # "no records" -- that would make a changed or error response look
-        # like a successful empty sync. Key names/types only are reported.
+        # The wrapper around the record list is not independently verified: a
+        # bare list, or a list at the top level / under `data`, is accepted.
+        # Anything else is NOT silently read as "no records" -- a changed or
+        # error response must not look like a successful empty sync.
         body = data.get("data", data) if isinstance(data, dict) else data
         if isinstance(body, dict):
             body = next((v for v in body.values() if isinstance(v, list)), None)
         if not isinstance(body, list) or any(not isinstance(r, dict) for r in body):
             raise IntegrationError(
-                "Shiprocket COD remittance response has an unexpected format.",
+                f"Shiprocket {what} response has an unexpected format.",
                 details={
                     "error_type": "unexpected_response_shape",
                     "response_shape": _safe_shape(data),
                 },
             )
-        records = body
-        meta = data.get("meta") if isinstance(data, dict) else None
-        pagination = meta.get("pagination") if isinstance(meta, dict) else None
-        total_pages = pagination.get("total_pages") if isinstance(pagination, dict) else None
-        has_more = bool(records) and (
-            page < total_pages if total_pages else len(records) >= effective_limit
+        if paging == "page" and isinstance(data, dict):
+            echoed = data.get("page")
+            if isinstance(echoed, int) and not isinstance(echoed, bool) and echoed != page:
+                # Answering with another page than asked for would make the walk repeat
+                # or skip records: refuse it instead of trusting the data.
+                raise IntegrationError(
+                    f"Shiprocket {what} returned page {echoed} for requested page {page}.",
+                    details={"error_type": "page_mismatch"},
+                )
+        if not body:
+            return body, False
+        # Pagination metadata (`has_more`, else `total_pages`) when the response
+        # carries it, at the top level or under `meta`/`meta.pagination`; with none,
+        # a full page means there may be more and a short page ends the walk.
+        holders: list[dict] = []
+        if isinstance(data, dict):
+            holders.append(data)
+            meta = data.get("meta")
+            if isinstance(meta, dict):
+                holders.append(meta)
+                if isinstance(meta.get("pagination"), dict):
+                    holders.append(meta["pagination"])
+        for h in holders:
+            if isinstance(h.get("has_more"), bool):
+                return body, h["has_more"]
+        for h in holders:
+            total_pages = h.get("total_pages")
+            if isinstance(total_pages, int) and not isinstance(total_pages, bool):
+                return body, max(page, 1) < total_pages
+        return body, len(body) >= effective_limit
+
+    async def fetch_cod_remittances(
+        self, *, page: int = 1, limit: int = 500
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """One page of `GET /v1/cod/remittance` (`limit`/`offset`; `page` is
+        1-based and converted to the offset). Returns `(records, has_more)`.
+        Not gated on any env var: whether Shiprocket is usable is decided by
+        the credentials check in `get_adapter()` / `_get_client()`.
+        """
+        return await self._fetch_cod_page(
+            self._COD_REMITTANCE_PATH, page=page, limit=limit, what="COD remittance"
         )
-        return records, has_more
+
+    async def fetch_cod_settlements(
+        self, *, page: int = 1, limit: int = 500
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """One page of `GET /v1/cod/settlement_report` (same paging)."""
+        return await self._fetch_cod_page(
+            self._COD_SETTLEMENT_PATH,
+            page=page,
+            limit=limit,
+            what="COD settlement report",
+            paging="page",
+        )
 
     async def fetch_incremental(
         self, entity_type: str, *, since: datetime, cursor: str | None = None, limit: int = 50

@@ -52,10 +52,14 @@ _REMITTED = (
     "remittance_amount",
     "amount_remitted",
     "remitted_cod_amount",
+    # `GET /v1/cod/remittance` returns the remittance's own amount as
+    # `cod_amount`. Last, so a record that also carries an explicit remitted
+    # amount (any older shape) keeps preferring that.
+    "cod_amount",
 )
 _STATUS = ("status", "remittance_status", "payment_status")
 _REFERENCE = ("utr", "utr_no", "remittance_utr", "remittance_id", "reference")
-_CRF_ID = ("crf_id",)
+_CRF_ID = ("remittance_id", "crf_id")
 _SETTLED = (
     "date",
     "remittance_date",
@@ -71,7 +75,13 @@ _SETTLED = (
 # must never be read as `pending` or `processed` anywhere downstream
 # (see `CodReconciliationService.sync_remittances` and
 # `CodRemittanceReconciliationService`'s `payment_failed` KPI).
-CRF_STATUSES = frozenset({"pending", "processed", "failed"})
+# `GET /v1/cod/remittance` statuses (Shiprocket Support): Initiated / PENDING /
+# SUCCESS / Failed, compared case-insensitively. `processed` is the previous
+# vocabulary, still read as SUCCESS so rows synced earlier keep their meaning.
+CRF_STATUSES = frozenset({"initiated", "pending", "success", "failed", "processed"})
+# Statuses that carry courier-initiated/completed money -> a CodRemittanceLine.
+# PENDING and Failed carry none and stay on the per-AWB summary row.
+CRF_MONEY_STATUSES = frozenset({"initiated", "success", "processed"})
 
 
 def _first(raw: dict[str, Any], keys: tuple[str, ...]) -> Any:
@@ -142,7 +152,7 @@ def normalize_cod_remittance(raw: dict[str, Any]) -> dict[str, Any] | None:
         "collected_amount": _money(_first(raw, _COLLECTED)),
         "collected_at": _dt(_first(raw, _COLLECTED_AT)),
         "remitted_amount": _money(_first(raw, _REMITTED)),
-        "remittance_status": str(status)[:64] if status is not None else None,
+        "remittance_status": str(status).strip().lower()[:64] if status is not None else None,
         "remittance_reference": str(reference)[:128] if reference is not None else None,
         "settlement_date": _dt(_first(raw, _SETTLED)),
         "crf_id": str(crf_id) if crf_id is not None else None,

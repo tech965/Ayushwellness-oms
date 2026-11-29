@@ -150,6 +150,13 @@ class SyncResult(BaseModel):
     created: int
     updated: int
     skipped: int
+    lines_created: int = 0
+    lines_updated: int = 0
+    settlements_matched: int = 0
+    settlements_unmatched: int = 0
+    settlements_mismatched: int = 0
+    settlements_reversals: int = 0
+    settlement_error: str | None = None
 
 
 @router.post("/sync", response_model=ApiResponse[SyncResult])
@@ -161,7 +168,7 @@ async def sync_cod_remittances(
     adapter = get_adapter(IntegrationCode.SHIPROCKET)
     if not isinstance(adapter, ShiprocketAdapter):
         raise IntegrationError("Shiprocket is not configured.")
-    result = await CodReconciliationService(session).sync_remittances(adapter)
+    result = await CodReconciliationService(session).sync_all(adapter, trigger="manual")
     return ApiResponse(data=SyncResult(**result), message="COD remittance sync complete.")
 
 

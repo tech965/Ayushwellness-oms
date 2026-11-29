@@ -52,6 +52,13 @@ export interface RemittanceDataCoverage {
   manual_bank_verifications: number
   last_upload_at: string | null
   last_api_sync_at: string | null
+  /** Shiprocket CRF lines with / without a settlement-report row (bank amount + date). */
+  crf_lines_with_settlement?: number
+  crf_lines_without_settlement?: number
+  /** Outcome of the last Shiprocket COD sync: success / partial / failed. */
+  last_sync_status?: "success" | "partial" | "failed" | null
+  last_sync_error?: string | null
+  last_sync_attempt_at?: string | null
   /** Payment Pending orders in the period, and how many were never read from Shiprocket. */
   pending_orders?: number
   pending_unchecked_orders?: number | null

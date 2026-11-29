@@ -56,7 +56,7 @@ class _FakeAdapter:
     def __init__(self, pages: list[list[dict]]) -> None:
         self.pages = pages
 
-    async def fetch_cod_remittances(self, *, page: int = 1, limit: int = 100):
+    async def fetch_cod_remittances(self, *, page: int = 1, limit: int = 500):
         records = self.pages[page - 1]
         return records, page < len(self.pages)
 
@@ -117,7 +117,7 @@ async def test_scheduled_task_syncs_without_legacy_remittance_path(
         def __init__(self) -> None:  # no client/credentials needed
             pass
 
-        async def fetch_cod_remittances(self, *, page: int = 1, limit: int = 100):
+        async def fetch_cod_remittances(self, *, page: int = 1, limit: int = 500):
             calls.append(page)
             return [{"awb": "AWB-T", "amount": 10, "status": "pending"}], False
 
@@ -142,16 +142,16 @@ async def test_end_to_end_sync_paginates_and_keeps_multiple_entries_per_awb(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Real adapter (stub HTTP client) -> service -> DB with the legacy flag
-    empty: two full 100-record pages then a short page are walked via
-    POST {"page", "limit": 100}; one AWB with two distinct `processed`
+    empty: two full 500-record pages then a short page are walked via
+    GET limit=500&offset; one AWB with two distinct `processed`
     entries yields two lines; pending/failed land on the summary row."""
     from app.core.config import settings
     from app.models.remittance_reconciliation import CodRemittanceLine
 
     monkeypatch.setattr(settings, "SHIPROCKET_REMITTANCE_PATH", "")
-    page1 = [{"awb": f"A{i}", "amount": 1, "status": "pending"} for i in range(99)]
+    page1 = [{"awb": f"A{i}", "amount": 1, "status": "pending"} for i in range(499)]
     page1.append({"awb": "MULTI", "amount": 100, "status": "processed"})
-    page2 = [{"awb": f"B{i}", "amount": 1, "status": "pending"} for i in range(99)]
+    page2 = [{"awb": f"B{i}", "amount": 1, "status": "pending"} for i in range(499)]
     page2.append({"awb": "MULTI", "amount": 250, "status": "processed"})
     page3 = [{"awb": "FAIL1", "amount": 75, "status": "failed"}]
 
@@ -160,9 +160,9 @@ async def test_end_to_end_sync_paginates_and_keeps_multiple_entries_per_awb(
             self.calls: list[tuple] = []
             self._pages = [{"data": page1}, {"data": page2}, {"data": page3}]
 
-        async def request(self, method, path, *, json=None, params=None):
-            self.calls.append((method, path, json))
-            return self._pages[json["page"] - 1]
+        async def request(self, method, path, *, json=None, params=None, headers=None):
+            self.calls.append((method, path, params))
+            return self._pages[params["offset"] // params["limit"]]
 
     client = _Client()
     result = await CodReconciliationService(db_session).sync_remittances(
@@ -170,7 +170,11 @@ async def test_end_to_end_sync_paginates_and_keeps_multiple_entries_per_awb(
     )
 
     assert client.calls == [
-        ("POST", "https://api.shiprocket.in/v1/cod/remittance", {"page": n, "limit": 100})
+        (
+            "GET",
+            "https://api.shiprocket.in/v1/cod/remittance",
+            {"limit": 500, "offset": (n - 1) * 500},
+        )
         for n in (1, 2, 3)
     ]
     assert result["lines_created"] == 2
@@ -181,7 +185,7 @@ async def test_end_to_end_sync_paginates_and_keeps_multiple_entries_per_awb(
         await db_session.execute(select(CodRemittance).where(CodRemittance.awb == "FAIL1"))
     ).scalar_one()
     assert failed.remittance_status == "failed" and failed.remitted_amount is None
-    assert (await db_session.execute(select(CodRemittance))).scalars().all().__len__() == 199
+    assert (await db_session.execute(select(CodRemittance))).scalars().all().__len__() == 999
 
 
 async def test_summary_splits_cod_prepaid_and_fulfilment(db_session: AsyncSession) -> None:
@@ -336,7 +340,7 @@ async def test_crf_success_record_creates_a_summed_remittance_line(
         .scalars()
         .all()
     )
-    assert {ln.dedupe_key for ln in lines} == {"shiprocket_crf:CRF-1", "shiprocket_crf:CRF-2"}
+    assert {ln.dedupe_key for ln in lines} == {"shiprocket_crf:CRF-1:A1", "shiprocket_crf:CRF-2:A1"}
     assert sum(ln.remittance_amount for ln in lines) == Decimal("1500")
     assert all(ln.matched_order_id is not None for ln in lines)
 
@@ -444,7 +448,10 @@ async def test_crf_partial_payouts_aggregate_across_separate_pages(
         .scalars()
         .all()
     )
-    assert {ln.dedupe_key for ln in lines} == {"shiprocket_crf:CRF-P1", "shiprocket_crf:CRF-P2"}
+    assert {ln.dedupe_key for ln in lines} == {
+        "shiprocket_crf:CRF-P1:A2",
+        "shiprocket_crf:CRF-P2:A2",
+    }
     assert sum(ln.remittance_amount for ln in lines) == Decimal("1500")
 
 
@@ -520,7 +527,6 @@ async def test_crf_initiated_counts_as_payment_initiated_not_success(
             [
                 [
                     {
-                        "crf_id": "CRF-3",
                         "awb": "A1",
                         "status": "initiated",
                         "utr": "UTR-INPROGRESS",
@@ -766,7 +772,7 @@ async def test_sync_propagates_an_integration_error_without_silently_swallowing_
     from app.core.exceptions import IntegrationError
 
     class _FailingAdapter:
-        async def fetch_cod_remittances(self, *, page: int = 1, limit: int = 100):
+        async def fetch_cod_remittances(self, *, page: int = 1, limit: int = 500):
             raise IntegrationError(
                 "Shiprocket API returned a server error (500).",
                 details={"error_type": "http_500", "status_code": 500},

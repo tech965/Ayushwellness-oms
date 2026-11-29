@@ -136,6 +136,8 @@ const COD_SUMMARY: RemittanceSummary = {
     total_cod_orders: { count: 7, amount: "7000.00" },
     payment_success: { count: 1, amount: "1000.00" },
     payment_initiated: { count: 4, amount: "4000.00" },
+    payment_in_transit: { count: 2, amount: "2000.00" },
+    payment_awaiting_settlement: { count: 3, amount: "3000.00" },
     payment_pending: { count: 1, amount: "1000.00" },
     crf_success_amount: { count: 2, amount: "1500.00" },
     crf_initiated_amount: { count: 1, amount: "300.00" },
@@ -311,7 +313,7 @@ describe("COD remittance dashboard", () => {
     const grid = screen.getByTestId("payment-status-kpi-grid")
     // Total COD Orders is not a button: it spans a wider population (every
     // COD order, not just delivered ones) than this page's drilldowns cover.
-    expect(within(grid).getAllByRole("button")).toHaveLength(4)
+    expect(within(grid).getAllByRole("button")).toHaveLength(6)
     expect(within(grid).getByText("Total COD Orders")).toBeInTheDocument()
     expect(within(grid).getByText("7")).toBeInTheDocument()
     expect(within(grid).getByText(/₹7,000\.00 total/)).toBeInTheDocument()
@@ -416,7 +418,28 @@ describe("COD remittance dashboard", () => {
     // The five cards are still the same five.
     expect(
       within(screen.getByTestId("payment-status-kpi-grid")).getAllByRole("button")
-    ).toHaveLength(4)
+    ).toHaveLength(6)
+  })
+
+  it("shows the Payment in Transit card and a failed-sync notice with the last good read", () => {
+    setup({
+      ...COD_SUMMARY,
+      data_coverage: {
+        ...COVERAGE,
+        last_sync_status: "failed",
+        last_sync_error: "Shiprocket refused the COD remittance request (403).",
+        last_api_sync_at: "2026-11-29T05:00:00Z",
+      },
+    })
+    renderWithProviders(<RemittanceDashboard module="cod" />)
+    const grid = screen.getByTestId("payment-status-kpi-grid")
+    expect(within(grid).getByRole("button", { name: /^Payment in Transit/ })).toHaveTextContent(
+      "2,000"
+    )
+    const notice = screen.getByTestId("payment-data-notice")
+    expect(notice).toHaveTextContent("The last Shiprocket COD sync failed")
+    expect(notice).toHaveTextContent("403")
+    expect(notice).toHaveTextContent("last successful read")
   })
 
   it("says bank data is missing when remittances are loaded but no bank evidence is", () => {

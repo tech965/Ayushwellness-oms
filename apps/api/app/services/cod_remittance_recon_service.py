@@ -46,6 +46,7 @@ from app.models.remittance_reconciliation import (
     BankCredit,
     BankCreditLink,
     CodRemittanceLine,
+    GatewaySyncState,
     ReconciliationAdjustment,
     SettlementFile,
 )
@@ -133,48 +134,64 @@ COD_STATUSES = ("pending", "partially_reconciled", "matched", "short", "excess")
 # establish "success" by themselves; the order keeps status "pending" and
 # every amount stays as it was -- only `payout_reported` flips to `True`.
 #
-# A second source supersedes the above when it applies: the CRF feed,
-# consumed by `CodReconciliationService.sync_remittances` via
-# `ShiprocketAdapter.fetch_cod_remittances` -- CONFIRMED DIRECTLY BY
-# SHIPROCKET SUPPORT as `POST https://api.shiprocket.in/v1/cod/remittance`
-# (two earlier attempts were wrong: `GET .../account/details/remittance`
-# 500'd; `GET .../v1/cod/remittance` joined onto the wrong base and 404'd).
-# Its `status` is a real, three-value enum (`pending` / `processed` /
-# `failed`), not a presence check:
-#   - `processed` entries are stored as `CodRemittanceLine` rows (summed
-#     per order, deduped by a `crf_id` if one is ever present, else a
-#     deterministic (awb, amount, status) fingerprint -- see
-#     `_cod_entry_dedupe_key`) and flow through the SAME `lines` branch
-#     above as an uploaded settlement report -- i.e. they become
-#     `remitted` evidence, so they still need a matched bank credit to
-#     reach Payment Success (`matched`); without one they land on
-#     `partially_reconciled`, i.e. Payment Initiated. This keeps the one
-#     hard rule in this module intact: Shiprocket's own word that money
-#     moved is never, by itself, "bank confirmed".
-#   - `pending` entries are stored on the `CodRemittance` summary row but
-#     deliberately do NOT set `payout_reported`: a real courier-reported
-#     "not yet" is still Payment Pending, just a *known* pending rather
-#     than *no data at all* (see `_data_coverage`'s
-#     `order_payout_references`, which does count it).
-#   - `failed` entries are stored the same way, with `remittance_status`
-#     preserved verbatim as `"failed"` -- drives the dedicated
-#     `payment_failed` bucket below, and is never downgraded back to
-#     `pending` by a later sync (see `sync_remittances`).
+# A second source supersedes the above when it applies: the Shiprocket feeds read by
+# `CodReconciliationService.sync_all` -- `GET /v1/cod/remittance` (remittance_id,
+# awb, order_id, cod_amount, status) and `GET /v1/cod/settlement_report`
+# (remittance_id, awb, settlement_date, bank_amount). Every remittance is one
+# `CodRemittanceLine` keyed by (remittance_id, awb) whose stored status
+# (initiated / pending / success / failed) is updated in place. Per order:
+#   - `initiated`: Payment Initiated (that status only).
+#   - `pending`:   Payment in Transit (that status only) -- no longer outstanding.
+#   - `success` WITH a settlement row: Payment Success = that row's net
+#     `bank_amount` (per AWB, already allocated and net of fees; reversals are
+#     negative rows). Never redistributed, never reduced again.
+#   - `success` WITHOUT a settlement row: "Success Awaiting Settlement" -- not
+#     Initiated, not Success. Only a person-verified bank credit linked to the
+#     line moves its part to Success; a line that has a settlement row ignores
+#     any manual link, so one credit is never counted twice.
+#   - `failed`: no money moved; the amount is simply left in Payment Pending.
+# The legacy `processed` status (old feed, no settlement concept) still means
+# courier-processed, bank-confirmed only through a linked credit.
+
+
+def _crf_line_status(line: CodRemittanceLine) -> str | None:
+    """Shiprocket status of a CRF line (initiated / pending / success / failed, or the
+    legacy `processed`); None for uploaded-report lines, which carry no such status."""
+    if line.partner_name != "Shiprocket (CRF)":
+        return None
+    status = str((line.raw_row or {}).get("status") or "").strip().lower()
+    return status if status in ("initiated", "pending", "success", "failed", "processed") else None
+
+
+def _settlement_bank_amount(line: CodRemittanceLine) -> Decimal | None:
+    """`bank_amount` from the Shiprocket settlement report, when it has been synced
+    onto this CRF line (see `CodReconciliationService.sync_settlements`)."""
+    raw = (line.raw_row or {}).get("bank_amount")
+    if raw in (None, ""):
+        return None
+    try:
+        return Decimal(str(raw))
+    except ArithmeticError:
+        return None
+
+
 PAYMENT_INITIATED_STATUSES = ("partially_reconciled", "short", "excess")
 
 
-# The three payment amounts are computed ONCE per delivered order in `_records`
-# and every card, drill-down selector and drill-down measure reads those same
-# fields, so a card always equals the sum of the records behind it:
-#   success_amount   = bank-confirmed money allocated to the order's CRF lines
-#                      (never more than was remitted; never an adjustment)
-#   initiated_amount = processed CRF remittance NOT yet bank-confirmed
-#                      = remitted - success_amount
-#   pending_amount   = expected - initiated - success, never below zero. Failed
-#                      payouts and orders showing only a payout reference/date (no
-#                      amount) are therefore still Pending: money that has not been
-#                      remitted or bank-confirmed is outstanding. Adjustments change
-#                      none of the three; they have their own card.
+# The payment amounts are computed ONCE per delivered order in `_records` and every
+# card, drill-down selector and drill-down measure reads those same fields, so a card
+# always equals the sum of the records behind it:
+#   success_amount   = net settlement `bank_amount` (per AWB, reversals netted), plus
+#                      any part a person verified against a bank credit for a SUCCESS
+#                      line with no settlement row. Never an adjustment.
+#   initiated_amount = Shiprocket `Initiated` remittances only (legacy `processed`
+#                      lines: remitted minus bank-confirmed).
+#   transit_amount   = Shiprocket `PENDING` remittances only.
+#   awaiting_settlement_amount = SUCCESS with no settlement and no verified credit.
+#   pending_amount   = expected - everything above that was remitted, never below
+#                      zero. FAILED payouts moved no money, so they stay in Pending
+#                      (as do orders with only a payout reference and no amount).
+#                      Adjustments change none of these; they have their own card.
 # The Failed card is INFORMATIONAL: it shows how much of Pending sits on orders with a
 # failed payout (a subset of Pending, never added to it). Initiated, Success and
 # Pending amounts never overlap; an order can still appear in several cards, each
@@ -185,6 +202,19 @@ def _is_payment_success(r: dict) -> bool:
 
 def _is_payment_initiated(r: dict) -> bool:
     return r["initiated_amount"] > 0
+
+
+def _is_payment_in_transit(r: dict) -> bool:
+    """Shiprocket status PENDING: paid out by the courier, on its way to the bank.
+    No longer outstanding COD, and not yet Initiated-and-unsettled either."""
+    return r["transit_amount"] > 0
+
+
+def _is_awaiting_settlement(r: dict) -> bool:
+    """Shiprocket SUCCESS payouts with no settlement-report match (and no person-verified
+    bank credit): money the courier says it paid that the bank side has not confirmed.
+    Not Initiated, not Success - shown as its own warning bucket."""
+    return r["awaiting_settlement_amount"] > 0
 
 
 def _is_payment_failed(r: dict) -> bool:
@@ -212,6 +242,8 @@ SELECTORS = {
     "partial": lambda r: r["status"] == "partially_reconciled",
     "payment_success": _is_payment_success,
     "payment_initiated": _is_payment_initiated,
+    "payment_in_transit": _is_payment_in_transit,
+    "payment_awaiting_settlement": _is_awaiting_settlement,
     "payment_failed": _is_payment_failed,
     "payment_pending": _is_payment_pending,
     **BANK_SELECTORS,
@@ -230,6 +262,14 @@ MEASURES = {
     "payment_initiated": (
         "Payment initiated (processed by the courier, not yet bank-confirmed)",
         lambda r: r["initiated_amount"],
+    ),
+    "payment_in_transit": (
+        "Payment in transit (Shiprocket PENDING: paid out, not yet settled)",
+        lambda r: r["transit_amount"],
+    ),
+    "payment_awaiting_settlement": (
+        "Success awaiting settlement (Shiprocket SUCCESS, no settlement match yet)",
+        lambda r: r["awaiting_settlement_amount"],
     ),
     "payment_failed": (
         "Payment failed (outstanding on orders where Shiprocket reported a failed payout)",
@@ -734,11 +774,19 @@ class CodRemittanceReconciliationService:
             references: list[str] = []
             remitted_on: datetime | None = None
             bank_date: datetime | None = None
+            transit = initiated_status = settled_success = awaiting = manual_success = ZERO
+            rem_unsettled = conf_unsettled = ZERO
             if lines:
                 source = "upload"
                 covered = True
                 for ln in lines:
                     amount = dec(ln.remittance_amount)
+                    crf_status = _crf_line_status(ln)
+                    if crf_status == "failed":
+                        # A failed payout moved no money: the amount is reopened as
+                        # outstanding COD (it is simply not counted anywhere below).
+                        payout_failed = True
+                        continue
                     remitted += amount
                     if ln.remittance_reference and ln.remittance_reference not in references:
                         references.append(ln.remittance_reference)
@@ -746,11 +794,56 @@ class CodRemittanceReconciliationService:
                         remitted_on is None or ln.remittance_date > remitted_on
                     ):
                         remitted_on = ln.remittance_date
+                    if crf_status == "pending":
+                        transit += amount  # paid out, on its way: no longer outstanding
+                        covered = False
+                        continue
+                    if crf_status == "initiated":
+                        initiated_status += amount
+                        covered = False
+                        continue
+                    settled = (
+                        _settlement_bank_amount(ln)
+                        if crf_status in ("success", "processed")
+                        else None
+                    )
+                    if settled is not None:
+                        # Shiprocket's settlement report: the exact NET amount credited
+                        # (charges already taken off, so nothing is deducted again).
+                        credited = max(settled, ZERO)
+                        settled_success += credited
+                        confirmed += credited
+                        if ln.remittance_date and (
+                            bank_date is None or ln.remittance_date > bank_date
+                        ):
+                            bank_date = ln.remittance_date
+                        continue
                     applied = line_bank.get(ln.id)
                     covered = covered and applied is not None and applied.covered
+                    if crf_status == "success":
+                        # SUCCESS with no settlement row: neither Initiated nor bank
+                        # confirmed. Only a person-verified bank credit linked to this
+                        # line counts (capped at the line); the rest is shown as
+                        # awaiting settlement. A line WITH a settlement row never
+                        # reaches here, so one credit can't be counted twice.
+                        got = ZERO
+                        if applied is not None and applied.confirmed > 0:
+                            got = min(applied.confirmed, amount)
+                            confirmed += got
+                            manual += min(applied.manual, got)
+                            manual_success += got
+                            credit_date = evidence.credit_dates.get(applied.reference)
+                            if credit_date and (bank_date is None or credit_date > bank_date):
+                                bank_date = credit_date
+                        awaiting += amount - got
+                        continue
+                    # Legacy `processed` (old feed, no settlement concept) and uploaded
+                    # report lines: a courier payout alone is not a bank payment.
+                    rem_unsettled += amount
                     if applied is None or applied.confirmed == 0:
                         continue
                     confirmed += applied.confirmed
+                    conf_unsettled += applied.confirmed
                     manual += applied.manual
                     credit_date = evidence.credit_dates.get(applied.reference)
                     if credit_date and (bank_date is None or credit_date > bank_date):
@@ -807,8 +900,13 @@ class CodRemittanceReconciliationService:
                 if "failed" in (failed_status, payload_status.strip().lower()):
                     payout_failed = True
             status = cod_status(expected, remitted, adj, confirmed, covered)
-            success_amount = max(min(confirmed, remitted), ZERO)
-            initiated_amount = max(remitted - success_amount, ZERO)
+            if not lines:
+                rem_unsettled, conf_unsettled = remitted, confirmed
+            success_amount = (
+                settled_success + manual_success + max(min(conf_unsettled, rem_unsettled), ZERO)
+            )
+            initiated_amount = initiated_status + max(rem_unsettled - conf_unsettled, ZERO)
+            transit_amount = transit
             # Failed payouts and payout-reference-only orders carry no processed or
             # bank-confirmed money, so their expected amount stays Pending.
             payout_reported = status == "pending" and payout_indicator
@@ -834,6 +932,8 @@ class CodRemittanceReconciliationService:
                     "amount_received": money(confirmed),
                     "success_amount": money(success_amount),
                     "initiated_amount": money(initiated_amount),
+                    "transit_amount": money(transit_amount),
+                    "awaiting_settlement_amount": money(awaiting),
                     "pending_amount": money(pending_amount),
                     "adjustment_amount": money(adj),
                     "difference": money(remitted + adj - expected),
@@ -1038,9 +1138,9 @@ class CodRemittanceReconciliationService:
             # fallback dedupe key when no real identifier is present (see
             # `_cod_entry_dedupe_key`); that fingerprint is not a CRF id
             # and must not be displayed as one.
-            real_crf_id = raw.get("crf_id")
+            real_crf_id = raw.get("remittance_id") or raw.get("crf_id")
             if real_crf_id is None and ln.dedupe_key.startswith("shiprocket_crf:"):
-                real_crf_id = ln.dedupe_key.removeprefix("shiprocket_crf:")
+                real_crf_id = ln.dedupe_key.removeprefix("shiprocket_crf:").split(":")[0]
             rows.append(
                 {
                     "crf_id": real_crf_id,
@@ -1049,7 +1149,13 @@ class CodRemittanceReconciliationService:
                     "order_id": ln.order_ref,
                     "amount": dec(ln.remittance_amount),
                     "date": ln.remittance_date,
-                    "status": "processed",
+                    # Initiated stays its own bucket; SUCCESS (and the legacy
+                    # `processed`) are the courier-completed bucket.
+                    "status": (
+                        raw["status"]
+                        if raw.get("status") in ("initiated", "pending", "failed")
+                        else "processed"
+                    ),
                     "matched_order_id": ln.matched_order_id,
                 }
             )
@@ -1073,7 +1179,7 @@ class CodRemittanceReconciliationService:
                     "utr": payload.get("utr") or rem.remittance_reference,
                     "awb": rem.awb,
                     "order_id": payload.get("order_id") or rem.shiprocket_order_id,
-                    "amount": dec(payload.get("amount")),
+                    "amount": dec(payload.get("cod_amount") or payload.get("amount")),
                     "date": rem.settlement_date,
                     "status": status,
                     "matched_order_id": None,
@@ -1155,6 +1261,10 @@ class CodRemittanceReconciliationService:
         matched = by_status["matched"]
         initiated = [r for r in records if _is_payment_initiated(r)]
         initiated_amount = money(sum((r["initiated_amount"] for r in initiated), ZERO))
+        in_transit = [r for r in records if _is_payment_in_transit(r)]
+        in_transit_amount = money(sum((r["transit_amount"] for r in in_transit), ZERO))
+        awaiting_rows = [r for r in records if _is_awaiting_settlement(r)]
+        awaiting_total = money(sum((r["awaiting_settlement_amount"] for r in awaiting_rows), ZERO))
         payment_failed = [r for r in records if _is_payment_failed(r)]
         payment_failed_amount = money(sum((r["pending_amount"] for r in payment_failed), ZERO))
         payment_pending = [r for r in records if _is_payment_pending(r)]
@@ -1197,6 +1307,8 @@ class CodRemittanceReconciliationService:
             "total_cod_orders": {"count": total_cod_orders, "amount": money(total_cod_amount)},
             "payment_success": {"count": len(payment_success), "amount": payment_success_amount},
             "payment_initiated": {"count": len(initiated), "amount": initiated_amount},
+            "payment_in_transit": {"count": len(in_transit), "amount": in_transit_amount},
+            "payment_awaiting_settlement": {"count": len(awaiting_rows), "amount": awaiting_total},
             "payment_failed": {"count": len(payment_failed), "amount": payment_failed_amount},
             "payment_pending": {"count": len(payment_pending), "amount": payment_pending_amount},
             **await self._crf_amounts(),
@@ -1429,8 +1541,32 @@ class CodRemittanceReconciliationService:
         last_api_sync = (
             await self.session.execute(select(func.max(CodRemittance.synced_at)))
         ).scalar_one()
+        sync_state = await self.session.scalar(
+            select(GatewaySyncState).where(GatewaySyncState.gateway == "shiprocket_cod")
+        )
+        if sync_state is not None and sync_state.last_success_at is not None:
+            last_api_sync = sync_state.last_success_at
+        # Only a SUCCESS payout is expected to have a settlement-report row.
+        crf_rows = [
+            row
+            for row in (
+                await self.session.execute(
+                    select(CodRemittanceLine.raw_row).where(
+                        CodRemittanceLine.partner_name == "Shiprocket (CRF)"
+                    )
+                )
+            ).all()
+            if isinstance(row[0], dict) and row[0].get("status") in ("success", "processed")
+        ]
+        with_settlement = sum(
+            1
+            for (raw,) in crf_rows
+            if isinstance(raw, dict) and raw.get("bank_amount") not in (None, "")
+        )
         has_remittance_data = lines > 0 or api_reported > 0 or order_payouts > 0
         return {
+            "crf_lines_with_settlement": with_settlement,
+            "crf_lines_without_settlement": len(crf_rows) - with_settlement,
             "remittance_lines": lines,
             "api_reported_remittances": api_reported,
             "order_payout_references": order_payouts,
@@ -1438,6 +1574,9 @@ class CodRemittanceReconciliationService:
             "manual_bank_verifications": manual_verifications,
             "last_upload_at": last_upload,
             "last_api_sync_at": last_api_sync,
+            "last_sync_status": sync_state.last_status if sync_state else None,
+            "last_sync_error": sync_state.last_error if sync_state else None,
+            "last_sync_attempt_at": sync_state.last_attempt_at if sync_state else None,
             "api_sync_configured": bool(settings.SHIPROCKET_EMAIL and settings.SHIPROCKET_PASSWORD),
             "has_remittance_data": has_remittance_data,
             "has_bank_data": bank_credits > 0 or manual_verifications > 0,

@@ -58,6 +58,10 @@ class ShiprocketClient:
         self._token: str | None = None
         self._token_expires_at: datetime | None = None
 
+    @property
+    def api_key(self) -> str | None:
+        return self._config.api_key
+
     async def aclose(self) -> None:
         if self._owns_client:
             await self._client.aclose()
@@ -140,6 +144,7 @@ class ShiprocketClient:
         *,
         json: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Runs one REST request, retrying transient failures (timeout,
         network error, 429, 5xx) with exponential backoff, and forcing one
@@ -170,7 +175,7 @@ class ShiprocketClient:
                     url,
                     json=json,
                     params=params,
-                    headers={"Authorization": f"Bearer {token}"},
+                    headers={**(headers or {}), "Authorization": f"Bearer {token}"},
                 )
                 response.raise_for_status()
                 try:
