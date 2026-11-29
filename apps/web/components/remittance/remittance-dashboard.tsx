@@ -146,6 +146,8 @@ const KPI_OF_DRILL: Record<RemittanceModule, Record<string, string>> = {
     adjusted: "adjusted",
     payment_success: "payment_success",
     payment_initiated: "payment_initiated",
+    payment_in_transit: "payment_in_transit",
+    payment_awaiting_settlement: "payment_awaiting_settlement",
     payment_pending: "payment_pending",
   },
   prepaid: {
@@ -334,7 +336,7 @@ function paymentStatusCards(s: RemittanceSummary): KpiCard[] {
       label: "Payment Success",
       value: count("payment_success").toLocaleString("en-IN"),
       detail: `${rupees(amt("payment_success"))} · ${share(count("payment_success"), delivered)} of delivered`,
-      description: "Bank-confirmed money allocated to CRF lines (a courier payout alone is not)",
+      description: "Settlement-report net amount credited (a courier SUCCESS without settlement is not)",
       drill: "payment_success",
       accent: "green",
     },
@@ -343,16 +345,34 @@ function paymentStatusCards(s: RemittanceSummary): KpiCard[] {
       label: "Payment Initiated",
       value: count("payment_initiated").toLocaleString("en-IN"),
       detail: `${rupees(amt("payment_initiated"))} · ${share(count("payment_initiated"), delivered)} of delivered`,
-      description: "Courier-processed CRF remittance, not yet bank-confirmed",
+      description: "Shiprocket remittances with status Initiated",
       drill: "payment_initiated",
       accent: "amber",
+    },
+    {
+      key: "payment_in_transit",
+      label: "Payment in Transit",
+      value: count("payment_in_transit").toLocaleString("en-IN"),
+      detail: `${rupees(amt("payment_in_transit"))} · ${share(count("payment_in_transit"), delivered)} of delivered`,
+      description: "Shiprocket PENDING payouts: paid out, not yet settled (no longer outstanding)",
+      drill: "payment_in_transit",
+      accent: "blue",
+    },
+    {
+      key: "payment_awaiting_settlement",
+      label: "Success Awaiting Settlement",
+      value: count("payment_awaiting_settlement").toLocaleString("en-IN"),
+      detail: `${rupees(amt("payment_awaiting_settlement"))} · ${share(count("payment_awaiting_settlement"), delivered)} of delivered`,
+      description: "Shiprocket SUCCESS with no settlement match yet (not bank-confirmed)",
+      drill: "payment_awaiting_settlement",
+      accent: "slate",
     },
     {
       key: "payment_pending",
       label: "Payment Pending",
       value: count("payment_pending").toLocaleString("en-IN"),
       detail: `${rupees(amt("payment_pending"))} · ${share(count("payment_pending"), delivered)} of delivered`,
-      description: "Expected minus initiated and success (never below zero)",
+      description: "Expected minus initiated, in transit and success; failed payouts reopen here",
       drill: "payment_pending",
       accent: "red",
     },
@@ -385,6 +405,22 @@ function PaymentDataNotice({
     notices.push({
       title: `${unchecked.toLocaleString("en-IN")} of ${Number(coverage.pending_orders ?? 0).toLocaleString("en-IN")} Payment Pending orders were never checked`,
       body: "They are in no uploaded remittance report and their Shiprocket order record has not been read, so a payout may already exist. For these orders Pending means unknown, not unpaid. Upload the CRF report or run the Shiprocket order sync.",
+    })
+  }
+  const unsettled = coverage.crf_lines_without_settlement ?? 0
+  if (unsettled > 0) {
+    notices.push({
+      title: `${unsettled.toLocaleString("en-IN")} Shiprocket SUCCESS payouts have no settlement-report match yet`,
+      body: "They are shown under Success Awaiting Settlement - not as Payment Initiated and not as bank-confirmed Payment Success - until the settlement report lists them or a bank credit is verified by a person.",
+    })
+  }
+  if (coverage.last_sync_status === "failed" || coverage.last_sync_status === "partial") {
+    notices.push({
+      title:
+        coverage.last_sync_status === "failed"
+          ? "The last Shiprocket COD sync failed"
+          : "The last Shiprocket COD sync was incomplete",
+      body: `${coverage.last_sync_error ?? "No details were recorded."} Figures below are from the last successful read${coverage.last_api_sync_at ? ` (${new Date(coverage.last_api_sync_at).toLocaleString("en-IN")})` : ""}.`,
     })
   }
   if (!coverage.has_bank_data) {

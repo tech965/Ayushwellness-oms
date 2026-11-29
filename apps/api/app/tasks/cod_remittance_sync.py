@@ -22,7 +22,7 @@ async def _run() -> None:
         return
     async with AsyncSessionLocal() as session:
         try:
-            await CodReconciliationService(session).sync_remittances(adapter)
+            await CodReconciliationService(session).sync_all(adapter)
         except Exception as exc:  # noqa: BLE001 - scheduled job must not crash the worker
             logger.warning("cod_remittance_sync_failed", error=str(exc))
 

@@ -34,13 +34,24 @@ from app.core.config import settings
 from app.core.exceptions import NotFoundError, ValidationError
 from app.core.logging import get_logger
 from app.integrations.shiprocket.adapter import ShiprocketAdapter
-from app.integrations.shiprocket.remittance import normalize_cod_remittance
+from app.integrations.shiprocket.remittance import (
+    CRF_MONEY_STATUSES,
+    CRF_STATUSES,
+    _dt,
+    _first,
+    _money,
+    normalize_cod_remittance,
+)
 from app.models.auth import User
 from app.models.cod_remittance import CodRemittance
 from app.models.enums import CancellationStatus, FulfillmentStatus, OrderStatus, PaymentType
 from app.models.order import Order
 from app.models.order_workflow import OrderWorkflow
-from app.models.remittance_reconciliation import BankCredit, CodRemittanceLine
+from app.models.remittance_reconciliation import (
+    BankCredit,
+    CodRemittanceLine,
+    GatewaySyncState,
+)
 from app.models.shipment import Shipment
 from app.models.shipment_ref import ShipmentRef
 from app.repositories.order import OrderRepository
@@ -54,16 +65,31 @@ logger = get_logger(__name__)
 
 ZERO = Decimal("0")
 MAX_EXPORT_ROWS = 10_000
-SYNC_MAX_PAGES = 50
+SYNC_MAX_PAGES = 2000  # x500 records; hitting it is an ERROR, never a silent stop
+COD_SYNC_GATEWAY = "shiprocket_cod"
 TRACKING_URL = "https://shiprocket.co/tracking/{awb}"
 
 
+_CRF_KEYS = ("remittance_id", "awb", "order_id", "cod_amount", "amount", "status")
+
+
 def _crf_minimal(raw: dict) -> dict:
-    """What is persisted of one Shiprocket CRF entry: ONLY the three fields the
-    confirmed contract documents (`awb`, `amount`, `status`), never the full
-    external payload. These are also the only keys the reconciliation reads
-    back from the stored JSON."""
-    return {k: raw[k] for k in ("awb", "amount", "status") if k in raw}
+    """What is persisted of one Shiprocket remittance entry: ONLY the documented
+    fields (`remittance_id`, `awb`, `order_id`, `cod_amount`, `status`; legacy
+    `amount`), never the full external payload. `status` is stored lower-cased
+    so every reader compares it the same way."""
+    out = {k: raw[k] for k in _CRF_KEYS if k in raw}
+    if isinstance(out.get("status"), str):
+        out["status"] = out["status"].strip().lower()
+    return out
+
+
+def _carry_settlement(old: dict | None, new: dict) -> dict:
+    """A re-read remittance keeps the settlement figures already attached to it."""
+    for key in ("bank_amount", "settlement_date"):
+        if old and key in old and key not in new:
+            new[key] = old[key]
+    return new
 
 
 def _cod_entry_dedupe_key(*, crf_id: str | None, awb: str, amount: Decimal, status: str) -> str:
@@ -81,7 +107,12 @@ def _cod_entry_dedupe_key(*, crf_id: str | None, awb: str, amount: Decimal, stat
     per-entry identifier, not something a fingerprint can fix.
     """
     if crf_id:
-        return f"shiprocket_crf:{crf_id}"
+        # One remittance can cover several AWBs: the identity is (remittance_id, awb).
+        # `dedupe_key` is 64 chars wide, so an unusually long pair falls back to a hash.
+        key = f"shiprocket_crf:{crf_id}:{awb}"
+        if len(key) <= 64:
+            return key
+        return "shiprocket_crfh:" + hashlib.sha256(f"{crf_id}|{awb}".encode()).hexdigest()[:40]
     fingerprint = hashlib.sha256(f"{awb}|{amount}|{status}".encode()).hexdigest()[:48]
     return f"shiprocket_cod:{fingerprint}"
 
@@ -272,15 +303,20 @@ class CodReconciliationService:
         lines_created = lines_updated = lines_matched = lines_unmatched = 0
         page = 1
         previous_page: tuple | None = None
+        truncated = False
         while page <= SYNC_MAX_PAGES:
             records, has_more = await adapter.fetch_cod_remittances(page=page)
             fingerprint = tuple(json.dumps(r, sort_keys=True, default=str) for r in records)
             if records and fingerprint == previous_page:
-                # The API returned the identical page again (e.g. it ignored
-                # the page parameter): stop instead of re-reading it up to the
-                # page cap. Everything seen so far is already stored.
+                # More pages were promised but the identical one came back (the API
+                # ignored the paging parameters): the history cannot be completed.
+                # What was read is kept, but the sync is NOT reported as complete.
                 logger.warning("cod_remittance_sync_repeated_page", page=page)
-                break
+                await self.session.commit()
+                raise ValidationError(
+                    "COD remittance sync received the same page twice; "
+                    "the history is incomplete."
+                )
             previous_page = fingerprint
             seen += len(records)
             for raw in records:
@@ -291,9 +327,23 @@ class CodReconciliationService:
                 crf_id = values.pop("crf_id", None)
                 status = (values.get("remittance_status") or "").strip().lower()
                 amount = values.get("remitted_amount")
-                if status == "processed" and amount is not None and amount > 0:
+                if crf_id and status not in CRF_STATUSES:
+                    # Not one of Initiated / PENDING / SUCCESS / Failed: never guessed at.
+                    skipped += 1
+                    logger.warning("cod_remittance_unknown_status", status=status[:32])
+                    continue
+                if crf_id or (
+                    status in CRF_MONEY_STATUSES and amount is not None and amount > 0
+                ):
+                    # Every status of a remittance that has an id is kept as ONE line that
+                    # is updated in place when its status changes; the reconciliation
+                    # decides what each status means (Failed/PENDING carry no payout).
+                    amount = amount if amount is not None else ZERO
+                    # Initiated -> SUCCESS is the SAME remittance (same id), so the
+                    # fallback fingerprint (only used when no id is returned) must not
+                    # depend on which money status it currently has.
                     dedupe_key = _cod_entry_dedupe_key(
-                        crf_id=crf_id, awb=values["awb"], amount=amount, status=status
+                        crf_id=crf_id, awb=values["awb"], amount=amount, status="paid"
                     )
                     line = await self.session.scalar(
                         select(CodRemittanceLine).where(CodRemittanceLine.dedupe_key == dedupe_key)
@@ -320,7 +370,7 @@ class CodReconciliationService:
                         line.remittance_reference = (
                             values.get("remittance_reference") or line.remittance_reference
                         )
-                        line.raw_row = _crf_minimal(raw)
+                        line.raw_row = _carry_settlement(line.raw_row, _crf_minimal(raw))
                         lines_updated += 1
                     await self.session.flush()
                     if line.matched_order_id is None:
@@ -389,7 +439,13 @@ class CodReconciliationService:
             page += 1
         else:
             logger.warning("cod_remittance_sync_page_cap_reached", max_pages=SYNC_MAX_PAGES)
+            truncated = True
         await self.session.commit()
+        if truncated:
+            raise ValidationError(
+                f"COD remittance sync stopped at {SYNC_MAX_PAGES} pages with more data "
+                "available; the history is incomplete."
+            )
         if seen and created + updated + lines_created + lines_updated == 0:
             raise ValidationError(
                 f"Shiprocket returned {seen} records but none had a recognisable AWB. "
@@ -415,6 +471,169 @@ class CodReconciliationService:
             "lines_matched": lines_matched,
             "lines_unmatched": lines_unmatched,
         }
+
+    async def sync_settlements(self, adapter: ShiprocketAdapter) -> dict[str, int]:
+        """Reads `GET /v1/cod/settlement_report` (`remittance_id`, `awb`,
+        `settlement_date`, `bank_amount`, `transaction_type`).
+
+        Shiprocket has already split a remittance's credited amount across its
+        AWBs in proportion to their COD amounts and deducted all fees, so EACH ROW
+        IS THAT AWB'S OWN SHARE and is used as given - never summed across AWBs and
+        redistributed. Rows for the same (remittance_id, awb) are added up (a
+        reversal is a later row with a negative `bank_amount`), and that total
+        replaces what was stored, so re-running never double counts. A row whose AWB
+        is not on the remittance, or whose remittance is not read yet, is counted -
+        never guessed at. Failed lines receive nothing."""
+        acc: dict[str, list[tuple[str, Decimal, datetime | None]]] = {}
+        seen = skipped = reversals = 0
+        page = 1
+        previous_page: tuple | None = None
+        truncated = False
+        while page <= SYNC_MAX_PAGES:
+            records, has_more = await adapter.fetch_cod_settlements(page=page)
+            fingerprint = tuple(json.dumps(r, sort_keys=True, default=str) for r in records)
+            if records and fingerprint == previous_page:
+                raise ValidationError(
+                    "COD settlement report returned the same page twice; "
+                    "the history is incomplete."
+                )
+            previous_page = fingerprint
+            seen += len(records)
+            for raw in records:
+                rid = _first(raw, ("remittance_id",))
+                awb = _first(raw, ("awb",))
+                amount = _money(_first(raw, ("bank_amount",)))
+                if rid is None or awb is None or amount is None:
+                    skipped += 1
+                    continue
+                if amount < 0:
+                    reversals += 1
+                acc.setdefault(str(rid), []).append(
+                    (str(awb).strip(), amount, _dt(_first(raw, ("settlement_date",))))
+                )
+            if not has_more:
+                break
+            page += 1
+        else:
+            logger.warning("cod_settlement_sync_page_cap_reached", max_pages=SYNC_MAX_PAGES)
+            truncated = True
+        matched = unmatched = mismatched = 0
+        for rid, rows in acc.items():
+            lines = (
+                (
+                    await self.session.execute(
+                        select(CodRemittanceLine).where(
+                            CodRemittanceLine.partner_name == "Shiprocket (CRF)",
+                            CodRemittanceLine.remittance_reference == rid,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if not lines:
+                unmatched += len(rows)
+                continue
+            by_awb = {
+                (ln.awb or "").lower(): ln
+                for ln in lines
+                if (ln.raw_row or {}).get("status") != "failed"
+            }
+            totals: dict[str, list[Any]] = {}
+            for awb, amount, when in rows:
+                line = by_awb.get(awb.lower())
+                if line is None:
+                    mismatched += 1
+                    continue
+                entry = totals.setdefault(awb.lower(), [ZERO, None])
+                entry[0] += amount
+                if when is not None and (entry[1] is None or when > entry[1]):
+                    entry[1] = when
+                matched += 1
+            for awb_key, (net, when) in totals.items():
+                line = by_awb[awb_key]
+                stored = dict(line.raw_row or {})
+                stored["bank_amount"] = str(net)
+                if when is not None:
+                    stored["settlement_date"] = when.isoformat()
+                    line.remittance_date = when
+                line.raw_row = stored  # reassigned so the JSON change is detected
+        await self.session.commit()
+        if truncated:
+            raise ValidationError(
+                f"COD settlement sync stopped at {SYNC_MAX_PAGES} pages with more data "
+                "available; the history is incomplete."
+            )
+        logger.info(
+            "cod_settlement_sync_done",
+            seen=seen,
+            matched=matched,
+            unmatched=unmatched,
+            mismatched=mismatched,
+            skipped=skipped,
+            reversals=reversals,
+        )
+        return {
+            "settlements_seen": seen,
+            "settlements_matched": matched,
+            "settlements_unmatched": unmatched,
+            "settlements_mismatched": mismatched,
+            "settlements_skipped": skipped,
+            "settlements_reversals": reversals,
+        }
+
+    async def _record_sync_state(
+        self, *, trigger: str, status: str, error: str | None, result: dict[str, Any] | None
+    ) -> None:
+        """Persists the outcome of the last sync (`GatewaySyncState`, gateway
+        `shiprocket_cod`) so a failure is visible without worker logs."""
+        try:
+            state = await self.session.scalar(
+                select(GatewaySyncState).where(GatewaySyncState.gateway == COD_SYNC_GATEWAY)
+            )
+            if state is None:
+                state = GatewaySyncState(gateway=COD_SYNC_GATEWAY)
+                self.session.add(state)
+            now = datetime.now(UTC)
+            state.last_attempt_at = now
+            state.last_status = status
+            state.last_trigger = trigger
+            state.last_error = error[:500] if error else None
+            if status == "success":
+                state.last_success_at = now
+            if result is not None:
+                state.last_result = {k: v for k, v in result.items() if isinstance(v, int | str)}
+            await self.session.commit()
+        except Exception as exc:  # noqa: BLE001 - bookkeeping must never mask the sync outcome
+            await self.session.rollback()
+            logger.warning("cod_sync_state_not_recorded", error=str(exc)[:200])
+
+    async def sync_all(
+        self, adapter: ShiprocketAdapter, *, trigger: str = "scheduled"
+    ) -> dict[str, Any]:
+        """The one entry point for the scheduled task AND the manual endpoint:
+        remittances first (so settlement rows have something to attach to), then
+        the settlement report. A settlement failure never discards the remittances
+        already committed. The outcome is stored for the dashboard."""
+        try:
+            result: dict[str, Any] = dict(await self.sync_remittances(adapter))
+        except Exception as exc:
+            await self.session.rollback()
+            await self._record_sync_state(
+                trigger=trigger, status="failed", error=str(exc), result=None
+            )
+            raise
+        status = "success"
+        error = None
+        try:
+            result.update(await self.sync_settlements(adapter))
+        except Exception as exc:  # noqa: BLE001 - remittance data is already committed
+            await self.session.rollback()
+            logger.warning("cod_settlement_sync_failed", error=str(exc))
+            result["settlement_error"] = str(exc)[:300]
+            status, error = "partial", f"Settlement report: {str(exc)[:300]}"
+        await self._record_sync_state(trigger=trigger, status=status, error=error, result=result)
+        return result
 
     async def verify_bank_credit(
         self,

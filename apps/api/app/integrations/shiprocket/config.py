@@ -18,6 +18,7 @@ class ShiprocketConfig:
     password: str
     api_base_url: str
     pickup_location: str | None
+    api_key: str | None = None
 
     @classmethod
     def from_settings(cls) -> ShiprocketConfig | None:
@@ -28,4 +29,5 @@ class ShiprocketConfig:
             password=settings.SHIPROCKET_PASSWORD,
             api_base_url=settings.SHIPROCKET_API_URL,
             pickup_location=settings.SHIPROCKET_PICKUP_LOCATION,
+            api_key=settings.SHIPROCKET_API_KEY or None,
         )

@@ -177,6 +177,11 @@ class Settings(BaseSettings):
     SHIPROCKET_PASSWORD: str | None = None
     SHIPROCKET_API_URL: str = "https://apiv2.shiprocket.in/v1/external"
     SHIPROCKET_WEBHOOK_SECRET: str | None = None
+    # Outbound `X-API-KEY` header, sent ONLY on the COD remittance and COD
+    # settlement-report calls (Shiprocket Support: both take Bearer token +
+    # X-API-KEY). No such key existed in this codebase before; blank = the
+    # header is simply not sent.
+    SHIPROCKET_API_KEY: str | None = None
     # DEPRECATED / UNUSED by the COD remittance sync. The endpoint is now the
     # confirmed constant `POST https://api.shiprocket.in/v1/cod/remittance`
     # and the sync is no longer gated on this value. Kept only so existing

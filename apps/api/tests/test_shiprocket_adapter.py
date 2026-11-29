@@ -22,9 +22,16 @@ class _StubClient:
         self.calls: list[tuple[str, str, dict | None]] = []
 
     async def request(
-        self, method: str, path: str, *, json: dict | None = None, params: dict | None = None
+        self,
+        method: str,
+        path: str,
+        *,
+        json: dict | None = None,
+        params: dict | None = None,
+        headers: dict | None = None,
     ) -> dict:
         self.calls.append((method, path, json if json is not None else params))
+        self.headers = headers
         response = self._responses.pop(0)
         if isinstance(response, Exception):
             raise response
@@ -188,9 +195,9 @@ async def test_fetch_cod_remittances_hits_the_confirmed_endpoint_and_params(
     records, has_more = await adapter.fetch_cod_remittances(page=1, limit=100)
 
     assert client.calls[0] == (
-        "POST",
+        "GET",
         "https://api.shiprocket.in/v1/cod/remittance",
-        {"page": 1, "limit": 100},
+        {"limit": 100, "offset": 0},
     )
     assert len(records) == 1
     # 1 record returned out of a 100-max page does not imply another page.
@@ -198,7 +205,7 @@ async def test_fetch_cod_remittances_hits_the_confirmed_endpoint_and_params(
 
 
 async def test_fetch_cod_remittances_clamps_limit_to_100(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Shiprocket Support confirmed the maximum `limit` is 100 -- a caller
+    """Shiprocket Support confirmed the maximum `limit` is 500 -- a caller
     passing a larger value must never send more than that, defensively."""
     from app.core.config import settings
 
@@ -206,9 +213,9 @@ async def test_fetch_cod_remittances_clamps_limit_to_100(monkeypatch: pytest.Mon
     client = _StubClient([{"data": []}])
     adapter = ShiprocketAdapter(client=client)
 
-    await adapter.fetch_cod_remittances(page=1, limit=500)
+    await adapter.fetch_cod_remittances(page=1, limit=900)
 
-    assert client.calls[0][2] == {"page": 1, "limit": 100}
+    assert client.calls[0][2] == {"limit": 500, "offset": 0}
 
 
 async def test_fetch_cod_remittances_does_not_depend_on_legacy_path_setting(
@@ -227,9 +234,9 @@ async def test_fetch_cod_remittances_does_not_depend_on_legacy_path_setting(
     records, _ = await adapter.fetch_cod_remittances(page=1)
 
     assert client.calls[0] == (
-        "POST",
+        "GET",
         "https://api.shiprocket.in/v1/cod/remittance",
-        {"page": 1, "limit": 100},
+        {"limit": 500, "offset": 0},
     )
     assert records == [{"awb": "AWB1", "amount": 500, "status": "pending"}]
 
@@ -256,6 +263,7 @@ async def test_fetch_cod_remittances_propagates_safe_error_details(
             *,
             json: dict | None = None,
             params: dict | None = None,
+            headers: dict | None = None,
         ) -> dict:
             raise ShiprocketApiError(
                 "Shiprocket API returned a server error (500).",
@@ -302,9 +310,9 @@ async def test_fetch_cod_remittances_paginates_one_record_per_page(
     assert page3_records == []
     assert page3_has_more is False  # empty page stops pagination
     assert [c[2] for c in client.calls] == [
-        {"page": 1, "limit": 1},
-        {"page": 2, "limit": 1},
-        {"page": 3, "limit": 1},
+        {"limit": 1, "offset": 0},
+        {"limit": 1, "offset": 1},
+        {"limit": 1, "offset": 2},
     ]
 
 

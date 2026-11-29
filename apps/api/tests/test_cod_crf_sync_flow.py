@@ -15,7 +15,7 @@ from decimal import Decimal
 
 import httpx
 import pytest
-from app.core.exceptions import IntegrationError
+from app.core.exceptions import IntegrationError, ValidationError
 from app.integrations.retry import RetryPolicy
 from app.integrations.shiprocket.adapter import ShiprocketAdapter
 from app.integrations.shiprocket.client import ShiprocketClient
@@ -42,6 +42,13 @@ def _clear_override():
     app.dependency_overrides.clear()
 
 
+def _page_of(request: httpx.Request) -> int:
+    params = request.url.params
+    if "page" in params:  # settlement report: page + limit
+        return int(params["page"])
+    return int(params["offset"]) // int(params["limit"]) + 1  # remittances: limit + offset
+
+
 class _Shiprocket:
     """Mock Shiprocket: login + the COD remittance endpoint, recording calls."""
 
@@ -59,7 +66,7 @@ class _Shiprocket:
             return httpx.Response(200, json={"token": "tok-secret"})
         if self.remittance:
             return self.remittance(request)
-        page = json.loads(request.content)["page"]
+        page = _page_of(request)
         rows = self.pages[page - 1] if page <= len(self.pages) else []
         return httpx.Response(200, json={"data": rows})
 
@@ -74,6 +81,7 @@ def _adapter(mock: _Shiprocket) -> ShiprocketAdapter:
         password="pw",
         api_base_url="https://apiv2.shiprocket.in/v1/external",
         pickup_location=None,
+        api_key="key-123",
     )
     http = httpx.AsyncClient(transport=httpx.MockTransport(mock))
     no_retry = RetryPolicy(max_retries=0, base_delay_seconds=0, max_delay_seconds=0)
@@ -89,15 +97,15 @@ def _rec(awb: str, amount: int, status: str) -> dict:
 # ---------------------------------------------------------------- request
 
 
-async def test_request_uses_confirmed_url_bearer_token_json_body_and_limit():
+async def test_request_is_a_get_with_bearer_token_api_key_and_limit_offset():
     mock = _Shiprocket([[_rec("A1", 100, "pending")]])
     records, has_more = await _adapter(mock).fetch_cod_remittances(page=1, limit=500)
 
     (call,) = mock.remittance_calls
-    assert (call.method, str(call.url)) == ("POST", URL)
+    assert (call.method, call.url.copy_with(query=None)) == ("GET", httpx.URL(URL))
     assert call.headers["authorization"] == "Bearer tok-secret"
-    assert call.headers["content-type"].startswith("application/json")
-    assert json.loads(call.content) == {"page": 1, "limit": 100}  # clamped to the maximum
+    assert call.headers["x-api-key"] == "key-123"
+    assert dict(call.url.params) == {"limit": "500", "offset": "0"}  # clamped to the maximum
     assert records == [_rec("A1", 100, "pending")] and has_more is False
 
 
@@ -105,37 +113,41 @@ async def test_request_uses_confirmed_url_bearer_token_json_body_and_limit():
 
 
 async def test_sync_walks_pages_until_a_short_page_and_is_idempotent(db_session):
-    full = [_rec(f"A{i}", 10, "pending") for i in range(100)]
-    mock = _Shiprocket([full, [_rec("A100", 10, "pending")]])
+    full = [_rec(f"A{i}", 10, "pending") for i in range(500)]
+    mock = _Shiprocket([full, [_rec("ZZ100", 10, "pending")]])
     svc = CodReconciliationService(db_session)
 
     first = await svc.sync_remittances(_adapter(mock))
-    assert first["created"] == 101
-    assert [json.loads(c.content)["page"] for c in mock.remittance_calls] == [1, 2]
+    assert first["created"] == 501
+    assert [_page_of(c) for c in mock.remittance_calls] == [1, 2]
 
-    again = await svc.sync_remittances(_adapter(_Shiprocket([full, [_rec("A100", 10, "pending")]])))
-    assert (again["created"], again["updated"]) == (0, 101)
-    assert (await db_session.execute(select(func.count(CodRemittance.id)))).scalar_one() == 101
+    again = await svc.sync_remittances(
+        _adapter(_Shiprocket([full, [_rec("ZZ100", 10, "pending")]]))
+    )
+    assert (again["created"], again["updated"]) == (0, 501)
+    assert (await db_session.execute(select(func.count(CodRemittance.id)))).scalar_one() == 501
 
 
-async def test_an_api_that_ignores_the_page_parameter_stops_after_one_repeat(db_session):
-    full = [_rec(f"A{i}", 10, "pending") for i in range(100)]
+async def test_an_api_that_ignores_the_paging_parameters_is_an_incomplete_sync(db_session):
+    full = [_rec(f"A{i}", 10, "pending") for i in range(500)]
 
     def always_page_one(_request):
         return httpx.Response(200, json={"data": full})
 
     mock = _Shiprocket(remittance=always_page_one)
-    result = await CodReconciliationService(db_session).sync_remittances(_adapter(mock))
+    with pytest.raises(ValidationError, match="incomplete"):
+        await CodReconciliationService(db_session).sync_remittances(_adapter(mock))
 
-    assert result["created"] == 100
     assert len(mock.remittance_calls) == 2  # page 1, then the identical page 2 -> stop
+    # what was read stays stored, but the run is not reported as a complete sync
+    assert (await db_session.execute(select(func.count(CodRemittance.id)))).scalar_one() == 500
 
 
 async def test_a_failure_on_a_later_page_keeps_the_pages_already_read(db_session):
     def second_page_is_html(request):
-        if json.loads(request.content)["page"] == 1:
+        if _page_of(request) == 1:
             return httpx.Response(
-                200, json={"data": [_rec(f"B{i}", 5, "pending") for i in range(100)]}
+                200, json={"data": [_rec(f"B{i}", 5, "pending") for i in range(500)]}
             )
         return httpx.Response(200, text="<html>gateway</html>")
 
@@ -144,7 +156,7 @@ async def test_a_failure_on_a_later_page_keeps_the_pages_already_read(db_session
             _adapter(_Shiprocket(remittance=second_page_is_html))
         )
     assert exc.value.details["error_type"] == "invalid_response"
-    assert (await db_session.execute(select(func.count(CodRemittance.id)))).scalar_one() == 100
+    assert (await db_session.execute(select(func.count(CodRemittance.id)))).scalar_one() == 500
 
 
 # ------------------------------------------------- auth / malformed errors

@@ -33,11 +33,15 @@ export const COD_DEFINITIONS = {
   total_cod_orders:
     "Every non-cancelled COD order in the period, delivered or not. Wider than every other figure on this page, which covers delivered COD orders only -- so this card has no drilldown here.",
   payment_success:
-    "Bank-confirmed money allocated to the order's Shiprocket CRF lines -- a bank statement credit linked to the remittance, or a person-verified bank credit. Only the amount actually confirmed counts (a part-confirmed order counts that part). Shiprocket's own processed status is a courier report, never bank confirmation, and a manual adjustment is not a payment.",
+    "The net amount Shiprocket's settlement report says was credited (charges and adjustments already deducted, reversals netted off), allocated across the remittance's AWBs in proportion to their COD amounts. A Shiprocket SUCCESS status alone is not enough: without a settlement-report row the payout stays under Payment Initiated. A manual adjustment is not a payment.",
   payment_initiated:
-    "Shiprocket CRF remittance the courier has processed that is not yet bank-confirmed (processed amount minus bank-confirmed amount), summed per order across all of its CRF lines. A payout reference (UTR) or date with no amount does not count. A courier payout is not a bank settlement.",
+    "Shiprocket remittances with status Initiated, plus SUCCESS payouts that have no settlement-report evidence yet. Courier-reported, not confirmed as credited to the bank.",
+  payment_awaiting_settlement:
+    "Shiprocket remittances with status SUCCESS that have no matching settlement-report row (and no bank credit verified by a person). Shiprocket says it paid them out, but nothing confirms a bank credit, so they are neither Payment Initiated nor Payment Success. Only the part a person verified against a bank credit moves to Success.",
+  payment_in_transit:
+    "Shiprocket remittances with status PENDING: the courier has paid them out and they are on their way to the bank. This money is no longer outstanding COD, and it is not Payment Success until a settlement-report row confirms the credit.",
   payment_pending:
-    'Expected delivered COD minus Payment Initiated minus Payment Success, per order and never below zero. A part-paid order contributes its unpaid remainder. Manual adjustments are shown separately and do not reduce it. Money on orders whose payout FAILED, or whose Shiprocket record shows a payout reference/date but no amount, is still Pending until processed or bank-confirmed amounts say otherwise. It means "not yet remitted on record", not "none issued": orders never read from Shiprocket are included (see the data notice above).',
+    "Expected delivered COD minus Payment Initiated, Payment in Transit and Payment Success, per order and never below zero. A part-paid order contributes its unpaid remainder. A FAILED remittance moved no money, so its amount is reopened here. It means \"not yet remitted on record\", not \"none issued\": orders never read from Shiprocket are included (see the data notice above).",
 } as const
 
 export const PREPAID_DEFINITIONS = {
