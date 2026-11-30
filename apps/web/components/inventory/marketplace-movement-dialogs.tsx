@@ -39,7 +39,7 @@ interface MovementDialogProps {
 
 /** "Edit Marketplace Movement" -- corrects a manual Sale/RTO's packet
  * quantity. There is NO SKU field and the platform / movement type are
- * shown read-only: only the quantity (and a required reason) change. The
+ * shown read-only: only the quantity (and an optional reason) change. The
  * original row is never altered; the backend appends a reversal and a
  * replacement (see `PlatformInventoryService.edit_movement`).
  */
@@ -54,7 +54,7 @@ export function EditMarketplaceMovementDialog({ movement, onClose }: MovementDia
     Number.isInteger(parsed) &&
     parsed > 0 &&
     parsed !== movement.quantity_packets
-  const canSave = validQuantity && reason.trim().length > 0 && !edit.isPending
+  const canSave = validQuantity && !edit.isPending
 
   async function save() {
     try {
@@ -135,7 +135,7 @@ export function EditMarketplaceMovementDialog({ movement, onClose }: MovementDia
 export function UndoMarketplaceMovementDialog({ movement, onClose }: MovementDialogProps) {
   const undo = useUndoMarketplaceMovement(movement.id)
   const [reason, setReason] = React.useState("")
-  const canConfirm = reason.trim().length > 0 && !undo.isPending
+  const canConfirm = !undo.isPending
   const kind = MOVEMENT_TYPE_LABELS[movement.movement_type] ?? movement.movement_type
 
   async function confirm() {

@@ -4,10 +4,13 @@
 `docs/architecture/integrations.md` for the overall pattern this mirrors
 (`ShiprocketAdapter`). Courier operations (serviceability, shipment
 creation, AWB, tracking, cancellation) are a later phase, pending
-verified request/response payload schemas for NimbusPost's
-`shipments`/`courier/serviceability` endpoints (confirmed to exist, by
-path, from NimbusPost's official SDK source — their field-level schemas
-are not; see the architecture audit for what's confirmed vs. not).
+verified request/response payload schemas for NimbusPost's v2
+`shipments`/`serviceability` endpoints.
+
+Migrated to Partner API v2 key/secret auth (2026-11-26) — `authenticate()`
+verifies the configured `x-api-key`/`x-api-secret` pair via the one
+confirmed read-only v2 endpoint, `GET /v2/warehouses`, rather than a login
+call (v2 has none; see `app.integrations.nimbuspost.client`).
 
 NimbusPost is not an order-pull source (unlike Shopify) — `fetch`/
 `fetch_incremental`/`process_webhook`/`normalize` are present only to
@@ -45,10 +48,10 @@ class NimbusPostAdapter(IntegrationAdapter):
             return self._client
         config = NimbusPostConfig.from_settings()
         if config is None:
-            logger.warning("nimbuspost_not_configured", reason="missing_email_or_password")
+            logger.warning("nimbuspost_not_configured", reason="missing_api_key_or_secret")
             raise IntegrationError(
                 "NimbusPost integration is not configured "
-                "(missing NIMBUSPOST_EMAIL/NIMBUSPOST_PASSWORD).",
+                "(missing NIMBUSPOST_API_KEY/NIMBUSPOST_API_SECRET).",
                 details={"error_type": "not_configured"},
             )
         self._client = NimbusPostClient(config)
@@ -69,7 +72,7 @@ class NimbusPostAdapter(IntegrationAdapter):
     async def authenticate(self) -> None:
         client = self._get_client()
         try:
-            await client.ensure_authenticated()
+            await client.get_warehouses()
         except NimbusPostApiError as exc:
             raise IntegrationError(exc.message, details={"error_type": exc.error_type}) from exc
 
@@ -79,7 +82,7 @@ class NimbusPostAdapter(IntegrationAdapter):
                 connected=False,
                 error_message=(
                     "NimbusPost integration is not configured "
-                    "(missing NIMBUSPOST_EMAIL/NIMBUSPOST_PASSWORD)."
+                    "(missing NIMBUSPOST_API_KEY/NIMBUSPOST_API_SECRET)."
                 ),
             )
 

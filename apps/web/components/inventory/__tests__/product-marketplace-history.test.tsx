@@ -171,7 +171,7 @@ describe("Edit Marketplace Movement dialog", () => {
     expect(within(dialog).queryByRole("combobox")).not.toBeInTheDocument()
   })
 
-  it("keeps Save disabled until the quantity differs and a reason is given", async () => {
+  it("keeps Save disabled until the quantity differs", async () => {
     const { user, dialog } = await openEdit()
     const save = within(dialog).getByRole("button", { name: "Save" })
     expect(save).toBeDisabled()
@@ -185,7 +185,7 @@ describe("Edit Marketplace Movement dialog", () => {
     expect(save).toBeEnabled()
 
     await user.clear(within(dialog).getByLabelText("Reason"))
-    expect(save).toBeDisabled()
+    expect(save).toBeEnabled()
   })
 
   it("submits only the new quantity and reason (20 → 15 packets)", async () => {
@@ -207,7 +207,7 @@ describe("Edit Marketplace Movement dialog", () => {
 })
 
 describe("Undo Marketplace Movement dialog", () => {
-  it("requires a reason, then submits an undo", async () => {
+  it("submits an undo with an optional reason", async () => {
     const user = userEvent.setup()
     const { undo } = stubMutations()
     withRows([row({ id: "m1" })])
@@ -217,7 +217,7 @@ describe("Undo Marketplace Movement dialog", () => {
     const dialog = screen.getByRole("dialog")
     expect(within(dialog).getByText("Undo Marketplace Movement")).toBeInTheDocument()
     const confirm = within(dialog).getByRole("button", { name: "Undo" })
-    expect(confirm).toBeDisabled()
+    expect(confirm).toBeEnabled()
 
     await user.type(within(dialog).getByLabelText("Reason"), "entered by mistake")
     expect(confirm).toBeEnabled()

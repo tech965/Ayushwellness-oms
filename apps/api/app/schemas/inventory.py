@@ -180,7 +180,7 @@ class ProductStockAdjustmentRequest(BaseModel):
     """
 
     quantity_to_add: int = Field(gt=0, description="Quantity being added, in boxes.")
-    reason: str = Field(min_length=1, max_length=255)
+    reason: str = Field(default="", max_length=255)
 
 
 def _normalize_display_name(value: str) -> str:
@@ -268,7 +268,7 @@ class InventoryAdjustmentRequest(BaseModel):
     """
 
     quantity_to_add: int = Field(gt=0, description="Quantity being added, in boxes.")
-    reason: str = Field(min_length=1, max_length=255)
+    reason: str = Field(default="", max_length=255)
 
 
 class CatalogVariantStockAdjustmentResponse(BaseModel):

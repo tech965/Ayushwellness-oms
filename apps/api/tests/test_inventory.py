@@ -796,12 +796,13 @@ async def test_add_stock_calculates_from_the_actual_current_stock_not_a_hardcode
     assert refreshed.available_quantity == 4382
 
 
-async def test_add_stock_requires_reason(db_session: AsyncSession) -> None:
+async def test_add_stock_reason_is_optional(db_session: AsyncSession) -> None:
     _, variant = await _make_variant(db_session, sku="SKU-ADJ-NOREASON", available_quantity=20)
-    with pytest.raises(ValidationError):
-        await InventoryService(db_session).add_stock(
-            variant.id, quantity_to_add=5, reason="   ", actor=None
-        )
+    await InventoryService(db_session).add_stock(
+        variant.id, quantity_to_add=5, reason="", actor=None
+    )
+    await db_session.refresh(variant)
+    assert variant.available_quantity == 25
 
 
 async def test_add_stock_rejects_zero_quantity(db_session: AsyncSession) -> None:

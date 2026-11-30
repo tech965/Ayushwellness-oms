@@ -846,11 +846,7 @@ export default function TelecallerOrderDetailPage() {
               </SelectContent>
             </Select>
             <Textarea
-              placeholder={
-                outcome === "other"
-                  ? "Describe the reason (required for Other)"
-                  : "Notes (optional)"
-              }
+              placeholder="Notes (optional)"
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
             />
@@ -871,7 +867,7 @@ export default function TelecallerOrderDetailPage() {
             </Button>
             <Button
               onClick={handleLogCall}
-              disabled={logCall.isPending || (outcome === "other" && !notes.trim())}
+              disabled={logCall.isPending}
             >
               {logCall.isPending ? "Saving..." : "Save"}
             </Button>
@@ -1033,11 +1029,7 @@ export default function TelecallerOrderDetailPage() {
               </SelectContent>
             </Select>
             <Textarea
-              placeholder={
-                editOutcome === "other"
-                  ? "Describe the reason (required for Other)"
-                  : "Notes (optional)"
-              }
+              placeholder="Notes (optional)"
               value={editNotes}
               onChange={(e) => setEditNotes(e.target.value)}
             />
@@ -1058,7 +1050,7 @@ export default function TelecallerOrderDetailPage() {
             </Button>
             <Button
               onClick={handleEditSave}
-              disabled={editCallAttempt.isPending || (editOutcome === "other" && !editNotes.trim())}
+              disabled={editCallAttempt.isPending}
             >
               {editCallAttempt.isPending ? "Saving..." : "Save"}
             </Button>

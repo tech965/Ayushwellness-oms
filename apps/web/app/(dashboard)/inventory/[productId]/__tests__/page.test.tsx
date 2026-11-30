@@ -560,7 +560,7 @@ describe("InventoryProductPage — Add Stock (CatalogVariant TOTAL, never per-SK
     })
   })
 
-  it("Save is disabled without a reason or a quantity; min=1 on the input; new-stock preview", async () => {
+  it("Save is disabled without a quantity; reason is optional; min=1 on the input; new-stock preview", async () => {
     const user = userEvent.setup()
     renderWithProviders(<InventoryProductPage />)
     await user.click(screen.getAllByRole("button", { name: "Add Stock" })[1]) // Ghutka, current 140
@@ -570,8 +570,6 @@ describe("InventoryProductPage — Add Stock (CatalogVariant TOTAL, never per-SK
     expect(input).toHaveAttribute("min", "1")
     await user.type(input, "60")
     expect(within(dialog).getByText("New Stock: 200 outers")).toBeInTheDocument() // 140 + 60
-    expect(within(dialog).getByRole("button", { name: "Add Stock" })).toBeDisabled() // still no reason
-    await user.type(within(dialog).getByLabelText("Reason"), "x")
     expect(within(dialog).getByRole("button", { name: "Add Stock" })).toBeEnabled()
   })
 

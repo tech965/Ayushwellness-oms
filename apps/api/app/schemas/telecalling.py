@@ -79,7 +79,7 @@ class AssignOrdersRequest(BaseModel):
 class ReassignOrderRequest(BaseModel):
     order_id: uuid.UUID
     new_telecaller_id: uuid.UUID
-    reason: str = Field(min_length=1, max_length=1000)
+    reason: str = Field(default="", max_length=1000)
 
 
 class AssignCheckoutsRequest(BaseModel):
@@ -100,7 +100,7 @@ class AssignCheckoutsRequest(BaseModel):
 class ReassignCheckoutRequest(BaseModel):
     checkout_id: uuid.UUID
     new_telecaller_id: uuid.UUID
-    reason: str = Field(min_length=1, max_length=1000)
+    reason: str = Field(default="", max_length=1000)
 
 
 class LogCallRequest(BaseModel):
@@ -126,17 +126,6 @@ class LogCallRequest(BaseModel):
             raise ValueError(
                 f"'{self.outcome.value}' is a legacy outcome and can no longer be logged."
             )
-        return self
-
-    @model_validator(mode="after")
-    def _other_requires_notes(self) -> LogCallRequest:
-        """"Other" is the escape hatch for a situation none of the fixed
-        statuses cover -- worthless without the telecaller's own
-        explanation, so (unlike every other outcome) `notes` is mandatory
-        here, never optional.
-        """
-        if self.outcome == TelecallingStatus.OTHER and not (self.notes and self.notes.strip()):
-            raise ValueError("notes is required when outcome is 'other'.")
         return self
 
 

@@ -485,7 +485,10 @@ class PlatformInventoryService:
             await self.inventory.apply_marketplace_stock_effect(
                 product_id=original.product_id,
                 quantity_delta=-original_effect.quantity_delta,
-                reason=f"{label} reversed: {original.quantity_packets} packets - {reason}",
+                reason=(
+                    f"{label} reversed: {original.quantity_packets} packets"
+                    + (f" - {reason}" if reason else "")
+                ),
                 actor=actor,
                 product_marketplace_movement_id=reversal.id,
                 catalog_variant_id=original_effect.catalog_variant_id,
@@ -503,8 +506,6 @@ class PlatformInventoryService:
         already true when they were recorded and are never restated.
         """
         cleaned = (reason or "").strip()
-        if not cleaned:
-            raise ValidationError("A reason is required.")
         original = await self._load_correctable(movement_id)
         today = ist_today()
         try:
@@ -538,8 +539,6 @@ class PlatformInventoryService:
         before OMS-stock linking) also brings the OMS total in line.
         """
         cleaned = (reason or "").strip()
-        if not cleaned:
-            raise ValidationError("A reason is required.")
         if quantity_packets <= 0:
             raise ValidationError("Quantity must be a positive number.")
         original = await self._load_correctable(movement_id)
@@ -589,7 +588,7 @@ class PlatformInventoryService:
                 quantity_delta=delta,
                 reason=(
                     f"{label} (edited {original.quantity_packets} -> {quantity_packets}): "
-                    f"{quantity_packets} packets - {cleaned}"
+                    f"{quantity_packets} packets" + (f" - {cleaned}" if cleaned else "")
                 ),
                 actor=actor,
                 product_marketplace_movement_id=replacement.id,

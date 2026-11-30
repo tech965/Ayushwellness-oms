@@ -217,21 +217,20 @@ class Settings(BaseSettings):
     BLUE_DART_CLIENT_ID: str | None = None
     BLUE_DART_CLIENT_SECRET: str | None = None
 
-    # --- NimbusPost (optional — connected when NIMBUSPOST_EMAIL/
-    # NIMBUSPOST_PASSWORD are present; the API never fails to start
-    # without them). Confirmed live auth (business + NimbusPost's
-    # official SDK source, 2026-11-20): POST users/login with
-    # email+password returns a bearer token, used as
-    # `Authorization: Bearer {token}` against NIMBUSPOST_API_URL.
-    # NIMBUSPOST_API_KEY is already provisioned in this deployment but is
-    # NOT used by that login flow -- kept here, unused, until its actual
-    # purpose (e.g. the SDK's separate legacy NP-API-KEY header scheme,
-    # or a webhook signing secret) is audited; never deleted per
-    # instruction. ---
-    NIMBUSPOST_EMAIL: str | None = None
-    NIMBUSPOST_PASSWORD: str | None = None
+    # --- NimbusPost (optional — connected when NIMBUSPOST_API_KEY/
+    # NIMBUSPOST_API_SECRET are present; the API never fails to start
+    # without them). Migrated to NimbusPost's official Partner API v2
+    # (confirmed via NimbusPost support + official v2 docs,
+    # api-v2.nimbuspost.com/docs/reference/v2, 2026-11-26): no login
+    # step -- every request carries `x-api-key`/`x-api-secret` headers
+    # directly against NIMBUSPOST_BASE_URL. Replaces the old v1
+    # email+password -> bearer-token scheme (NIMBUSPOST_EMAIL/
+    # NIMBUSPOST_PASSWORD/NIMBUSPOST_API_URL), now removed -- nothing
+    # else in the codebase referenced them (confirmed by grep before
+    # removal). ---
     NIMBUSPOST_API_KEY: str | None = None
-    NIMBUSPOST_API_URL: str = "https://api.nimbuspost.com/v1/"
+    NIMBUSPOST_API_SECRET: str | None = None
+    NIMBUSPOST_BASE_URL: str = "https://api-v2.nimbuspost.com"
     # Webhook subscription signing secret (New/v2 format, `x-nimbus-
     # signature: sha256=<hex HMAC-SHA256>`) -- shown once in the
     # `POST /v2/webhooks` response when the subscription is created, and

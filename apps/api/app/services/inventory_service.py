@@ -711,8 +711,6 @@ class InventoryService:
         """
         if quantity_to_add <= 0:
             raise ValidationError("Quantity to add must be a positive number.")
-        if not reason or not reason.strip():
-            raise ValidationError("A reason is required for a manual stock adjustment.")
 
         variant = await self.variants.get_for_update(variant_id)
         if variant is None:
@@ -813,8 +811,6 @@ class InventoryService:
         """
         if quantity_to_add <= 0:
             raise ValidationError("Quantity to add must be a positive number.")
-        if not reason or not reason.strip():
-            raise ValidationError("A reason is required for a manual stock adjustment.")
 
         cv = await self.catalog_variants.get_by_id(catalog_variant_id)
         if cv is None:

@@ -167,7 +167,7 @@ export interface ProductMarketplaceMovementCreateInput {
 }
 
 /** Edit appends a reversal + a replacement; Undo appends a reversal. The
- * original row is never changed. A reason is required for the audit trail.
+ * original row is never changed. The reason is optional.
  */
 export interface ProductMarketplaceMovementEditInput {
   quantity_packets: number

@@ -571,7 +571,7 @@ async def test_an_edited_movement_can_be_edited_again_via_its_replacement(
 
 @pytest.mark.parametrize(
     ("packets", "reason", "expected"),
-    [(20, "same", 422), (0, "x", 422), (-3, "x", 422), (15, "", 422), (15, "   ", 422)],
+    [(20, "same", 422), (0, "x", 422), (-3, "x", 422)],
 )
 async def test_edit_validation(
     db_session: AsyncSession, make_authenticated_client, packets: int, reason: str, expected: int
@@ -586,14 +586,14 @@ async def test_edit_validation(
     assert await _count(db_session, ProductMarketplaceMovement) == 1  # nothing written
 
 
-async def test_undo_requires_a_reason(db_session: AsyncSession, make_authenticated_client) -> None:
+async def test_undo_reason_is_optional(db_session: AsyncSession, make_authenticated_client) -> None:
     product, cvs, _ = await _herbal(db_session)
     async with await make_authenticated_client(db_session, permission_codes=PERMS) as client:
         sale = (
             await _post(client, product.id, "amazon", "sale", 20, cv=cvs["Gold Packet"])
         ).json()["data"]
-        assert (await _undo(client, sale["id"], "  ")).status_code == 422
-    assert await _count(db_session, ProductMarketplaceMovement) == 1
+        assert (await _undo(client, sale["id"], "  ")).status_code == 201
+    assert await _count(db_session, ProductMarketplaceMovement) == 2
 
 
 async def test_edit_and_undo_need_inventory_manage_and_a_real_movement(

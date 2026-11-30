@@ -329,7 +329,7 @@ function SingleSkuAddStockDialog({ group }: { group: OmsCatalogVariant }) {
 
   const parsed = Number(quantity)
   const valid = quantity !== "" && Number.isInteger(parsed) && parsed > 0
-  const canSave = Boolean(variant) && valid && reason.trim().length > 0
+  const canSave = Boolean(variant) && valid
 
   async function save() {
     if (!variant) return
@@ -431,7 +431,7 @@ function MultiSkuAddStockDialog({ group }: { group: OmsCatalogVariant }) {
 
   const parsed = Number(quantity)
   const valid = quantity !== "" && Number.isInteger(parsed) && parsed > 0
-  const canSave = Boolean(catalogVariantId) && valid && reason.trim().length > 0
+  const canSave = Boolean(catalogVariantId) && valid
 
   async function save() {
     if (!catalogVariantId) return
@@ -811,7 +811,7 @@ function OmsVariantHistory({
       cell: (row) =>
         row.shipment_id ? "Shipment" : row.rto_id ? "RTO" : row.order_id ? "Order" : "—",
     },
-    { id: "reason", header: "Reason", cell: (row) => row.reason ?? "—" },
+    { id: "reason", header: "Reason", cell: (row) => row.reason || "—" },
     { id: "actor", header: "Actor/source", cell: (row) => row.actor_label },
   ]
 
@@ -883,7 +883,7 @@ function CatalogVariantTotalAdjustmentHistory({ group }: { group: OmsCatalogVari
       header: "Stock Balance",
       cell: (row) => `${row.quantity_after} ${unitWord}`,
     },
-    { id: "reason", header: "Reason", cell: (row) => row.reason },
+    { id: "reason", header: "Reason", cell: (row) => row.reason || "—" },
     { id: "actor", header: "Actor/source", cell: (row) => row.actor_label },
   ]
 
