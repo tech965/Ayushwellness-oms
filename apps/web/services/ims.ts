@@ -9,6 +9,8 @@ import type {
   CatalogVariantHit,
   CategoriesOverview,
   Dashboard,
+  DeliveredShipments,
+  ShipmentTimeline,
   ImsItem,
   ImsItemDetail,
   ImsWarehouse,
@@ -161,6 +163,35 @@ export function useStock(params: Params) {
     queryKey: ["ims", "stock", params],
     queryFn: () => get<StockOverview>("/stock", params),
     placeholderData: (p) => p,
+  })
+}
+
+/** Stock Delivered page: read-only customer shipments (one row per AWB)
+ * from the persisted Shiprocket Order/Shipment/ShipmentEvent records. */
+export function useDeliveredShipments(params: Params) {
+  return useQuery({
+    queryKey: ["ims", "delivered", params],
+    queryFn: () => get<DeliveredShipments>("/delivered", params),
+    placeholderData: (p) => p,
+    retry: false,
+  })
+}
+
+export function useDeliveredCouriers() {
+  return useQuery({
+    queryKey: ["ims", "delivered", "couriers"],
+    queryFn: () => get<{ items: { id: string; name: string }[] }>("/delivered/couriers"),
+    staleTime: 5 * 60_000,
+    retry: false,
+  })
+}
+
+export function useShipmentTimeline(shipmentId: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ["ims", "delivered", "timeline", shipmentId],
+    queryFn: () => get<ShipmentTimeline>(`/delivered/${shipmentId}/events`),
+    enabled,
+    retry: false,
   })
 }
 

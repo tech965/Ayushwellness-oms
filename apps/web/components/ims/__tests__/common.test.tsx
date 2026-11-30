@@ -25,6 +25,7 @@ describe("IMS helpers", () => {
       "/ims/warehouses",
       "/ims/stock",
       "/ims/transfers",
+      "/ims/delivered",
       "/ims/history",
     ])
   })
