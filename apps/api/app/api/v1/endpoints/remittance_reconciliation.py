@@ -59,7 +59,7 @@ from app.services import cod_remittance_recon_service as cod_mod
 from app.services import prepaid_remittance_recon_service as prepaid_mod
 from app.services import remittance_upload_parser as parser
 from app.services.cashfree_gateway_sync_service import (
-    QUEUE_TTL,
+    MANUAL_SYNC_MESSAGE_TTL,
     CashfreeGatewaySyncService,
 )
 from app.services.remittance_bank_service import BankStatementService
@@ -679,7 +679,7 @@ async def _publish_manual_sync(
                 date_to.isoformat() if date_to else None,
             ],
             retry=False,
-            expires=int(QUEUE_TTL.total_seconds()),
+            expires=int(MANUAL_SYNC_MESSAGE_TTL.total_seconds()),
         ),
         timeout=ENQUEUE_TIMEOUT_SECONDS,
     )
