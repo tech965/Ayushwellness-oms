@@ -721,6 +721,7 @@ const PREPAID_SUMMARY: RemittanceSummary = {
     unmatched_bank_credits: { count: 1, amount: "555.00" },
     reconciled: { count: 1, amount: "976.40" },
     pending: { count: 1, amount: "1000.00" },
+    bank_remaining: { count: 6, amount: "4529.20" },
   },
   percentages: [
     {
@@ -812,21 +813,22 @@ describe("Prepaid remittance dashboard", () => {
     ).toBeInTheDocument()
   })
 
-  it("shows exactly the nine required prepaid cards, plus the supporting figures", () => {
+  it("shows exactly the three primary prepaid cards, plus the detailed/supporting figures", () => {
     renderWithProviders(<RemittanceDashboard module="prepaid" />)
     expect(cardLabels("kpi-grid")).toEqual([
       "Total Prepaid Collected",
+      "Settlement Received in Bank",
+      "Pending Settlement",
+    ])
+    expect(cardLabels("kpi-grid-supporting")).toEqual([
       "Total Settlement Received",
-      "Settlement Pending",
+      "Settlement Not Yet Reported",
       "Gateway Charges",
       "GST",
       "Refunds",
       "Settlement Difference",
       "Unmatched Transactions",
       "Reconciled Transactions",
-    ])
-    expect(cardLabels("kpi-grid-supporting")).toEqual([
-      "Prepaid Bank Confirmed",
       "Unmatched Bank Credits",
       "Total Prepaid Orders",
       "Expected Net Settlement",
@@ -842,14 +844,25 @@ describe("Prepaid remittance dashboard", () => {
     expect(card("Total Settlement Received")).toHaveTextContent(
       "Prepaid bank confirmed ₹976.40"
     )
-    expect(card("Prepaid Bank Confirmed").querySelector("p.text-3xl")).toHaveTextContent(
-      "₹976.40"
+    // "Settlement Received in Bank" is bank-statement-confirmed money only --
+    // never a gateway "success" status alone.
+    expect(
+      card("Settlement Received in Bank").querySelector("p.text-3xl")
+    ).toHaveTextContent("₹976.40")
+    expect(card("Settlement Received in Bank")).toHaveTextContent(
+      "Bank-statement-confirmed credits only"
     )
     expect(card("Settlement Difference")).toHaveTextContent(
       "Expected net − Total Settlement Received"
     )
     expect(card("Unmatched Transactions")).toHaveTextContent("₹300.00 gateway-reported")
     expect(card("Unmatched Bank Credits")).toHaveTextContent("₹555.00")
+    // "Pending Settlement" is outstanding expected settlement -- expected net
+    // minus bank-confirmed, never merely "no settlement line reported yet".
+    expect(
+      card("Pending Settlement").querySelector("p.text-3xl")
+    ).toHaveTextContent("₹4,529.20")
+    expect(card("Pending Settlement")).toHaveTextContent("Outstanding expected settlement")
   })
 
   it.each([
@@ -860,9 +873,10 @@ describe("Prepaid remittance dashboard", () => {
     ["Refunds", "refunds"],
     ["Expected Net Settlement", "expected_net"],
     ["Total Settlement Received", "reported_settlement"],
-    ["Prepaid Bank Confirmed", "bank_settlement"],
+    ["Settlement Received in Bank", "bank_settlement"],
     ["Settlement Difference", "difference"],
-    ["Settlement Pending", "pending"],
+    ["Settlement Not Yet Reported", "pending"],
+    ["Pending Settlement", "bank_remaining"],
     ["Reconciled Transactions", "reconciled"],
     ["Reconciliation Completion", "reconciled"],
   ])("clicking %s lists the %s records", async (label, kpi) => {
@@ -1246,7 +1260,7 @@ describe("reported and bank-confirmed stay separate", () => {
 
   it.each([
     ["Total Settlement Received", "4529.20", "5", "Not proof of a bank credit"],
-    ["Prepaid Bank Confirmed", "976.40", "1", "covered by actual bank credits"],
+    ["Settlement Received in Bank", "976.40", "1", "covered by actual bank credits"],
     ["Settlement Difference", "976.40", "3", "− Total Settlement Received"],
   ])(
     "%s drilldown shows its definition and checks its own card",
@@ -1343,8 +1357,8 @@ describe("bank confirmation, adjustments and unverified statuses", () => {
   it("adds no KPI cards: the grids are unchanged", () => {
     setup(withPosition)
     renderWithProviders(<RemittanceDashboard module="prepaid" />)
-    expect(cardLabels("kpi-grid")).toHaveLength(9)
-    expect(cardLabels("kpi-grid-supporting")).toHaveLength(5)
+    expect(cardLabels("kpi-grid")).toHaveLength(3)
+    expect(cardLabels("kpi-grid-supporting")).toHaveLength(12)
   })
 
   it.each([
