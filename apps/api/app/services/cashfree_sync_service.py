@@ -228,6 +228,7 @@ class CashfreeSyncService:
                         if kwargs is None:
                             result.skipped += 1
                             continue
+                        result.settlement_ids.append(kwargs["cf_settlement_id"])
                         _, created = await self.settlements.upsert_by_cf_settlement_id(**kwargs)
                         await self.session.commit()
                     except Exception as exc:  # noqa: BLE001 - one bad row must not kill the sync
@@ -249,6 +250,7 @@ class CashfreeSyncService:
                 if cursor is None or not rows:
                     break
 
+            result.settlement_ids = sorted(set(result.settlement_ids))
             logger.info(
                 "cashfree_sync_settlements_completed",
                 fetched=result.fetched,

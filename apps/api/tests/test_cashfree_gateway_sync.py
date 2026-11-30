@@ -175,7 +175,9 @@ class FakeCashfree:
         async def settlements(
             self, *, start_date=None, end_date=None, settlement_status=None, cursor=None, limit=1000
         ):
-            outer.calls.append(("settlements", {"cursor": cursor}))
+            outer.calls.append(
+                ("settlements", {"start_date": start_date, "end_date": end_date, "cursor": cursor})
+            )
             if outer.fail_lots:
                 raise outer.fail_lots
             return page(outer.lots, cursor)
@@ -451,6 +453,62 @@ async def test_full_sync_pages_matches_and_is_idempotent(db_session, monkeypatch
     assert (await db_session.execute(select(func.count(CashfreeSettlement.id)))).scalar() == 1
 
 
+async def test_settlement_lines_are_chained_by_settlement_id_not_by_date_range(
+    db_session, monkeypatch
+):
+    """`/pg/settlement/recon` must be driven by the `cf_settlement_id`s the
+    `settlements` step (`/pg/settlements`) just found this run -- Cashfree's
+    own documented pattern -- never by an independently re-derived date
+    range. Two settlement lots in one `/pg/settlements` page must produce a
+    `/pg/settlement/recon` call filtered by exactly those two ids, with no
+    `start_date`/`end_date` in its filters at all.
+    """
+    fake = FakeCashfree(
+        monkeypatch,
+        lots=[[lot_row(cf_settlement_id="S1"), lot_row(cf_settlement_id="S2", utr="UTR2")]],
+        lines=[[recon_row(event_id="E1", order_id="AWL1", cf_payment_id="P1", cf_settlement_id="S1")]],
+    )
+    result = await CashfreeGatewaySyncService(db_session).sync(trigger="manual")
+    assert result["status"] == "ok", result
+
+    recon_calls = [kwargs for name, kwargs in fake.calls if name == "settlement_recon"]
+    assert len(recon_calls) == 1
+    assert set(recon_calls[0]["cf_settlement_ids"]) == {"S1", "S2"}
+    assert "start_date" not in recon_calls[0]
+    assert "end_date" not in recon_calls[0]
+
+
+async def test_settlement_lines_step_makes_no_recon_call_when_no_settlements_found(
+    db_session, monkeypatch
+):
+    """No settlement lots fetched this run -> nothing to chain into
+    `/pg/settlement/recon` -> that endpoint must not be called at all,
+    never fall back to guessing a date range.
+    """
+    fake = FakeCashfree(monkeypatch)  # default: lots=[[]], lines=[[]]
+    result = await CashfreeGatewaySyncService(db_session).sync(trigger="manual")
+    assert result["status"] == "ok", result
+    assert result["steps"]["settlement_lines"]["pages"] == 0
+    assert result["steps"]["settlement_lines"]["fetched"] == 0
+    assert fake.count("settlement_recon") == 0
+
+
+async def test_settlement_ids_chunk_across_many_settlements_in_one_sync(db_session, monkeypatch):
+    """More settlement ids than fit in one `chunks()` batch (400) must
+    still all be chained into `/pg/settlement/recon`, split across multiple
+    calls -- never silently truncated to the first batch.
+    """
+    many_lots = [lot_row(cf_settlement_id=f"S{i}") for i in range(450)]
+    fake = FakeCashfree(monkeypatch, lots=[many_lots])
+    result = await CashfreeGatewaySyncService(db_session).sync(trigger="manual")
+    assert result["status"] == "ok", result
+
+    recon_calls = [kwargs for name, kwargs in fake.calls if name == "settlement_recon"]
+    assert len(recon_calls) == 2  # 450 ids / 400-per-chunk default
+    all_ids = {i for call in recon_calls for i in call["cf_settlement_ids"]}
+    assert all_ids == {f"S{i}" for i in range(450)}
+
+
 async def test_settlement_lots_import_with_no_orders_in_the_database_at_all(
     db_session, monkeypatch
 ):
@@ -634,15 +692,22 @@ async def test_partial_failure_is_recorded_retried_and_does_not_advance_watermar
 
 
 async def test_next_sync_resumes_from_watermark_with_lookback(db_session, monkeypatch):
+    """The sync window (initial lookback, then watermark-based lookback) is
+    exercised by `transactions`/`settlements` (`/pg/recon`, `/pg/settlements`
+    -- both still date-driven). `settlement_lines` (`/pg/settlement/recon`)
+    no longer takes a date range at all -- it's chained off whichever
+    `cf_settlement_id`s the `settlements` step just found (see `_sync_lines`),
+    so it is deliberately not asserted here.
+    """
     fake = FakeCashfree(monkeypatch)
     svc = CashfreeGatewaySyncService(db_session)
     await svc.sync(trigger="manual")
-    first_call = next(c for n, c in fake.calls if n == "settlement_recon")
+    first_call = next(c for n, c in fake.calls if n == "settlements")
     start1 = datetime.fromisoformat(first_call["start_date"].replace("Z", "+00:00"))
     assert (NOW - start1) >= timedelta(days=settings.CASHFREE_SYNC_INITIAL_DAYS - 1)
     fake.calls.clear()
     await svc.sync(trigger="scheduled")
-    second = next(c for n, c in fake.calls if n == "settlement_recon")
+    second = next(c for n, c in fake.calls if n == "settlements")
     start2 = datetime.fromisoformat(second["start_date"].replace("Z", "+00:00"))
     assert (datetime.now(UTC) - start2) < timedelta(days=settings.CASHFREE_SYNC_LOOKBACK_DAYS + 1)
 

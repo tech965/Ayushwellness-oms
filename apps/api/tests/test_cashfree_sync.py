@@ -398,6 +398,40 @@ async def test_sync_settlements_creates_and_is_idempotent(
     assert count == 1
 
 
+async def test_sync_settlements_result_carries_settlement_ids_for_chaining(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`CashfreeSyncResult.settlement_ids` is what
+    `CashfreeGatewaySyncService.sync()` chains into the `/pg/settlement/recon`
+    step -- must contain every `cf_settlement_id` fetched this run,
+    deduplicated, and nothing else.
+    """
+    fake, _ = _settlement_paginated_stub(
+        [
+            [_settlement_row(cf_settlement_id="stl_1")],
+            [_settlement_row(cf_settlement_id="stl_2"), _settlement_row(cf_settlement_id="stl_1")],
+        ]
+    )
+    monkeypatch.setattr(CashfreeClient, "get_settlements", fake)
+
+    result = await CashfreeSyncService(db_session).sync_settlements(_FROM, _TO)
+    assert result.settlement_ids == ["stl_1", "stl_2"]
+
+
+async def test_sync_transactions_result_never_carries_settlement_ids(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`settlement_ids` is populated only by `sync_settlements` -- `/pg/recon`
+    has no settlement concept, so `sync_transactions`'s result must never
+    carry any.
+    """
+    fake, _ = _paginated_stub([[_recon_row(order_id="AWL1", cf_payment_id="P1")]])
+    monkeypatch.setattr(CashfreeClient, "get_reconciliation", fake)
+
+    result = await CashfreeSyncService(db_session).sync_transactions(_FROM, _TO)
+    assert result.settlement_ids == []
+
+
 async def test_sync_settlements_updates_status_in_place_not_as_duplicate(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:

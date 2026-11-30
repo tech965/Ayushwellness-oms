@@ -201,6 +201,12 @@ class CashfreeSyncResult(BaseModel):
     skipped: int = 0
     failures: int = 0
     errors: list[str] = Field(default_factory=list)
+    # Populated only by `sync_settlements` -- every `cf_settlement_id` seen in
+    # this run, so the gateway sync orchestrator can chain straight into
+    # `POST /settlement/recon` filtered by `cf_settlement_ids` for exactly
+    # the settlements this run actually found, instead of re-querying by
+    # date range a second time. Always empty for `sync_transactions`.
+    settlement_ids: list[str] = Field(default_factory=list)
 
 
 # --- Settlements (POST /payments/cashfree/settlements/sync,
