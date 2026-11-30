@@ -558,6 +558,7 @@ function prepaidCards(s: RemittanceSummary): KpiCard[] {
   const count = (k: string) => Number(num(s, k, "count"))
   const amt = (k: string) => String(num(s, k, "amount"))
   return [
+    // --- Primary KPIs: exactly three ---------------------------------
     {
       key: "gross",
       label: "Total Prepaid Collected",
@@ -568,6 +569,25 @@ function prepaidCards(s: RemittanceSummary): KpiCard[] {
       accent: "violet",
     },
     {
+      key: "bank",
+      label: "Settlement Received in Bank",
+      value: rupees(amt("bank_settlement")),
+      detail: `${count("bank_settlement")} orders · ${share(amt("bank_settlement"), amt("reported_settlement"))} of settlement received`,
+      description: `Bank-statement-confirmed credits only -- a gateway "success" alone is never counted: ${evidenceSplit(s, "bank_settlement")}`,
+      drill: "bank_settlement",
+      accent: "green",
+    },
+    {
+      key: "outstanding",
+      label: "Pending Settlement",
+      value: rupees(amt("bank_remaining")),
+      detail: `${count("bank_remaining")} orders · ${share(amt("bank_remaining"), expectedNet)} of expected net`,
+      description: "Outstanding expected settlement not yet bank-confirmed -- expected net minus the amount bank-confirmed, per order and never below zero. Not merely orders with no settlement reported at all",
+      drill: "bank_remaining",
+      accent: "amber",
+    },
+    // --- Detailed figures: moved into the supporting / reports views -
+    {
       key: "received",
       label: "Total Settlement Received",
       value: rupees(amt("reported_settlement")),
@@ -575,15 +595,17 @@ function prepaidCards(s: RemittanceSummary): KpiCard[] {
       description: "Successful net settlement reported by the gateway. Not bank proof",
       drill: "reported_settlement",
       accent: "green",
+      supporting: true,
     },
     {
       key: "pending",
-      label: "Settlement Pending",
+      label: "Settlement Not Yet Reported",
       value: rupees(amt("pending")),
       detail: `${count("pending")} orders · ${share(count("pending"), paid)} of paid orders`,
       description: "Paid, with no successful gateway-reported settlement yet",
       drill: "pending",
-      accent: "amber",
+      accent: "red",
+      supporting: true,
     },
     {
       key: "charges",
@@ -593,6 +615,7 @@ function prepaidCards(s: RemittanceSummary): KpiCard[] {
       description: "From Cashfree settlements / uploaded reports",
       drill: "charges",
       accent: "orange",
+      supporting: true,
     },
     {
       key: "gst",
@@ -602,6 +625,7 @@ function prepaidCards(s: RemittanceSummary): KpiCard[] {
       description: "GST on gateway charges",
       drill: "gst",
       accent: "orange",
+      supporting: true,
     },
     {
       key: "refunds",
@@ -611,6 +635,7 @@ function prepaidCards(s: RemittanceSummary): KpiCard[] {
       description: "Completed refunds on these orders",
       drill: "refunds",
       accent: "red",
+      supporting: true,
     },
     {
       key: "difference",
@@ -620,6 +645,7 @@ function prepaidCards(s: RemittanceSummary): KpiCard[] {
       description: "Expected net − Total Settlement Received",
       drill: "difference",
       accent: "amber",
+      supporting: true,
     },
     {
       key: "unmatched",
@@ -629,6 +655,7 @@ function prepaidCards(s: RemittanceSummary): KpiCard[] {
       description: "Settlement lines with no prepaid order",
       drill: "unmatched",
       accent: "orange",
+      supporting: true,
     },
     {
       key: "reconciled",
@@ -637,15 +664,6 @@ function prepaidCards(s: RemittanceSummary): KpiCard[] {
       detail: `${rupees(amt("reconciled"))} expected net`,
       description: "Settlement received equals expected net and is bank-confirmed",
       drill: "reconciled",
-      accent: "green",
-    },
-    {
-      key: "bank",
-      label: "Prepaid Bank Confirmed",
-      value: rupees(amt("bank_settlement")),
-      detail: `${count("bank_settlement")} orders · ${share(amt("bank_settlement"), amt("reported_settlement"))} of settlement received`,
-      description: `Actual bank credits: ${evidenceSplit(s, "bank_settlement")}`,
-      drill: "bank_settlement",
       accent: "green",
       supporting: true,
     },
