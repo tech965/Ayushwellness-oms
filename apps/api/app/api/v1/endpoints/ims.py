@@ -23,7 +23,7 @@ from app.models.auth import User
 from app.models.ims import PACKAGING_UNITS, ImsItem
 from app.schemas import ims as s
 from app.schemas.response import ApiResponse
-from app.services import ims_catalog, ims_reports
+from app.services import ims_catalog, ims_delivered_service, ims_reports
 from app.services.ims_service import IMSService
 
 router = APIRouter()
@@ -192,6 +192,47 @@ async def catalog_variants(
     return ApiResponse(
         data={"items": items, "total": total, "offset": offset, "has_more": offset + len(items) < total}
     )
+
+
+@router.get("/delivered", response_model=ApiResponse[dict])
+async def stock_delivered(
+    q: str | None = Query(default=None, max_length=120),
+    status: str | None = Query(default=None, max_length=32),
+    courier_id: uuid.UUID | None = None,
+    date_field: str = Query(default="dispatch", pattern="^(dispatch|delivered)$"),
+    date_from: date | None = None,
+    date_to: date | None = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=100),
+    session: AsyncSession = Depends(get_db),
+    _: User = Depends(require_permission(READ)),
+) -> ApiResponse[dict]:
+    """Stock Delivered: one row per customer shipment (AWB), read-only.
+    Never writes anything and never calls Shiprocket -- see
+    `ims_delivered_service` for how parcel contents are attributed."""
+    data = await ims_delivered_service.list_delivered_shipments(
+        session, q=q, status=status, courier_id=courier_id, date_field=date_field,
+        date_from=date_from, date_to=date_to, page=page, page_size=page_size,
+    )
+    return ApiResponse(data=data)
+
+
+@router.get("/delivered/couriers", response_model=ApiResponse[dict])
+async def stock_delivered_couriers(
+    session: AsyncSession = Depends(get_db),
+    _: User = Depends(require_permission(READ)),
+) -> ApiResponse[dict]:
+    return ApiResponse(data={"items": await ims_delivered_service.courier_options(session)})
+
+
+@router.get("/delivered/{shipment_id}/events", response_model=ApiResponse[dict])
+async def stock_delivered_timeline(
+    shipment_id: uuid.UUID,
+    session: AsyncSession = Depends(get_db),
+    _: User = Depends(require_permission(READ)),
+) -> ApiResponse[dict]:
+    """Persisted tracking events for one shipment, newest first (read-only)."""
+    return ApiResponse(data=await ims_delivered_service.shipment_timeline(session, shipment_id))
 
 
 @router.get("/categories", response_model=ApiResponse[dict])
