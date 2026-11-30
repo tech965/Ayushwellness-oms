@@ -451,6 +451,58 @@ async def test_full_sync_pages_matches_and_is_idempotent(db_session, monkeypatch
     assert (await db_session.execute(select(func.count(CashfreeSettlement.id)))).scalar() == 1
 
 
+async def test_settlement_lots_import_with_no_orders_in_the_database_at_all(
+    db_session, monkeypatch
+):
+    """`CashfreeSettlement` ("settlement lots", from `POST /settlements`) is
+    keyed purely on Cashfree's own `cf_settlement_id` -- it carries no
+    order/payment reference and never depends on any Shopify-order match.
+    Importing it must succeed even when the OMS has zero `Order` rows,
+    proving the lots step is fully independent of order-matching outcomes
+    elsewhere in the same sync.
+    """
+    FakeCashfree(monkeypatch, lots=[[lot_row(cf_settlement_id="S-NOORDER")]])
+    result = await CashfreeGatewaySyncService(db_session).sync(trigger="manual")
+    assert result["status"] == "ok", result
+    assert result["steps"]["settlements"]["applied"] == 1
+
+    lots = (await db_session.execute(select(CashfreeSettlement))).scalars().all()
+    assert len(lots) == 1
+    assert lots[0].cf_settlement_id == "S-NOORDER"
+
+
+async def test_unmatched_fastrr_order_id_line_is_preserved_not_discarded(db_session, monkeypatch):
+    """Cashfree's `order_details.order_id` for an order created via
+    Shiprocket Checkout (Fastrr) may be a Fastrr-assigned id that this OMS
+    has no corresponding `Order.order_number` for (see the Fastrr/Shopify
+    mapping investigation). Such a line must still be imported and kept
+    available for manual reconciliation -- never silently dropped just
+    because the id didn't resolve to an `Order`, and never resolved via
+    phone/amount/date fuzzy matching either.
+    """
+    fastrr_order_id = "fastrr_9f3c7a21"  # shaped like an opaque Fastrr id, not "#AWL..."
+    FakeCashfree(
+        monkeypatch,
+        lines=[[recon_row(event_id="E1", order_id=fastrr_order_id, cf_payment_id="P1")]],
+        lots=[[lot_row()]],
+    )
+    result = await CashfreeGatewaySyncService(db_session).sync(trigger="manual")
+    assert result["status"] == "ok", result
+
+    stored = await lines(db_session)
+    assert len(stored) == 1
+    line = stored[0]
+    # Preserved, visible, and identifiable -- not discarded.
+    assert line.order_ref == fastrr_order_id
+    assert line.gateway_transaction_id == "P1"
+    assert line.net_amount == D("976.40")
+    # Never guessed via fuzzy matching: no order exists with this id, so it
+    # stays genuinely unmatched rather than being attached to a "closest"
+    # order by amount/date/phone.
+    assert line.matched_order_id is None
+    assert line.match_method is None
+
+
 async def test_resync_updates_changed_line_in_place_and_keeps_manual_match(db_session, monkeypatch):
     other = await prepaid_order(db_session, "#AWL7", "1000.00")
     fake = FakeCashfree(

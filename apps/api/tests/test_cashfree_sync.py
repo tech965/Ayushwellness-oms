@@ -434,6 +434,47 @@ async def test_sync_settlements_updates_status_in_place_not_as_duplicate(
     assert count == 1
 
 
+async def test_sync_settlements_sends_iso8601_utc_date_boundaries(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`filters.start_date`/`end_date` on `POST /settlements` must be full
+    ISO 8601 UTC timestamps (Cashfree's own documented example:
+    "2022-07-20T00:00:00Z" / "2022-07-21T23:59:59Z"), never a date-only
+    string -- a date-only value previously sent here could silently fail
+    to match any settlement, surfacing as an honest-looking but wrong
+    zero-rows result.
+
+    Cashfree settles against India's banking calendar, so the requested
+    range means IST calendar days, not UTC ones -- IST is UTC+5:30, so an
+    IST day's boundaries are NOT the same instants as the UTC day's. This
+    asserts the exact UTC instants for 00:00:00 IST / 23:59:59 IST of
+    2026-11-01 / 2026-11-30, not merely "some ISO 8601 string".
+    """
+    calls: list[dict] = []
+
+    async def _fake(
+        self, *, start_date=None, end_date=None, settlement_status=None, cursor=None, limit=1000
+    ):  # noqa: ANN001
+        calls.append({"start_date": start_date, "end_date": end_date})
+        return {"data": [], "cursor": None}
+
+    monkeypatch.setattr(CashfreeClient, "get_settlements", _fake)
+
+    # 2026-11-01T20:00:00Z is already 2026-11-02 01:30 IST -- the start
+    # boundary must land on the IST day this instant actually falls on
+    # (Nov 2), not Nov 1, proving the conversion re-derives the calendar
+    # date in IST rather than just stamping a fixed offset onto the input.
+    date_from = datetime(2026, 11, 1, 20, 0, 0, tzinfo=UTC)
+    date_to = datetime(2026, 11, 30, 10, 0, 0, tzinfo=UTC)
+    await CashfreeSyncService(db_session).sync_settlements(date_from, date_to)
+
+    assert len(calls) == 1
+    # 2026-11-02T00:00:00 IST == 2026-11-01T18:30:00Z
+    assert calls[0]["start_date"] == "2026-11-01T18:30:00Z"
+    # 2026-11-30T23:59:59 IST == 2026-11-30T18:29:59Z
+    assert calls[0]["end_date"] == "2026-11-30T18:29:59Z"
+
+
 # --- Settlement analytics (derived summary) ------------------------------
 
 
