@@ -15,7 +15,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { getApiErrorMessage } from "@/lib/api-client"
 import { useAuth } from "@/lib/auth-context"
 import { newIdempotencyKey, resolveFinishedItem, useAdjust, useCategoriesOverview } from "@/services/ims"
-import type { CategoryOverviewEntry, CategoryOverviewGroup, NamedLocation, PackagingOption } from "@/types/ims"
+import type { CategoriesOverview, CategoryOverviewEntry, CategoryOverviewGroup, NamedLocation, PackagingOption } from "@/types/ims"
 
 /** "Warehouse 1" + code "251" -> "Warehouse 251"; "Office" + "402" -> "Office 402".
  * The label/grouping logic lives on the backend; this only formats it for display. */
@@ -54,9 +54,8 @@ function adjustmentTypeFor(txnType: string): "increase" | "decrease" {
 /** Add/reduce stock for one product (a flavour or product group on the
  * Categories page). Reuses the existing `/stock/adjustments` endpoint --
  * same negative-balance guard, idempotency and ledger/history recording as
- * every other stock change in the IMS. No SKU code is ever shown; when a
- * product has more than one packaging size, "Packaging" picks which one
- * without exposing its SKU. */
+ * every other stock change in the IMS. Only the product name and quantity
+ * are asked for: no SKU or pack size. */
 function ProductStockDialog({
   group,
   onClose,
@@ -66,7 +65,6 @@ function ProductStockDialog({
 }) {
   const adjust = useAdjust()
   const options = group.packaging_options
-  const [packagingSku, setPackagingSku] = React.useState<string | undefined>(options[0]?.sku)
   const [warehouse, setWarehouse] = React.useState<string>()
   const [txnType, setTxnType] = React.useState<string>("add")
   const [qty, setQty] = React.useState("")
@@ -74,10 +72,11 @@ function ProductStockDialog({
   const [resolving, setResolving] = React.useState(false)
   const [key] = React.useState(newIdempotencyKey)
 
-  const selected: PackagingOption | undefined = options.find((o) => o.sku === packagingSku)
+  // Stock is counted per product, so no pack size is asked for: new stock is
+  // recorded against the product's first one.
+  const selected: PackagingOption | undefined = options[0]
   const n = /^\d+$/.test(qty) ? Number(qty) : 0
-  const reasonOk = reason.trim().length >= 3
-  const invalid = !selected || !warehouse || n <= 0 || !reasonOk || adjust.isPending || resolving
+  const invalid = !selected || !warehouse || n <= 0 || adjust.isPending || resolving
 
   async function submit() {
     if (!selected || !warehouse) return
@@ -127,17 +126,6 @@ function ProductStockDialog({
           </div>
           {options.length === 0 && (
             <p className="text-destructive text-sm">This product isn&apos;t linked to Shopify yet, so stock can&apos;t be recorded for it here.</p>
-          )}
-          {options.length > 1 && (
-            <div className="space-y-1">
-              <Label>Packaging</Label>
-              <SimpleSelect
-                value={packagingSku}
-                onChange={setPackagingSku}
-                options={options.map((o) => ({ label: o.packaging, value: o.sku }))}
-                placeholder="Select packaging"
-              />
-            </div>
           )}
           <div className="space-y-1">
             <Label>Warehouse</Label>
@@ -232,6 +220,49 @@ function ProductRow({ group, locations }: { group: CategoryOverviewGroup; locati
   )
 }
 
+/** Adds the listed categories and everything they leave out, so this page's
+ * warehouse totals match the Dashboard, Stock Overview and History. */
+function WarehouseTotals({ data }: { data: CategoriesOverview }) {
+  const listed = (id: string) =>
+    data.items.reduce((sum, e) => sum + e.groups.reduce((n, g) => n + (g.by_warehouse[id] ?? 0), 0), 0)
+  const listedTotal = data.items.reduce((sum, e) => sum + e.total_stock, 0)
+  const rows = [
+    { label: "In the categories above", at: listed, total: listedTotal },
+    { label: "Other products (kits, bundles and uncategorised)", at: (id: string) => data.other_stock.by_warehouse[id] ?? 0, total: data.other_stock.total },
+    { label: "All finished stock", at: (id: string) => listed(id) + (data.other_stock.by_warehouse[id] ?? 0), total: listedTotal + data.other_stock.total },
+  ]
+  return (
+    <div className="bg-card overflow-x-auto rounded-lg border">
+      <Table>
+        <TableHeader>
+          <TableRow>
+            <TableHead>Warehouse totals</TableHead>
+            {data.locations.map((l) => (
+              <TableHead key={l.id} className="text-right">
+                {locationHeading(l)}
+              </TableHead>
+            ))}
+            <TableHead className="text-right">Total Stock</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {rows.map((row, i) => (
+            <TableRow key={row.label} className={i === rows.length - 1 ? "font-semibold" : undefined}>
+              <TableCell>{row.label}</TableCell>
+              {data.locations.map((l) => (
+                <TableCell key={l.id} className="text-right tabular-nums">
+                  {fmt(row.at(l.id))}
+                </TableCell>
+              ))}
+              <TableCell className="text-right tabular-nums">{fmt(row.total)}</TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+    </div>
+  )
+}
+
 function CategorySection({ entry, locations }: { entry: CategoryOverviewEntry; locations: NamedLocation[] }) {
   const [open, setOpen] = React.useState(false)
   return (
@@ -248,8 +279,7 @@ function CategorySection({ entry, locations }: { entry: CategoryOverviewEntry; l
         </span>
         <span className="text-muted-foreground flex items-center gap-5 text-sm">
           <span>
-            <span className="tabular-nums">{fmt(entry.total_products)}</span> products ·{" "}
-            <span className="tabular-nums">{fmt(entry.total_skus)}</span> SKUs
+            <span className="tabular-nums">{fmt(entry.total_products)}</span> products
           </span>
           <span className="text-foreground font-semibold tabular-nums">{fmt(entry.total_stock)} total stock</span>
         </span>
@@ -290,6 +320,7 @@ export default function ImsCategoriesPage() {
             {d.items.map((entry) => (
               <CategorySection key={entry.category} entry={entry} locations={d.locations} />
             ))}
+            <WarehouseTotals data={d} />
             {d.unclassified.length > 0 && (
               <div className="bg-muted/20 rounded-lg border border-dashed p-4">
                 <p className="text-sm font-medium">Not in Herbal Masala, Ayurvedic or Nutraceutical</p>

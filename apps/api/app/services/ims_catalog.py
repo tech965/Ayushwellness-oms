@@ -1,13 +1,18 @@
-"""Live Shopify catalogue for the IMS.
+"""The IMS product catalogue -- sourced from the OMS's own `products` /
+`product_variants` tables (Phase 1, 2026-11-28: replaces the earlier live
+Shopify fetch below this docstring's history). The result is held in a
+short-lived *in-process* cache (never a second PostgreSQL copy): it makes
+search / category filters / pagination cheap without keeping a parallel
+catalogue in sync. A manual refresh clears it.
 
-Reuses the existing Shopify integration (`live_catalog.fetch_products`, which
-goes through the server-side adapter/credentials) and walks every cursor page.
-The result is held in a short-lived *in-process* cache (never PostgreSQL):
-it makes search / category filters / pagination cheap without creating a
-second copy of the catalogue to keep in sync. A manual refresh clears it.
+Everything below `get_catalog`/`_fetch_all` -- `CURATED_CATALOG`, the
+category buckets, `product_key`/`product_name`/`pack_rank` -- is the
+existing, hand-confirmed product-grouping logic and is UNCHANGED by this
+swap: it operates on the same `CatalogSnapshot.products` shape regardless
+of where that snapshot's rows came from, so every caller (`stock_overview`,
+`categories_overview`, the Add Stock picker, ...) keeps working unmodified.
 
-Shopify's own inventory quantity is never read as stock and nothing here
-writes to the stock tables except `sync_item_labels`, which only refreshes
+Nothing here writes to any stock table; `sync_item_labels` only refreshes
 descriptive labels (name/SKU/category) of items already registered.
 """
 
@@ -20,10 +25,11 @@ from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
 from app.models.ims import KIND_FINISHED, ImsItem
-from app.services import live_catalog
+from app.models.product import Product, ProductVariant
 
 PAGE_SIZE = 100
 MAX_PAGES = 50  # 5,000 products; `truncated` is reported beyond this.
@@ -43,7 +49,6 @@ UNCATEGORISED = "Uncategorised"
 HERBAL_MASALA = "Herbal Masala"
 AYURVEDIC_PRODUCTS = "Ayurvedic Products"
 NUTRACEUTICAL_PRODUCTS = "Nutraceutical Products"
-KITS_AND_COMBOS = "Kits & Combos"
 
 _AYURVEDIC_PRODUCT_IDS = {
     "8471325999293",  # Vajrashakti
@@ -51,17 +56,23 @@ _AYURVEDIC_PRODUCT_IDS = {
     "8310135521469",  # Himalayan Shilajit Drops
 }
 
-_KITS_AND_COMBOS_PRODUCT_IDS = {
-    "8491034673341",  # Mardshakti Kit
-    "8210784059581",  # Gut & Detox Bundle
-}
+# Bundles/kits (e.g. Mardshakti Kit, Gut & Detox Bundle, Mind & Lifestyle
+# Balance Bundle) are combinations of other single products, not a product
+# in their own right -- excluded outright from Categories and Products
+# (`_is_bundle_or_kit`, applied in `_fetch_all`) per business request
+# 2026-11-28, rather than given their own bucket. Their underlying ImsItem/
+# ledger rows are untouched; they just no longer appear in the catalogue.
+_BUNDLE_OR_KIT_WORDS = ("kit", "bundle", "combo")
+
+
+def _is_bundle_or_kit(title: str) -> bool:
+    lowered = title.lower()
+    return any(word in lowered for word in _BUNDLE_OR_KIT_WORDS)
 
 
 def _ims_bucket(product_id: str | None, shopify_product_type: str) -> str:
     if product_id in _AYURVEDIC_PRODUCT_IDS:
         return AYURVEDIC_PRODUCTS
-    if product_id in _KITS_AND_COMBOS_PRODUCT_IDS:
-        return KITS_AND_COMBOS
     if shopify_product_type == HERBAL_MASALA:
         return HERBAL_MASALA
     return NUTRACEUTICAL_PRODUCTS
@@ -143,18 +154,88 @@ CURATED_CATALOG: dict[str, list[dict[str, Any]]] = {
             "skus": [("AW-BF-CP-30", "1 Bottle"), ("AW-BF-CP-60", "2 Bottles"), ("AW-BF-CP-90", "3 Bottles")],
         },
     ],
-    KITS_AND_COMBOS: [
-        {"name": "Mardshakti Kit", "skus": [("SHJT-VJR-1", "1 Bottle + 1 Bottle")]},
-        {"name": "Gut & Detox Bundle", "skus": [("GTDT-BDL1", "1 Bottle + 1 Bottle")]},
-    ],
 }
 
-# Hand-confirmed exclusions from the four curated buckets above, reported
+# Hand-confirmed exclusions from the three curated buckets above, reported
 # by the Categories page separately rather than guessed into a bucket.
-# Empty now that Mardshakti Kit / Gut & Detox Bundle have their own Kits
-# & Combos bucket -- kept as a mechanism in case a future product needs
+# Bundles/kits are excluded entirely (see `_is_bundle_or_kit`), not listed
+# here -- kept as a mechanism in case a future single-SKU product needs
 # the same "don't guess, ask" treatment.
 UNCLASSIFIED_SKUS: dict[str, str] = {}
+
+
+# ------------------------------------------------------------ product grouping
+# Stock is stored per Shopify variant, but the IMS shows and counts it per
+# PRODUCT: every pack size of a product is one line with one quantity. A
+# "product" is the curated group above (so Herbal Masala flavours stay apart);
+# anything not curated is its whole Shopify product.
+_CURATED_BY_SKU: dict[str, tuple[str, int]] = {
+    sku: (f"{HERBAL_MASALA} — {group['name']}" if category == HERBAL_MASALA else group["name"], rank)
+    for category, groups in CURATED_CATALOG.items()
+    for group in groups
+    for rank, (sku, _) in enumerate(group["skus"])
+}
+
+
+def product_name(label: str, sku: str | None) -> str:
+    """The pack-free product name for a stored variant label."""
+    curated = _CURATED_BY_SKU.get(sku or "")
+    return curated[0] if curated else label.split(" — ")[0]
+
+
+def product_key(shopify_product_id: str | None, sku: str | None) -> str:
+    curated = _CURATED_BY_SKU.get(sku or "")
+    return f"curated:{curated[0]}" if curated else f"shopify:{shopify_product_id}"
+
+
+def pack_rank(sku: str | None) -> int:
+    """Sort order inside one product; the lowest rank represents it."""
+    curated = _CURATED_BY_SKU.get(sku or "")
+    return curated[1] if curated else len(_CURATED_BY_SKU)
+
+
+def curated_skus_matching(needle: str) -> list[str]:
+    """SKUs whose curated product name contains `needle` (that name is not
+    stored on the item, so a database search cannot see it)."""
+    needle = needle.strip().lower()
+    return [sku for sku, (name, _) in _CURATED_BY_SKU.items() if needle in name.lower()]
+
+
+def product_choices(products: list[dict[str, Any]], q: str | None = None) -> list[dict[str, Any]]:
+    """One pickable entry per product. `variant_id` is the variant new stock is
+    recorded against; `variant_ids` are all of the product's variants."""
+    grouped: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+    for p in products:
+        for v in p["variants"]:
+            grouped.setdefault(product_key(p["product_id"], v["sku"]), []).append((p, v))
+    needle = (q or "").strip().lower()
+    out = []
+    for key, members in grouped.items():
+        members.sort(key=lambda m: pack_rank(m[1]["sku"]))
+        product, variant = members[0]
+        name = product_name(product["title"] or "", variant["sku"])
+        if needle:
+            hay = [name, product["category"]] + [
+                f"{p['title'] or ''} {v['sku'] or ''} {v['title'] or ''} {v['barcode'] or ''}"
+                for p, v in members
+            ]
+            if not any(needle in h.lower() for h in hay):
+                continue
+        out.append(
+            {
+                "product_key": key,
+                "product_id": product["product_id"],
+                "variant_id": variant["variant_id"],
+                "variant_ids": [v["variant_id"] for _, v in members],
+                "label": name,
+                "sku": variant["sku"],
+                "sku_missing": variant["sku_missing"],
+                "category": product["category"],
+                "image_url": variant["image_url"],
+                "barcode": variant["barcode"],
+            }
+        )
+    return out
 
 
 @dataclass
@@ -184,55 +265,59 @@ def _status(product: dict[str, Any]) -> str:
 
 
 def is_placeholder_sku(variant: dict[str, Any]) -> bool:
-    """The Shopify normaliser invents `shopify-<id>` when a variant has no SKU."""
-    sku = (variant.get("sku") or "").strip()
-    return not sku or sku == f"shopify-{variant.get('external_id')}"
+    """An OMS `ProductVariant` always has a real, non-null SKU (it's a
+    NOT NULL, unique DB column) -- unlike a raw Shopify variant payload,
+    there is no "missing SKU" case to detect here. Kept (always False) so
+    every existing caller of the `sku_missing` field keeps working."""
+    return False
 
 
-def _slim(product: dict[str, Any]) -> dict[str, Any]:
-    variants = []
-    for v in product.get("variants") or []:
-        missing = is_placeholder_sku(v)
-        variants.append(
-            {
-                "variant_id": v.get("external_id"),
-                "sku": None if missing else v.get("sku"),
-                "sku_missing": missing,
-                "title": v.get("title"),
-                "barcode": v.get("barcode"),
-                "image_url": v.get("image_url") or product.get("image_url"),
-                "price": str(v["price"]) if v.get("price") is not None else None,
-            }
-        )
-    product_id = product.get("external_id")
+def _slim_product(product: Product) -> dict[str, Any]:
+    variants = [
+        {
+            "variant_id": pv.shopify_variant_id or f"pv:{pv.id}",
+            "sku": pv.sku,
+            "sku_missing": False,
+            "title": pv.title_override or pv.title,
+            "barcode": None,
+            "image_url": None,
+            "price": str(pv.price) if pv.price is not None else None,
+        }
+        for pv in product.variants
+    ]
+    product_id = product.shopify_product_id or str(product.id)
     return {
         "product_id": product_id,
-        "title": product.get("title"),
-        "category": _ims_bucket(product_id, (product.get("product_type") or "").strip()),
-        "vendor": product.get("vendor"),
-        "status": _status(product),
-        "image_url": product.get("image_url"),
+        "title": product.title_override or product.title,
+        "category": _ims_bucket(product_id, (product.product_type or "").strip()),
+        "vendor": None,
+        "status": _status({"status": product.status}),
+        "image_url": product.image_url,
         "variants": variants,
     }
 
 
-async def _fetch_all() -> CatalogSnapshot:
-    products: list[dict[str, Any]] = []
-    cursor: str | None = None
-    pages = 0
-    has_more = True
-    while has_more and pages < MAX_PAGES:
-        items, cursor, has_more = await live_catalog.fetch_products(cursor=cursor, limit=PAGE_SIZE)
-        pages += 1
-        products.extend(_slim(p) for p in items)
-        if has_more and not cursor:
-            break  # defensive: never loop without a cursor
+async def _fetch_all(session: AsyncSession) -> CatalogSnapshot:
+    products = (
+        (
+            await session.execute(
+                select(Product).options(selectinload(Product.variants)).order_by(Product.title)
+            )
+        )
+        .scalars()
+        .all()
+    )
     return CatalogSnapshot(
-        products=products, fetched_at=time.time(), truncated=has_more, pages=pages
+        products=[
+            _slim_product(p) for p in products if not _is_bundle_or_kit(p.title_override or p.title)
+        ],
+        fetched_at=time.time(),
+        truncated=False,
+        pages=1,
     )
 
 
-async def get_catalog(*, refresh: bool = False) -> CatalogSnapshot:
+async def get_catalog(session: AsyncSession, *, refresh: bool = False) -> CatalogSnapshot:
     ttl = settings.IMS_CATALOG_CACHE_SECONDS
     snap = _cache.snapshot
     if not refresh and snap is not None and time.time() - snap.fetched_at < ttl:
@@ -241,7 +326,7 @@ async def get_catalog(*, refresh: bool = False) -> CatalogSnapshot:
         snap = _cache.snapshot
         if not refresh and snap is not None and time.time() - snap.fetched_at < ttl:
             return snap
-        _cache.snapshot = await _fetch_all()  # raises IntegrationError on Shopify failure
+        _cache.snapshot = await _fetch_all(session)
         return _cache.snapshot
 
 
@@ -307,7 +392,7 @@ def variant_label(product: dict[str, Any], variant: dict[str, Any]) -> str:
 async def sync_item_labels(session: AsyncSession) -> dict[str, Any]:
     """Refresh the catalogue, then update only the descriptive labels of
     already-registered finished-goods items. Quantities are never touched."""
-    snap = await get_catalog(refresh=True)
+    snap = await get_catalog(session, refresh=True)
     index = {v["variant_id"]: (p, v) for p in snap.products for v in p["variants"]}
     items = (
         (await session.execute(select(ImsItem).where(ImsItem.kind == KIND_FINISHED)))

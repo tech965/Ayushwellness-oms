@@ -81,7 +81,7 @@ class StockInRequest(BaseModel):
     warehouse_id: uuid.UUID
     item_id: uuid.UUID
     quantity: int = Qty
-    reason: str = Field(min_length=3, max_length=500)
+    reason: str = Field(default="", max_length=500)
     notes: str | None = Field(default=None, max_length=2000)
 
 
@@ -92,7 +92,7 @@ class AdjustmentRequest(BaseModel):
     adjustment_type: Literal["increase", "decrease", "damaged", "missing", "count_correction", "other"]
     direction: Literal["in", "out"] | None = None
     quantity: int = Qty
-    reason: str = Field(min_length=3, max_length=500)
+    reason: str = Field(default="", max_length=500)
     notes: str | None = Field(default=None, max_length=2000)
 
 

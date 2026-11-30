@@ -100,7 +100,7 @@ function StockInDialog({ product, onClose }: { product: PackagingProduct; onClos
         </div>
         <DialogFooter>
           <Button
-            disabled={!wh || n <= 0 || reason.trim().length < 3 || inward.isPending}
+            disabled={!wh || n <= 0 || inward.isPending}
             onClick={() =>
               inward.mutate(
                 { idempotency_key: key, warehouse_id: wh, item_id: product.units[unit as PackagingUnit]?.item_id, quantity: n, reason: reason.trim() },

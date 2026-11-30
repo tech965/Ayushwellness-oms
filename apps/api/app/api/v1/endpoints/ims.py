@@ -55,10 +55,11 @@ async def dashboard(
     data = await _svc(session, user).dashboard(
         warehouse_id=warehouse_id, category=category, q=q, date_from=date_from, date_to=date_to
     )
-    # Catalogue figures come live from Shopify; if Shopify is unreachable the
-    # stock figures still load and the catalogue block says why it is absent.
+    # Catalogue figures come from the OMS Products table; if that lookup
+    # fails the stock figures still load and the catalogue block says why
+    # it is absent.
     try:
-        snap = await ims_catalog.get_catalog()
+        snap = await ims_catalog.get_catalog(session)
         data["catalog"] = {
             **ims_catalog.catalog_stats(snap.products),
             "truncated": snap.truncated,
@@ -67,7 +68,7 @@ async def dashboard(
         data["warnings"] = []
     except IntegrationError as exc:
         data["catalog"] = None
-        data["warnings"] = [f"Shopify catalogue unavailable: {exc.message}"]
+        data["warnings"] = [f"Catalogue unavailable: {exc.message}"]
     data["categories"] = sorted(
         {*(await _svc(session, user).categories()), *({p["category"] for p in snap.products} if data["catalog"] else set())}
     )
@@ -108,7 +109,7 @@ async def catalog_products(
     session: AsyncSession = Depends(get_db),
     _: User = Depends(require_permission(READ)),
 ) -> ApiResponse[dict]:
-    snap = await ims_catalog.get_catalog()
+    snap = await ims_catalog.get_catalog(session)
     rows = ims_catalog.filter_products(
         snap.products, q=q, category=category, status=status, missing_sku=missing_sku
     )
@@ -137,7 +138,7 @@ async def catalog_product(
     session: AsyncSession = Depends(get_db),
     user: User = Depends(require_permission(READ)),
 ) -> ApiResponse[dict]:
-    snap = await ims_catalog.get_catalog()
+    snap = await ims_catalog.get_catalog(session)
     product = next((p for p in snap.products if p["product_id"] == product_id), None)
     if product is None:
         raise NotFoundError("Product not found in the Shopify catalogue.")
@@ -161,26 +162,35 @@ async def catalog_product(
 async def catalog_variants(
     q: str | None = Query(default=None, max_length=120),
     limit: int = Query(default=20, ge=1, le=50),
+    offset: int = Query(default=0, ge=0),
     warehouse_id: uuid.UUID | None = Query(
         default=None, description="Scope total_stock to this warehouse instead of catalogue-wide."
     ),
     session: AsyncSession = Depends(get_db),
     _: User = Depends(require_permission(READ)),
 ) -> ApiResponse[dict]:
-    """Flat variant search used by stock forms' product pickers."""
-    snap = await ims_catalog.get_catalog()
-    products = ims_catalog.filter_products(snap.products, q=q, status="active")
-    flat = [
-        {
-            "product_id": p["product_id"], "variant_id": v["variant_id"],
-            "label": ims_catalog.variant_label(p, v), "sku": v["sku"], "sku_missing": v["sku_missing"],
-            "category": p["category"], "image_url": v["image_url"], "barcode": v["barcode"],
-        }
-        for p in products for v in p["variants"]
-    ][:limit]
-    reg = await _register_lookup(session, [f["variant_id"] for f in flat], warehouse_id=warehouse_id)
+    """Product search used by stock forms' pickers: one entry per product (no
+    pack sizes), with the stock of all its variants added together."""
+    snap = await ims_catalog.get_catalog(session)
+    products = ims_catalog.filter_products(snap.products, status="active")
+    all_choices = ims_catalog.product_choices(products, q)
+    total = len(all_choices)
+    choices = all_choices[offset : offset + limit]
+    reg = await _register_lookup(
+        session, [v for c in choices for v in c["variant_ids"]], warehouse_id=warehouse_id
+    )
+    items = []
+    for choice in choices:
+        variant_ids = choice.pop("variant_ids")
+        items.append(
+            {
+                **choice,
+                "item_id": reg.get(choice["variant_id"], {}).get("item_id"),
+                "total_stock": sum(reg[v]["total_stock"] for v in variant_ids if v in reg),
+            }
+        )
     return ApiResponse(
-        data={"items": [{**f, **reg.get(f["variant_id"], {"item_id": None, "total_stock": 0})} for f in flat]}
+        data={"items": items, "total": total, "offset": offset, "has_more": offset + len(items) < total}
     )
 
 
@@ -200,7 +210,7 @@ async def catalog_categories(
     session: AsyncSession = Depends(get_db),
     _: User = Depends(require_permission(READ)),
 ) -> ApiResponse[dict]:
-    snap = await ims_catalog.get_catalog()
+    snap = await ims_catalog.get_catalog(session)
     out: dict[str, dict[str, int]] = {}
     for p in snap.products:
         c = out.setdefault(p["category"], {"products": 0, "active_products": 0, "skus": 0})
@@ -223,7 +233,7 @@ async def filter_categories(
     cats = set(await _svc(session, user).categories())
     shopify_ok = True
     try:
-        cats |= {p["category"] for p in (await ims_catalog.get_catalog()).products}
+        cats |= {p["category"] for p in (await ims_catalog.get_catalog(session)).products}
     except IntegrationError:
         shopify_ok = False
     return ApiResponse(data={"items": sorted(cats), "shopify_available": shopify_ok})
@@ -239,7 +249,7 @@ async def filter_categories(
     cats = set(await _svc(session, user).categories())
     shopify_ok = True
     try:
-        cats |= {p["category"] for p in (await ims_catalog.get_catalog()).products}
+        cats |= {p["category"] for p in (await ims_catalog.get_catalog(session)).products}
     except IntegrationError:
         shopify_ok = False
     return ApiResponse(data={"items": sorted(cats), "shopify_available": shopify_ok})
@@ -255,7 +265,7 @@ async def filter_categories(
     cats = set(await _svc(session, user).categories())
     shopify_ok = True
     try:
-        cats |= {p["category"] for p in (await ims_catalog.get_catalog()).products}
+        cats |= {p["category"] for p in (await ims_catalog.get_catalog(session)).products}
     except IntegrationError:
         shopify_ok = False
     return ApiResponse(data={"items": sorted(cats), "shopify_available": shopify_ok})
@@ -639,6 +649,48 @@ async def list_ledger(
             warehouse_id=warehouse_id, item_id=item_id, movement_type=movement_type, q=q,
             category=category, reference_no=reference_no, date_from=date_from, date_to=date_to,
             page=page, page_size=page_size,
+        )
+    )
+
+
+@router.get("/ledger/summary", response_model=ApiResponse[dict])
+async def ledger_warehouse_summary(
+    date_from: date | None = None,
+    date_to: date | None = None,
+    movement_type: str | None = None,
+    q: str | None = Query(default=None, max_length=120),
+    category: str | None = None,
+    reference_no: str | None = None,
+    session: AsyncSession = Depends(get_db),
+    user: User = Depends(require_permission(READ)),
+) -> ApiResponse[dict]:
+    return ApiResponse(
+        data=await _svc(session, user).warehouse_date_summary(
+            date_from=date_from, date_to=date_to, category=category, q=q,
+            movement_type=movement_type, reference_no=reference_no,
+        )
+    )
+
+
+@router.get("/ledger/item-summary", response_model=ApiResponse[dict])
+async def ledger_item_summary(
+    date_from: date | None = None,
+    date_to: date | None = None,
+    warehouse_id: uuid.UUID | None = None,
+    movement_type: str | None = None,
+    q: str | None = Query(default=None, max_length=120),
+    category: str | None = None,
+    reference_no: str | None = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    session: AsyncSession = Depends(get_db),
+    user: User = Depends(require_permission(READ)),
+) -> ApiResponse[dict]:
+    return ApiResponse(
+        data=await _svc(session, user).item_date_summary(
+            date_from=date_from, date_to=date_to, warehouse_id=warehouse_id, category=category,
+            q=q, movement_type=movement_type, reference_no=reference_no, page=page,
+            page_size=page_size,
         )
     )
 

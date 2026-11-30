@@ -96,7 +96,7 @@ function WarehouseDetail({ w }: { w: ImsWarehouse }) {
   return (
     <Tabs defaultValue="finished" className="mt-4">
       <TabsList>
-        <TabsTrigger value="finished">Products / SKUs</TabsTrigger>
+        <TabsTrigger value="finished">Products</TabsTrigger>
         <TabsTrigger value="packaging">Packaging</TabsTrigger>
         <TabsTrigger value="activity">Activity</TabsTrigger>
       </TabsList>
@@ -112,7 +112,7 @@ function WarehouseDetail({ w }: { w: ImsWarehouse }) {
                   <TableHeader>
                     <TableRow>
                       <TableHead>Item</TableHead>
-                      <TableHead>{kind === "finished" ? "SKU" : "Unit"}</TableHead>
+                      <TableHead>Unit</TableHead>
                       <TableHead className="text-right">Quantity</TableHead>
                       <TableHead>Status</TableHead>
                     </TableRow>
@@ -121,7 +121,7 @@ function WarehouseDetail({ w }: { w: ImsWarehouse }) {
                     {list.map((r) => (
                       <TableRow key={r.id}>
                         <TableCell>{r.name}</TableCell>
-                        <TableCell>{kind === "finished" ? r.sku : <UnitBadge item={r} />}</TableCell>
+                        <TableCell><UnitBadge item={r} /></TableCell>
                         <TableCell className="text-right tabular-nums">{fmt(r.by_warehouse[w.id])}</TableCell>
                         <TableCell>
                           <StockBadge status={r.status} />
