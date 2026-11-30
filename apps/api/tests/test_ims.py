@@ -6,8 +6,10 @@ import uuid
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
+from app.models.enums import ProductStatus
 from app.models.ims import ImsLedger
-from app.services import ims_catalog, live_catalog
+from app.models.product import CatalogVariant, Product, ProductVariant
+from app.services import ims_catalog
 from app.services.ims_service import IMSService
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,34 +31,44 @@ def _fresh_catalog():
 
 
 def _product(pid: str, title: str, ptype: str, variants: list[tuple[str, str | None]], status="active"):
+    """Builds a plain product+variants spec (no DB write) -- pass it to
+    `_seed_catalog` to actually create the matching `Product`/
+    `ProductVariant` rows the IMS catalogue now reads (Phase 1: OMS
+    Products, not a mocked Shopify fetch)."""
     return {
-        "external_id": pid, "title": title, "product_type": ptype, "vendor": "AW",
+        "external_id": pid, "title": title, "product_type": ptype,
         "status": status, "image_url": None,
         "variants": [
-            {"external_id": vid, "sku": sku if sku else f"shopify-{vid}", "title": "Default Title",
-             "barcode": None, "price": "100", "image_url": None}
+            {"external_id": vid, "sku": sku or f"NOSKU-{vid}", "title": "Default Title"}
             for vid, sku in variants
         ],
     }
 
 
-@pytest.fixture
-def shopify(monkeypatch):
-    """Two catalogue pages served through the existing live fetcher."""
-    pages = [
-        ([_product("1", "Gold Sachets", "Herbal Masala", [("11", "GS-1")]),
-          _product("2", "Calcium Tablets", "Tablets", [("21", "CAL-1"), ("22", None)])],
-         "cur1", True),
-        ([_product("3", "Old Thing", "Misc", [("31", "OLD")], status="archived")], None, False),
-    ]
-    calls: list[str | None] = []
-
-    async def fake_fetch(*, cursor=None, limit=25, query_filter=None):
-        calls.append(cursor)
-        return pages[1] if cursor == "cur1" else pages[0]
-
-    monkeypatch.setattr(live_catalog, "fetch_products", fake_fetch)
-    return calls
+async def _seed_catalog(db_session: AsyncSession, products: list[dict]) -> None:
+    """Seeds `Product` (+ one `CatalogVariant`, matching how a real product
+    already in the DB is structured) + `ProductVariant` rows for each spec
+    from `_product(...)`. This is the IMS catalogue's real source now --
+    no Shopify call is made or mocked."""
+    for prod in products:
+        p = Product(
+            source_system="manual", external_id=prod["external_id"],
+            shopify_product_id=prod["external_id"], title=prod["title"],
+            product_type=prod["product_type"], status=ProductStatus(prod["status"]),
+            image_url=prod.get("image_url"),
+        )
+        db_session.add(p)
+        await db_session.flush()
+        cv = CatalogVariant(product_id=p.id, name=prod["title"], display_order=0)
+        db_session.add(cv)
+        await db_session.flush()
+        for v in prod["variants"]:
+            db_session.add(ProductVariant(
+                source_system="manual", external_id=v["external_id"], product_id=p.id,
+                catalog_variant_id=cv.id, shopify_variant_id=v["external_id"],
+                sku=v["sku"], title=v.get("title"),
+            ))
+    await db_session.commit()
 
 
 async def _setup(db_session, make_authenticated_client):
@@ -353,13 +365,9 @@ async def test_adjustments_and_ledger(db_session, make_authenticated_client):
     assert (await adj(adjustment_type="count_correction", direction="out")).status_code == 201
     assert await _qty(mgr, wh["251"], item) == 100 - 5 - 5 + 5 - 5
 
-    # direction required for free-form types; conflicts and missing reasons refused
+    # direction required for free-form types; conflicts refused
     assert (await adj(adjustment_type="other")).status_code == 422
     assert (await adj(adjustment_type="damaged", direction="in")).status_code == 422
-    blank = await mgr.post("/api/v1/ims/stock/adjustments", json={
-        "idempotency_key": key(), "warehouse_id": wh["251"], "item_id": item,
-        "quantity": 1, "reason": "  ", "adjustment_type": "decrease"})
-    assert blank.status_code == 422
     too_much = await adj(adjustment_type="decrease", quantity=10_000)
     assert too_much.status_code == 409
 
@@ -462,7 +470,12 @@ async def test_warehouse_wise_stock_and_reports(db_session, make_authenticated_c
     assert (await mgr.get("/api/v1/ims/reports/nope")).status_code == 422
 
 
-async def test_dashboard_reflects_real_data(db_session, make_authenticated_client, shopify):
+async def test_dashboard_reflects_real_data(db_session, make_authenticated_client):
+    await _seed_catalog(db_session, [
+        _product("1", "Gold Sachets", "Herbal Masala", [("11", "GS-1")]),
+        _product("2", "Calcium Tablets", "Tablets", [("21", "CAL-1"), ("22", "CAL-2")]),
+        _product("3", "Old Thing", "Misc", [("31", "OLD")], status="archived"),
+    ])
     mgr, wh = await _setup(db_session, make_authenticated_client)
     item, _ = await _packaging_item(mgr)
     await _seed_stock(mgr, wh["251"], item, 100)
@@ -485,32 +498,35 @@ async def test_dashboard_reflects_real_data(db_session, make_authenticated_clien
     assert narrowed["cards"]["total_physical_stock"] == 0
 
 
-# ------------------------------------------------------------------ shopify
-async def test_shopify_catalog_pagination_and_filters(db_session, make_authenticated_client, shopify):
+# ------------------------------------------------------------------ catalog
+async def test_catalog_products_filters(db_session, make_authenticated_client):
+    await _seed_catalog(db_session, [
+        _product("1", "Gold Sachets", "Herbal Masala", [("11", "GS-1")]),
+        _product("2", "Calcium Tablets", "Tablets", [("21", "CAL-1"), ("22", "CAL-2")]),
+        _product("3", "Old Thing", "Misc", [("31", "OLD")], status="archived"),
+    ])
     mgr, _ = await _setup(db_session, make_authenticated_client)
     r = await mgr.get("/api/v1/ims/catalog/products?page_size=10")
     data = r.json()["data"]
-    assert shopify == [None, "cur1"]  # followed the cursor to the last page
     assert data["total_items"] == 3
     assert data["stats"] == {"active_products": 2, "total_products": 3, "categories": 2,
-                             "total_skus": 3, "missing_sku_variants": 1}
+                             "total_skus": 3, "missing_sku_variants": 0}
 
-    miss = (await mgr.get("/api/v1/ims/catalog/products?missing_sku=true")).json()["data"]
-    assert [p["title"] for p in miss["items"]] == ["Calcium Tablets"]
-    assert miss["items"][0]["variants"][1]["sku_missing"] is True
-    assert miss["items"][0]["variants"][1]["sku"] is None
     cat = (await mgr.get("/api/v1/ims/catalog/products?category=Herbal+Masala")).json()["data"]
     assert cat["total_items"] == 1
     search = (await mgr.get("/api/v1/ims/catalog/products?q=cal-1")).json()["data"]
     assert search["total_items"] == 1
     cats = (await mgr.get("/api/v1/ims/catalog/categories")).json()["data"]["items"]
     assert {c["category"] for c in cats} == {"Herbal Masala", "Nutraceutical Products"}
-    assert len(shopify) == 2  # served from cache after the first load
 
 
 async def test_register_finished_item_no_duplicates_and_refresh_keeps_stock(
-    db_session, make_authenticated_client, shopify, monkeypatch
+    db_session, make_authenticated_client
 ):
+    await _seed_catalog(db_session, [
+        _product("1", "Gold Sachets", "Herbal Masala", [("11", "GS-1")]),
+        _product("2", "Calcium Tablets", "Tablets", [("21", "CAL-1"), ("22", "CAL-2")]),
+    ])
     mgr, wh = await _setup(db_session, make_authenticated_client)
     a = (await mgr.post("/api/v1/ims/items/finished", json={"product_id": "2", "variant_id": "21"})).json()["data"]
     b = (await mgr.post("/api/v1/ims/items/finished", json={"product_id": "2", "variant_id": "21"})).json()["data"]
@@ -519,11 +535,15 @@ async def test_register_finished_item_no_duplicates_and_refresh_keeps_stock(
     assert wrong.status_code == 404
     await _seed_stock(mgr, wh["251"], a["id"], 12)
 
-    # Shopify renames the product; a manual refresh updates the label only.
-    async def renamed(*, cursor=None, limit=25, query_filter=None):
-        return [_product("2", "Calcium Plus", "Tablets", [("21", "CAL-9")])], None, False
+    # The OMS product is renamed; a manual refresh updates the label only.
+    variant = (
+        await db_session.execute(select(ProductVariant).where(ProductVariant.sku == "CAL-1"))
+    ).scalar_one()
+    variant.sku = "CAL-9"
+    product = await db_session.get(Product, variant.product_id)
+    product.title = "Calcium Plus"
+    await db_session.commit()
 
-    monkeypatch.setattr(live_catalog, "fetch_products", renamed)
     r = await mgr.post("/api/v1/ims/catalog/refresh")
     assert r.json()["data"]["labels_updated"] == 1
     item = (await mgr.get(f"/api/v1/ims/items/{a['id']}")).json()["data"]
@@ -531,18 +551,18 @@ async def test_register_finished_item_no_duplicates_and_refresh_keeps_stock(
     assert await _qty(mgr, wh["251"], a["id"]) == 12
 
 
-async def test_shopify_failure_is_reported_gracefully(db_session, make_authenticated_client, monkeypatch):
+async def test_catalog_failure_is_reported_gracefully(db_session, make_authenticated_client, monkeypatch):
     from app.core.exceptions import IntegrationError
 
-    async def boom(**_):
-        raise IntegrationError("Shopify down")
+    async def boom(*_a, **_kw):
+        raise IntegrationError("Catalog lookup failed")
 
-    monkeypatch.setattr(live_catalog, "fetch_products", boom)
+    monkeypatch.setattr(ims_catalog, "get_catalog", boom)
     mgr, _ = await _setup(db_session, make_authenticated_client)
     assert (await mgr.get("/api/v1/ims/catalog/products")).status_code == 502
     d = await mgr.get("/api/v1/ims/dashboard")
     assert d.status_code == 200
-    assert d.json()["data"]["catalog"] is None and "Shopify" in d.json()["data"]["warnings"][0]
+    assert d.json()["data"]["catalog"] is None and d.json()["data"]["warnings"]
 
 
 # -------------------------------------------------------------- permissions
@@ -612,21 +632,18 @@ async def test_service_level_locking_order_and_ledger_arithmetic(db_session, mak
 
 
 # --------------------------------------------------------- categories page
-async def test_categories_overview_product_level_aggregation(db_session, make_authenticated_client, monkeypatch):
-    """Categories page: Kits & Combos is no longer returned, and a product
-    with several packaging SKUs (Vajrashakti's 1/2/3 Bottles) is reported as
-    one row whose `by_warehouse`/`total` sum every one of its SKUs, with no
-    double counting."""
+async def test_categories_overview_product_level_aggregation(db_session, make_authenticated_client):
+    """Categories page: bundles/kits are excluded outright (not just from
+    their own bucket), and a product with several packaging SKUs
+    (Vajrashakti's 1/2/3 Bottles) is reported as one row whose
+    `by_warehouse`/`total` sum every one of its SKUs, with no double
+    counting."""
     vajrashakti = _product(
         "8471325999293", "Vajrashakti", "Capsules",
         [("v30", "VJR-SKT-30"), ("v60", "VJR-SKT-60"), ("v90", "VJR-SKT-90")],
     )
     kit = _product("8491034673341", "Mardshakti Kit", "Kits", [("kv1", "SHJT-VJR-1")])
-
-    async def fake_fetch(*, cursor=None, limit=25, query_filter=None):
-        return ([vajrashakti, kit], None, False)
-
-    monkeypatch.setattr(live_catalog, "fetch_products", fake_fetch)
+    await _seed_catalog(db_session, [vajrashakti, kit])
     mgr, wh = await _setup(db_session, make_authenticated_client)
 
     async def resolve(variant_id: str) -> str:
@@ -644,6 +661,11 @@ async def test_categories_overview_product_level_aggregation(db_session, make_au
     data = r.json()["data"]
     categories = {c["category"] for c in data["items"]}
     assert "Kits & Combos" not in categories
+    names_shown = {g["name"] for c in data["items"] for g in c["groups"]}
+    assert "Mardshakti Kit" not in names_shown
+
+    products = (await mgr.get("/api/v1/ims/catalog/products")).json()["data"]
+    assert "Mardshakti Kit" not in {p["title"] for p in products["items"]}
 
     ayurvedic = next(c for c in data["items"] if c["category"] == "Ayurvedic Products")
     vajra = next(g for g in ayurvedic["groups"] if g["name"] == "Vajrashakti Capsules")
@@ -661,15 +683,197 @@ async def test_categories_overview_product_level_aggregation(db_session, make_au
     assert options["VJR-SKT-90"]["variant_id"] == "v90"
 
 
-async def test_category_filter_options_survive_shopify_outage(db_session, make_authenticated_client, monkeypatch):
+async def test_category_filter_options_survive_catalog_outage(db_session, make_authenticated_client, monkeypatch):
     from app.core.exceptions import IntegrationError
 
-    async def boom(**_):
-        raise IntegrationError("Shopify down")
+    async def boom(*_a, **_kw):
+        raise IntegrationError("Catalog lookup failed")
 
-    monkeypatch.setattr(live_catalog, "fetch_products", boom)
+    monkeypatch.setattr(ims_catalog, "get_catalog", boom)
     mgr, _ = await _setup(db_session, make_authenticated_client)
     await mgr.post("/api/v1/ims/packaging", json={"name": "Cat Product", "category": "Tablets", "units": ["BOX"]})
     r = await mgr.get("/api/v1/ims/filters/categories")
     assert r.status_code == 200
     assert r.json()["data"] == {"items": ["Tablets"], "shopify_available": False}
+
+
+# ------------------------------------------------- date-range ledger summary
+async def test_ledger_warehouse_summary_opening_inward_outward(
+    db_session, make_authenticated_client
+):
+    mgr, wh = await _setup(db_session, make_authenticated_client)
+    item, _ = await _packaging_item(mgr)
+    ten_days_ago = (date.today() - timedelta(days=10)).isoformat()
+    today = date.today().isoformat()
+
+    r = await mgr.post(
+        "/api/v1/ims/stock/opening-balances",
+        json={
+            "as_of": ten_days_ago,
+            "lines": [{"warehouse_id": wh["251"], "item_id": item, "quantity": 50}],
+        },
+    )
+    assert r.status_code == 201, r.text
+    await _seed_stock(mgr, wh["251"], item, 20)  # today's inward
+
+    r = await mgr.get(f"/api/v1/ims/ledger/summary?date_from={today}&date_to={today}")
+    assert r.status_code == 200
+    summary = r.json()["data"]
+    row = next(w for w in summary["warehouses"] if w["warehouse"]["code"] == "251")
+    assert (row["opening"], row["inward"], row["outward"], row["closing"]) == (50, 20, 0, 70)
+    other = next(w for w in summary["warehouses"] if w["warehouse"]["code"] == "310")
+    assert (other["opening"], other["inward"], other["outward"], other["closing"]) == (0, 0, 0, 0)
+    assert summary["all_warehouses"] == {"opening": 50, "inward": 20, "outward": 0, "closing": 70}
+
+
+async def test_ledger_summary_transfer_does_not_double_count_in_all_warehouses(
+    db_session, make_authenticated_client
+):
+    mgr, wh = await _setup(db_session, make_authenticated_client)
+    item, _ = await _packaging_item(mgr)
+    await _seed_stock(mgr, wh["251"], item, 100)
+
+    r = await mgr.post(
+        "/api/v1/ims/transfers",
+        json={
+            "idempotency_key": key(),
+            "source_warehouse_id": wh["251"],
+            "destination_warehouse_id": wh["310"],
+            "lines": [{"item_id": item, "quantity": 30}],
+        },
+    )
+    assert r.status_code == 201, r.text
+
+    today = date.today().isoformat()
+    summary = (
+        await mgr.get(f"/api/v1/ims/ledger/summary?date_from={today}&date_to={today}")
+    ).json()["data"]
+    src = next(w for w in summary["warehouses"] if w["warehouse"]["code"] == "251")
+    dst = next(w for w in summary["warehouses"] if w["warehouse"]["code"] == "310")
+    assert (src["inward"], src["outward"], src["closing"]) == (100, 30, 70)
+    assert (dst["inward"], dst["outward"], dst["closing"]) == (30, 0, 30)
+    # Company-wide: the transfer's opposite legs (+30 in, -30 out) both
+    # still count toward their own inward/outward totals, but net to zero
+    # in `closing` -- the true test that nothing was double-counted.
+    assert summary["all_warehouses"]["inward"] == 130
+    assert summary["all_warehouses"]["outward"] == 30
+    assert summary["all_warehouses"]["closing"] == 100
+
+
+async def test_ledger_item_summary_scoped_and_consolidated(db_session, make_authenticated_client):
+    mgr, wh = await _setup(db_session, make_authenticated_client)
+    item, _ = await _packaging_item(mgr)
+    await _seed_stock(mgr, wh["251"], item, 40)
+    await _seed_stock(mgr, wh["310"], item, 10)
+    today = date.today().isoformat()
+
+    scoped = (
+        await mgr.get(
+            f"/api/v1/ims/ledger/item-summary"
+            f"?warehouse_id={wh['251']}&date_from={today}&date_to={today}"
+        )
+    ).json()["data"]
+    row = next(i for i in scoped["items"] if i["item"]["id"] == item)
+    assert (row["opening"], row["inward"], row["outward"], row["closing"]) == (0, 40, 0, 40)
+
+    consolidated = (
+        await mgr.get(f"/api/v1/ims/ledger/item-summary?date_from={today}&date_to={today}")
+    ).json()["data"]
+    row = next(i for i in consolidated["items"] if i["item"]["id"] == item)
+    assert (row["opening"], row["inward"], row["outward"], row["closing"]) == (0, 50, 0, 50)
+
+
+async def test_ledger_summary_date_range_defaults_when_omitted(
+    db_session, make_authenticated_client
+):
+    mgr, wh = await _setup(db_session, make_authenticated_client)
+    item, _ = await _packaging_item(mgr)
+    await _seed_stock(mgr, wh["251"], item, 15)
+
+    r = await mgr.get("/api/v1/ims/ledger/summary")
+    assert r.status_code == 200
+    data = r.json()["data"]
+    assert data["date_from"] and data["date_to"]
+    assert data["all_warehouses"]["closing"] == 15
+
+
+async def test_inventory_history_xlsx_export_has_summary_and_movements_sheets(
+    db_session, make_authenticated_client
+):
+    mgr, wh = await _setup(db_session, make_authenticated_client)
+    item, _ = await _packaging_item(mgr)
+    await _seed_stock(mgr, wh["251"], item, 25)
+
+    r = await mgr.get("/api/v1/ims/reports/inventory_history?format=xlsx")
+    assert r.status_code == 200 and r.content[:2] == b"PK"
+
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    wb = load_workbook(BytesIO(r.content))
+    assert wb.sheetnames == ["Summary", "Movements"]
+    assert wb["Summary"]["A1"].value == "Summary"
+    assert wb["Movements"]["A1"].value == "Inventory history report"
+
+
+async def test_adjustment_saves_without_a_reason(db_session, make_authenticated_client):
+    """The table still requires a non-empty reason, so a blank one is stored
+    as a placeholder instead of failing the write."""
+    mgr, wh = await _setup(db_session, make_authenticated_client)
+    item, _ = await _packaging_item(mgr)
+    await _seed_stock(mgr, wh["251"], item, 10)
+    response = await mgr.post("/api/v1/ims/stock/adjustments", json={
+        "idempotency_key": "no-reason-key-1", "warehouse_id": wh["251"], "item_id": item,
+        "quantity": 2, "adjustment_type": "decrease"})
+    assert response.status_code == 201, response.text
+    assert response.json()["data"]["reason"] == "Not specified"
+    assert await _qty(mgr, wh["251"], item) == 8
+
+
+async def test_pack_sizes_count_as_one_product(db_session, make_authenticated_client):
+    product = _product(
+        "7", "Skin Gummies", "Gummies", [("71", "AW-BV-GM-30"), ("72", "AW-BV-GM-60")]
+    )
+    await _seed_catalog(db_session, [product])
+    mgr, wh = await _setup(db_session, make_authenticated_client)
+
+    ids = []
+    for variant_id, quantity in (("71", 90), ("72", 40)):
+        r = await mgr.post("/api/v1/ims/items/finished",
+                           json={"product_id": "7", "variant_id": variant_id})
+        ids.append(r.json()["data"]["id"])
+        await _seed_stock(mgr, wh["251"], ids[-1], quantity)
+    first, second = ids
+
+    # one picker entry, named by product, holding the combined quantity
+    hits = (await mgr.get("/api/v1/ims/catalog/variants?q=beauty")).json()["data"]["items"]
+    assert [(h["label"], h["variant_id"], h["total_stock"]) for h in hits] == [
+        ("Beauty Gummies", "71", 130)]
+
+    stock = (await mgr.get("/api/v1/ims/stock?q=beauty")).json()["data"]
+    assert [(r["name"], r["total"]) for r in stock["items"]] == [("Beauty Gummies", 130)]
+    # Categories: what it lists plus what it leaves out equals all stock
+    cats = (await mgr.get("/api/v1/ims/categories")).json()["data"]
+    listed = sum(c["total_stock"] for c in cats["items"])
+    assert (listed, cats["other_stock"]["total"]) == (130, 0)
+    summary = (await mgr.get("/api/v1/ims/ledger/item-summary")).json()["data"]["items"]
+    assert [(r["item"]["name"], r["inward"], r["closing"]) for r in summary] == [
+        ("Beauty Gummies", 130, 130)]
+
+    # removing and transferring may use stock saved under either pack size
+    out = {"idempotency_key": "pack-out-key-1", "warehouse_id": wh["251"], "item_id": first,
+           "quantity": 100, "adjustment_type": "decrease"}
+    r = await mgr.post("/api/v1/ims/stock/adjustments", json=out)
+    assert r.status_code == 201, r.text
+    r = await mgr.post("/api/v1/ims/transfers", json={
+        "idempotency_key": key(), "source_warehouse_id": wh["251"],
+        "destination_warehouse_id": wh["310"], "lines": [{"item_id": first, "quantity": 30}]})
+    assert r.status_code == 201, r.text
+    assert await _qty(mgr, wh["251"], first) == 0
+    assert await _qty(mgr, wh["251"], second) == 0
+    assert await _qty(mgr, wh["310"], second) == 30
+    too_much = await mgr.post("/api/v1/ims/stock/adjustments", json={
+        **out, "idempotency_key": "pack-out-key-2", "warehouse_id": wh["310"], "quantity": 31})
+    assert too_much.status_code == 409
+    assert await _qty(mgr, wh["310"], second) == 30

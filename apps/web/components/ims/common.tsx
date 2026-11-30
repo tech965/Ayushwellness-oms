@@ -17,6 +17,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
 import {
   Select,
   SelectContent,
@@ -229,63 +230,43 @@ export function ErrorNote({ error }: { error: unknown }) {
   )
 }
 
-/** One product's worth of `CatalogVariantHit` rows, grouped by
- * `product_id` -- the picker shows one row per PRODUCT (never a SKU),
- * with a packaging sub-step only when a product resolves to more than
- * one Shopify variant. Mirrors the Categories page's own "Packaging"
- * dropdown (see `app/ims/categories/page.tsx::ProductStockDialog`) --
- * the same no-SKU-shown convention, reused here instead of duplicated.
- */
-interface ProductHitGroup {
-  product_id: string
-  name: string
-  category: string
-  variants: CatalogVariantHit[]
-  total_stock: number
-}
+type Armed =
+  | { kind: "finished"; productId: string; variantId: string; label: string }
+  | { kind: "packaging"; item: ImsItem }
 
-function groupByProduct(hits: CatalogVariantHit[]): ProductHitGroup[] {
-  const groups = new Map<string, ProductHitGroup>()
-  for (const hit of hits) {
-    let group = groups.get(hit.product_id)
-    if (!group) {
-      // The product's own name is the first variant's label with any
-      // packaging suffix stripped is not reliable across catalogues, so
-      // the FIRST variant found stands in for the product's display
-      // name -- exactly how `CategoryOverviewGroup.name` is already
-      // derived server-side for the Categories page.
-      group = { product_id: hit.product_id, name: hit.label, category: hit.category, variants: [], total_stock: 0 }
-      groups.set(hit.product_id, group)
-    }
-    group.variants.push(hit)
-    group.total_stock += hit.total_stock
-  }
-  return Array.from(groups.values())
-}
-
-/** Dialog that finds one inventory item: a Shopify finished-goods variant or a packaging unit. */
+/** Dialog that finds one inventory item: a Shopify finished-goods variant or a packaging unit.
+ * With `collectQuantity`, picking a leaf item doesn't resolve immediately -- it arms an inline
+ * quantity step ("product name -- quantity -- Add") so the caller gets the item AND a quantity
+ * in one dialog, instead of closing and requiring a separate edit on a row behind it. */
 export function ItemPickerDialog({
   open,
   onOpenChange,
   onPick,
   warehouseId,
   kinds = ["finished", "packaging"],
+  collectQuantity = false,
 }: {
   open: boolean
   onOpenChange: (o: boolean) => void
-  onPick: (item: ImsItem) => void
+  onPick: (item: ImsItem, quantity?: number) => void
   warehouseId?: string
   kinds?: ("finished" | "packaging")[]
+  collectQuantity?: boolean
 }) {
   const [q, setQ] = React.useState("")
   const dq = useDebounced(q)
   const [busy, setBusy] = React.useState(false)
   const [tab, setTab] = React.useState(kinds[0])
-  const [expandedProduct, setExpandedProduct] = React.useState<string | null>(null)
+  const [armed, setArmed] = React.useState<Armed | null>(null)
+  const [qtyInput, setQtyInput] = React.useState("")
   const finished = useCatalogVariantSearch(dq, open && tab === "finished", warehouseId)
   const packaging = useItemSearch(dq, "packaging", warehouseId, open && tab === "packaging")
-  const productGroups = React.useMemo(() => groupByProduct(finished.data ?? []), [finished.data])
   const stockLabel = warehouseId ? "in stock here" : "in stock"
+
+  function reset() {
+    setArmed(null)
+    setQtyInput("")
+  }
 
   async function pickVariant(productId: string, variantId: string) {
     setBusy(true)
@@ -297,6 +278,64 @@ export function ItemPickerDialog({
     } finally {
       setBusy(false)
     }
+  }
+
+  function pickPackaging(item: ImsItem) {
+    onPick(item)
+    onOpenChange(false)
+  }
+
+  async function confirmArmed() {
+    if (!armed) return
+    const qty = parseQty(qtyInput)
+    if (qty === null) return
+    setBusy(true)
+    try {
+      const item = armed.kind === "finished" ? await resolveFinishedItem(armed.productId, armed.variantId) : armed.item
+      onPick(item, qty)
+      onOpenChange(false)
+      reset()
+    } catch (e) {
+      toast.error(getApiErrorMessage(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  if (armed) {
+    const parsedQty = parseQty(qtyInput)
+    return (
+      <Dialog open={open} onOpenChange={(o) => { onOpenChange(o); if (!o) reset() }}>
+        <DialogContent className="max-w-sm">
+          <DialogHeader>
+            <DialogTitle>{armed.kind === "finished" ? armed.label : armed.item.name}</DialogTitle>
+            <DialogDescription>Enter the quantity for this item.</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-1">
+            <Label htmlFor="picker-qty">Quantity</Label>
+            <Input
+              id="picker-qty"
+              autoFocus
+              type="number"
+              min={1}
+              step={1}
+              inputMode="numeric"
+              value={qtyInput}
+              onChange={(e) => setQtyInput(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && parsedQty !== null && confirmArmed()}
+            />
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button type="button" variant="outline" onClick={reset} disabled={busy}>
+              Back
+            </Button>
+            <Button type="button" onClick={confirmArmed} disabled={busy || parsedQty === null}>
+              Add
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+    )
   }
 
   return (
@@ -315,46 +354,28 @@ export function ItemPickerDialog({
           <TabsContent value="finished" className="max-h-80 overflow-y-auto">
             {finished.isLoading && <p className="text-muted-foreground p-3 text-sm">Loading Shopify catalogue…</p>}
             {finished.isError && <ErrorNote error={finished.error} />}
-            {productGroups.length === 0 && !finished.isLoading && (
+            {finished.data?.length === 0 && (
               <p className="text-muted-foreground p-3 text-sm">No matching products.</p>
             )}
-            {productGroups.map((group) => (
-              <div key={group.product_id}>
-                <button
-                  disabled={busy}
-                  onClick={() =>
-                    group.variants.length === 1
-                      ? pickVariant(group.product_id, group.variants[0].variant_id)
-                      : setExpandedProduct((p) => (p === group.product_id ? null : group.product_id))
-                  }
-                  className="hover:bg-muted flex w-full items-center justify-between gap-3 rounded-md px-3 py-2 text-left text-sm"
-                >
-                  <span>
-                    <span className="block font-medium">{group.name}</span>
-                    <span className="text-muted-foreground text-xs">{group.category}</span>
-                  </span>
-                  <span className="text-muted-foreground text-xs tabular-nums">
-                    {fmt(group.total_stock)} {stockLabel}
-                  </span>
-                </button>
-                {expandedProduct === group.product_id && group.variants.length > 1 && (
-                  <div className="ml-3 space-y-0.5 border-l pl-2">
-                    {group.variants.map((v) => (
-                      <button
-                        key={v.variant_id}
-                        disabled={busy}
-                        onClick={() => pickVariant(v.product_id, v.variant_id)}
-                        className="hover:bg-muted flex w-full items-center justify-between gap-3 rounded-md px-3 py-1.5 text-left text-sm"
-                      >
-                        <span className="text-muted-foreground">{v.label}</span>
-                        <span className="text-muted-foreground text-xs tabular-nums">
-                          {fmt(v.total_stock)} {stockLabel}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
+            {/* The API returns one hit per product, so no pack or SKU choice is shown. */}
+            {finished.data?.map((v) => (
+              <button
+                key={v.variant_id}
+                disabled={busy}
+                onClick={() => {
+                  if (collectQuantity) setArmed({ kind: "finished", productId: v.product_id, variantId: v.variant_id, label: v.label })
+                  else pickVariant(v.product_id, v.variant_id)
+                }}
+                className="hover:bg-muted flex w-full items-center justify-between gap-3 rounded-md px-3 py-2 text-left text-sm"
+              >
+                <span className="min-w-0">
+                  <span className="block font-medium">{v.label}</span>
+                  <span className="text-muted-foreground text-xs">{v.category}</span>
+                </span>
+                <span className="text-muted-foreground shrink-0 text-xs tabular-nums">
+                  {fmt(v.total_stock)} {stockLabel}
+                </span>
+              </button>
             ))}
           </TabsContent>
           <TabsContent value="packaging" className="max-h-80 overflow-y-auto">
@@ -365,10 +386,7 @@ export function ItemPickerDialog({
             {packaging.data?.map((i) => (
               <button
                 key={i.id}
-                onClick={() => {
-                  onPick(i)
-                  onOpenChange(false)
-                }}
+                onClick={() => (collectQuantity ? setArmed({ kind: "packaging", item: i }) : pickPackaging(i))}
                 className="hover:bg-muted flex w-full items-center justify-between gap-3 rounded-md px-3 py-2 text-left text-sm"
               >
                 <span className="font-medium">{i.name}</span>
@@ -415,10 +433,11 @@ export function LinesEditor({
             <div className="flex items-center gap-2 truncate text-sm font-medium">
               {l.item.name} <UnitBadge item={l.item} />
             </div>
-            <div className="text-muted-foreground text-xs">
-              {l.item.sku ?? "—"}
-              {showAvailable && warehouseId && <AvailableLookup warehouseId={warehouseId} itemId={l.item.id} />}
-            </div>
+            {showAvailable && warehouseId && (
+              <div className="text-muted-foreground text-xs">
+                <AvailableLookup warehouseId={warehouseId} itemId={l.item.id} quantity={l.quantity} />
+              </div>
+            )}
           </div>
           <Input
             type="number"
@@ -448,21 +467,42 @@ export function LinesEditor({
         onOpenChange={setOpen}
         warehouseId={warehouseId}
         kinds={kinds}
-        onPick={(item) => {
+        collectQuantity
+        onPick={(item, quantity) => {
           if (ids.includes(item.id)) toast.info("That item is already in the list.")
-          else onChange([...lines, { item, quantity: "" }])
+          else onChange([...lines, { item, quantity: quantity ? String(quantity) : "" }])
         }}
       />
     </div>
   )
 }
 
-function AvailableLookup({ warehouseId, itemId }: { warehouseId: string; itemId: string }) {
+function AvailableLookup({
+  warehouseId,
+  itemId,
+  quantity,
+}: {
+  warehouseId: string
+  itemId: string
+  quantity?: string
+}) {
   const { data, isLoading } = useItemDetail(itemId)
-  const qty = data?.by_warehouse.find((w) => w.id === warehouseId)?.quantity
+  // Optional: an API that has not been restarted yet does not send this field,
+  // which must show as unknown rather than crash the form or claim zero stock.
+  const qty = data?.available_by_warehouse?.[warehouseId]
+  const requested = quantity ? Number(quantity) : NaN
+  const remaining = qty !== undefined && Number.isFinite(requested) && requested > 0 ? qty - requested : undefined
+
   return (
-    <span className="ml-2">
-      · Available at source: <strong className="text-foreground tabular-nums">{isLoading ? "…" : fmt(qty ?? 0)}</strong>
+    <span>
+      Available at source: <strong className="text-foreground tabular-nums">{isLoading ? "…" : qty === undefined ? "—" : fmt(qty)}</strong>
+      {remaining !== undefined && (
+        <>
+          {" "}
+          · Remaining after transfer:{" "}
+          <strong className={remaining < 0 ? "text-destructive" : "text-foreground"}>{fmt(remaining)}</strong>
+        </>
+      )}
     </span>
   )
 }

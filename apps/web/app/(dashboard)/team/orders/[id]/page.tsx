@@ -60,7 +60,7 @@ export default function TeamOrderDetailPage() {
   const [reason, setReason] = React.useState("")
 
   function handleReassign() {
-    if (!newTelecallerId || !reason) return
+    if (!newTelecallerId) return
     reassign.mutate(
       { order_id: orderId, new_telecaller_id: newTelecallerId, reason },
       {
@@ -236,7 +236,7 @@ export default function TeamOrderDetailPage() {
             </Button>
             <Button
               onClick={handleReassign}
-              disabled={reassign.isPending || !newTelecallerId || !reason}
+              disabled={reassign.isPending || !newTelecallerId}
             >
               {reassign.isPending ? "Reassigning..." : "Reassign"}
             </Button>

@@ -199,35 +199,29 @@ class ProductMarketplaceMovementCreateRequest(BaseModel):
 class ProductMarketplaceMovementEditRequest(BaseModel):
     """Correct a manual Sale/RTO's packet quantity. Never updates the
     original row: a reversal and a replacement at the new quantity are
-    appended in one transaction. A reason is required for the audit trail.
+    appended in one transaction.
     """
 
     quantity_packets: int = Field(gt=0, description="The corrected quantity, in packets.")
-    reason: str = Field(min_length=1, max_length=255)
+    reason: str = Field(default="", max_length=255)
 
     @field_validator("reason")
     @classmethod
-    def _reason_not_blank(cls, value: str) -> str:
-        stripped = value.strip()
-        if not stripped:
-            raise ValueError("A reason is required.")
-        return stripped
+    def _strip_reason(cls, value: str) -> str:
+        return value.strip()
 
 
 class ProductMarketplaceMovementUndoRequest(BaseModel):
     """Undo a manual Sale/RTO by appending a reversal row -- the original
-    is never deleted or changed. A reason is required for the audit trail.
+    is never deleted or changed.
     """
 
-    reason: str = Field(min_length=1, max_length=255)
+    reason: str = Field(default="", max_length=255)
 
     @field_validator("reason")
     @classmethod
-    def _reason_not_blank(cls, value: str) -> str:
-        stripped = value.strip()
-        if not stripped:
-            raise ValueError("A reason is required.")
-        return stripped
+    def _strip_reason(cls, value: str) -> str:
+        return value.strip()
 
 
 class ProductMarketplaceMovementResponse(BaseModel):

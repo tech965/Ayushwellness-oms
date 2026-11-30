@@ -1,8 +1,8 @@
-"""NimbusPost integration — authentication + Test Connection phase
-(2026-11-20).
+"""NimbusPost integration — authentication + Test Connection phase,
+migrated to Partner API v2 key/secret auth (2026-11-26).
 
-Contains: `NimbusPostClient` (HTTP + token management), `NimbusPostConfig`
-(env-var config), `NimbusPostAdapter` (implements
+Contains: `NimbusPostClient` (HTTP + v2 key/secret headers),
+`NimbusPostConfig` (env-var config), `NimbusPostAdapter` (implements
 `app.integrations.base.IntegrationAdapter`). Courier operations
 (serviceability, shipment creation, AWB, tracking, cancellation) are a
 later phase — see the adapter's module docstring for why.

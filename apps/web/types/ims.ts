@@ -36,6 +36,8 @@ export interface ImsItem {
 }
 
 export interface ImsItemDetail extends ImsItem {
+  /** Stock of the whole product (all pack sizes), keyed by warehouse id. */
+  available_by_warehouse: Record<string, number>
   by_warehouse: (ImsWarehouse & { quantity: number })[]
   total: number
   status: StockStatus
@@ -138,6 +140,71 @@ export interface CatalogVariantHit {
   barcode: string | null
   item_id: string | null
   total_stock: number
+}
+
+export type DeliveredStatusGroup =
+  | "pending" | "dispatched" | "in_transit" | "out_for_delivery" | "delivered" | "ndr" | "rto" | "cancelled"
+
+export interface DeliveredLine {
+  product_name: string
+  sku: string
+  in_catalogue: boolean
+  quantity: number
+  order_lines: number
+}
+
+export interface DeliveredShipmentRow {
+  shipment_id: string
+  order_id: string
+  order_number: string | null
+  awb: string | null
+  courier_name: string | null
+  warehouse_code: string
+  status: string
+  status_group: DeliveredStatusGroup
+  shipment_created_at: string | null
+  dispatch_date: string | null
+  dispatch_date_source: "pickup_scan" | "first_later_scan" | "shipment_record" | "not_available"
+  expected_delivery_date: string | null
+  delivered_date: string | null
+  current_location: string | null
+  latest_event: { status: string; description: string | null; location: string | null; event_timestamp: string | null } | null
+  event_count: number
+  shipments_for_order: number
+  /** True when the order has a single shipment, so its order items are shown as this
+   * parcel's contents. Inferred from the order; parcel contents are not recorded. */
+  contents_from_order_items: boolean
+  lines: DeliveredLine[]
+  dispatched_quantity: number | null
+}
+
+export interface DeliveredShipments {
+  items: DeliveredShipmentRow[]
+  total_items: number
+  page: number
+  page_size: number
+  summary: Record<DeliveredStatusGroup, number>
+  tracking_source: {
+    status: string
+    last_sync_at: string | null
+    last_successful_sync_at: string | null
+    last_failure_at: string | null
+    last_failure_message: string | null
+  } | null
+}
+
+export interface ShipmentTimeline {
+  shipment_id: string
+  awb: string | null
+  events: {
+    status: string
+    mapped_status: string | null
+    description: string | null
+    location: string | null
+    courier_name: string | null
+    event_timestamp: string | null
+    source: string
+  }[]
 }
 
 export interface Paged<T> {
@@ -289,6 +356,8 @@ export interface CategoriesOverview {
   items: CategoryOverviewEntry[]
   locations: NamedLocation[]
   unclassified: UnclassifiedProduct[]
+  /** Finished stock of products that no category above lists. */
+  other_stock: { by_warehouse: Record<string, number>; total: number }
 }
 
 export interface Dashboard {
@@ -333,6 +402,38 @@ export interface ReportData {
   columns: string[]
   rows: (string | number)[][]
   truncated?: boolean
+}
+
+export interface WarehouseDateTotals {
+  opening: number
+  inward: number
+  outward: number
+  closing: number
+}
+
+export interface WarehouseDateSummaryRow extends WarehouseDateTotals {
+  warehouse: WarehouseRef
+}
+
+export interface WarehouseDateSummary {
+  date_from: string
+  date_to: string
+  all_warehouses: WarehouseDateTotals
+  warehouses: WarehouseDateSummaryRow[]
+}
+
+export interface ItemDateSummaryRow extends WarehouseDateTotals {
+  item: ImsItem
+}
+
+export interface ItemDateSummary {
+  date_from: string
+  date_to: string
+  warehouse_id: string | null
+  items: ItemDateSummaryRow[]
+  total_items: number
+  page: number
+  page_size: number
 }
 
 export const MOVEMENT_LABELS: Record<string, string> = {

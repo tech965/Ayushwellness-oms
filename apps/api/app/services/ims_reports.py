@@ -17,7 +17,7 @@ from app.core.exceptions import ValidationError
 from app.core.timezone import ist_today
 from app.services.ims_service import IMSService
 
-REPORTS = ("stock", "movements", "transfers", "returns", "adjustments")
+REPORTS = ("stock", "movements", "transfers", "returns", "adjustments", "inventory_history")
 STOCK_VIEWS = ("warehouse", "product", "sku", "packaging", "category")
 EXPORT_CAP = 5000
 
@@ -40,7 +40,8 @@ def _unit(item: dict[str, Any]) -> str:
 
 
 def _product_name(item: dict[str, Any]) -> str:
-    return item["name"].split(" — ")[0]
+    # Finished goods are already named per product; packaging is "<product> — <unit>".
+    return item["name"] if item["kind"] == "finished" else item["name"].split(" — ")[0]
 
 
 async def build_report(
@@ -73,15 +74,15 @@ async def build_report(
         )
         subtitle = f"Stock as of {as_of_date:%d-%m-%Y} (end of day, IST) · {wh_label}"
         if view in ("warehouse", "sku", "packaging"):
-            columns = ["Warehouse", "Code", "Item", "SKU", "Category", "Type", "Unit", "Quantity"]
+            columns = ["Warehouse", "Code", "Item", "Category", "Type", "Unit", "Quantity"]
             data = [
                 [r["warehouse"]["name"], r["warehouse"]["code"], r["item"]["name"],
-                 r["item"]["sku"] or "", r["item"]["category"] or "", r["item"]["kind"],
+                 r["item"]["category"] or "", r["item"]["kind"],
                  _unit(r["item"]), r["quantity"]]
                 for r in rows
             ]
             if view == "warehouse":
-                data.sort(key=lambda x: (x[1], x[5], x[2]))
+                data.sort(key=lambda x: (x[1], x[4], x[2]))
         else:
             codes = [w["code"] for w in whs if not warehouse_id or w["id"] == str(warehouse_id)]
             groups: dict[tuple, dict[str, int]] = defaultdict(lambda: defaultdict(int))
@@ -101,26 +102,59 @@ async def build_report(
         return {"name": name, "title": f"Stock report — {view}", "subtitle": subtitle,
                 "columns": columns, "rows": data}
 
-    if name == "movements":
+    if name in ("movements", "inventory_history"):
         res = await svc.list_ledger(
             warehouse_id=warehouse_id, category=category, q=q, date_from=date_from,
             date_to=date_to, page=1, page_size=EXPORT_CAP,
         )
-        return {
+        report = {
             "name": name, "title": "Stock movement report",
             "subtitle": _range(date_from, date_to, wh_label),
             "truncated": res["total_items"] > EXPORT_CAP,
-            "columns": ["Date/time (UTC)", "Type", "Warehouse", "Code", "Item", "SKU", "Unit",
-                        "Change", "Before", "After", "Reference", "User", "Notes"],
+            "columns": ["Date/time (UTC)", "Type", "Warehouse", "Code", "Item", "Unit",
+                        "Added", "Removed", "Reference", "User", "Notes"],
             "rows": [
                 [m["occurred_at"], _MOVE_LABEL.get(m["movement_type"], m["movement_type"]),
                  m["warehouse"]["name"], m["warehouse"]["code"], m["item"]["name"],
-                 m["item"]["sku"] or "", _unit(m["item"]), m["quantity_delta"],
-                 m["quantity_before"], m["quantity_after"], m["reference_no"] or "",
+                 _unit(m["item"]),
+                 m["quantity_delta"] if m["quantity_delta"] > 0 else 0,
+                 -m["quantity_delta"] if m["quantity_delta"] < 0 else 0,
+                 m["reference_no"] or "",
                  m["actor"] or "", m["notes"] or ""]
                 for m in res["items"]
             ],
         }
+        if name == "inventory_history":
+            # The warehouse-wise opening/inward/outward/closing summary for
+            # the same range/filters, as a separate sheet -- see
+            # `IMSService.warehouse_date_summary`. Movement-type/reference
+            # filters aren't passed in for this summary, matching the
+            # History page's own warehouse-cards query (always the
+            # unfiltered range picture; the detailed sheet above carries
+            # the movement-type/reference drill-down instead).
+            summary = await svc.warehouse_date_summary(
+                date_from=date_from, date_to=date_to, category=category, q=q,
+            )
+            summary_rows = [
+                [row["warehouse"]["name"], row["warehouse"]["code"], row["opening"],
+                 row["inward"], row["outward"], row["closing"]]
+                for row in summary["warehouses"]
+            ]
+            summary_rows.append(
+                [
+                    "All warehouses", "", summary["all_warehouses"]["opening"],
+                    summary["all_warehouses"]["inward"], summary["all_warehouses"]["outward"],
+                    summary["all_warehouses"]["closing"],
+                ]
+            )
+            report["extra_sheet"] = {
+                "title": "Summary",
+                "subtitle": f"Warehouse summary · {_range(date_from, date_to, wh_label)}",
+                "columns": ["Warehouse", "Code", "Opening", "Inward", "Outward", "Closing"],
+                "rows": summary_rows,
+            }
+            report["title"] = "Inventory history report"
+        return report
 
     if name == "transfers":
         res = await svc.list_transfers(
@@ -190,23 +224,39 @@ def _range(date_from: date | None, date_to: date | None, wh_label: str) -> str:
     return f"{lo} to {hi} · {wh_label}"
 
 
-def to_xlsx(report: dict[str, Any]) -> bytes:
-    wb = Workbook()
-    ws = wb.active
-    ws.title = report["name"][:31]
-    ws.append([report["title"]])
-    ws.append([report["subtitle"]])
+def _write_sheet(ws, title: str, subtitle: str, columns: list[str], rows: list[list[Any]]) -> None:
+    ws.append([title])
+    ws.append([subtitle])
     ws.append([])
-    ws.append(report["columns"])
+    ws.append(columns)
     for cell in ws[4]:
         cell.font = Font(bold=True)
     ws["A1"].font = Font(bold=True, size=14)
-    for row in report["rows"]:
+    for row in rows:
         ws.append(row)
-    for i, col in enumerate(report["columns"], start=1):
-        width = max([len(str(col))] + [len(str(r[i - 1])) for r in report["rows"][:200]]) + 2
+    for i, col in enumerate(columns, start=1):
+        width = max([len(str(col))] + [len(str(r[i - 1])) for r in rows[:200]]) + 2
         ws.column_dimensions[get_column_letter(i)].width = min(width, 60)
     ws.freeze_panes = "A5"
+
+
+def to_xlsx(report: dict[str, Any]) -> bytes:
+    wb = Workbook()
+    extra = report.get("extra_sheet")
+    if extra:
+        # A separate summary sheet, first -- e.g. the warehouse-wise
+        # opening/inward/outward/closing totals alongside the detailed
+        # movement rows (`name == "inventory_history"`). Its own sheet
+        # title is capped the same way the main one is.
+        ws = wb.active
+        ws.title = extra["title"][:31]
+        _write_sheet(ws, extra["title"], extra["subtitle"], extra["columns"], extra["rows"])
+        ws2 = wb.create_sheet(title="Movements"[:31])
+        _write_sheet(ws2, report["title"], report["subtitle"], report["columns"], report["rows"])
+    else:
+        ws = wb.active
+        ws.title = report["name"][:31]
+        _write_sheet(ws, report["title"], report["subtitle"], report["columns"], report["rows"])
     buf = BytesIO()
     wb.save(buf)
     return buf.getvalue()

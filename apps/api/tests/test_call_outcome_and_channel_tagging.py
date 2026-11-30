@@ -252,21 +252,15 @@ async def test_not_answering_outcome_gets_its_tag(db_session: AsyncSession) -> N
 
 
 # ---------------------------------------------------------------------
-# TEST 4b: Other (with its required custom reason) -> "Other" tag.
+# TEST 4b: Other (with a custom reason) -> "Other" tag.
 # ---------------------------------------------------------------------
-async def test_other_outcome_requires_notes_and_gets_its_tag(db_session: AsyncSession) -> None:
+async def test_other_outcome_gets_its_tag(db_session: AsyncSession) -> None:
     leader, telecaller, _other, customer = await _setup(db_session)
     order = await _make_tagged_order(
         db_session, order_number="TAG-004B", customer=customer, shopify_order_id="910004"
     )
     async with bearer_client(app, get_db, db_session, leader.id) as leader_client:
         await _assign(leader_client, str(order.id), str(telecaller.id))
-
-    async with bearer_client(app, get_db, db_session, telecaller.id) as tc_client:
-        rejected = await tc_client.post(
-            f"/api/v1/telecaller/orders/{order.id}/calls", json={"outcome": "other"}
-        )
-        assert rejected.status_code == 422
 
     gid = "gid://shopify/Order/910004"
     client = _StubShopifyClient([_tags_add_success(gid), _tags_remove_success(gid)])

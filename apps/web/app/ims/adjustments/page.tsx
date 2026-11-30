@@ -44,7 +44,7 @@ function AdjustmentForm() {
   const typeDef = ADJUSTMENT_TYPES.find((t) => t.value === type)
   const effDirection = typeDef?.direction ?? direction
   const n = parseQty(qty)
-  const invalid = !wh || !item || !typeDef || !effDirection || n === null || reason.trim().length < 3
+  const invalid = !wh || !item || !typeDef || !effDirection || n === null
 
   return (
     <Card>
@@ -81,7 +81,7 @@ function AdjustmentForm() {
           </div>
         </div>
         <div className="space-y-1">
-          <Label htmlFor="adj-reason">Reason (required)</Label>
+          <Label htmlFor="adj-reason">Reason</Label>
           <Input id="adj-reason" value={reason} onChange={(e) => setReason(e.target.value)} maxLength={500} />
         </div>
         <div className="space-y-1">
@@ -101,7 +101,7 @@ function AdjustmentForm() {
           pending={adjust.isPending}
           description={
             <p>
-              {effDirection === "out" ? "Remove" : "Add"} <strong>{fmt(n)}</strong> × {item?.name} — “{reason}”. This is permanent and audited.
+              {effDirection === "out" ? "Remove" : "Add"} <strong>{fmt(n)}</strong> × {item?.name}{reason.trim() ? ` — “${reason.trim()}”` : ""}. This is permanent and audited.
             </p>
           }
           onConfirm={() =>
@@ -161,7 +161,7 @@ export default function ImsAdjustmentsPage() {
                       {a.item.name} <UnitBadge item={a.item} /> <WarehouseBadge code={a.warehouse.code} />
                     </div>
                     <div className="text-muted-foreground text-xs">
-                      {a.reference_no} · {a.adjustment_type.replace("_", " ")} · “{a.reason}” · {a.created_by ?? "—"} · {formatDateTime(a.created_at)}
+                      {a.reference_no} · {a.adjustment_type.replace("_", " ")} ·{a.reason ? ` “${a.reason}” ·` : ""} {a.created_by ?? "—"} · {formatDateTime(a.created_at)}
                     </div>
                   </div>
                   <span className={`font-semibold tabular-nums ${a.direction === "out" ? "text-red-600" : "text-emerald-600"}`}>

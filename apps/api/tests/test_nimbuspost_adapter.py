@@ -1,7 +1,8 @@
 """NimbusPostAdapter: authenticate, health_check, and the not-yet-
 supported fetch/normalize interface methods. Uses a stub client (duck-
-typed — only `.request()`/`.ensure_authenticated()` are called) instead
-of a real NimbusPost account. Mirrors `test_shiprocket_adapter.py`.
+typed — only `.get_warehouses()` is called, v2's one confirmed
+read-only endpoint) instead of a real NimbusPost account. Mirrors
+`test_shiprocket_adapter.py`.
 """
 
 from __future__ import annotations
@@ -30,10 +31,12 @@ class _StubClient:
             raise response
         return response
 
-    async def ensure_authenticated(self) -> None:
+    async def get_warehouses(self) -> dict:
+        self.calls.append(("GET", "v2/warehouses", None))
         response = self._responses.pop(0) if self._responses else {}
         if isinstance(response, Exception):
             raise response
+        return response
 
 
 async def test_authenticate_succeeds() -> None:

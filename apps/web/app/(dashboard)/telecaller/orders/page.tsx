@@ -487,11 +487,7 @@ function TelecallerOrdersContent() {
               </SelectContent>
             </Select>
             <Textarea
-              placeholder={
-                outcome === "other"
-                  ? "Describe the reason (required for Other)"
-                  : "Notes (optional)"
-              }
+              placeholder="Notes (optional)"
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
             />
@@ -502,7 +498,7 @@ function TelecallerOrdersContent() {
             </Button>
             <Button
               onClick={handleLogCall}
-              disabled={logCall.isPending || (outcome === "other" && !notes.trim())}
+              disabled={logCall.isPending}
             >
               {logCall.isPending ? "Saving..." : "Save"}
             </Button>

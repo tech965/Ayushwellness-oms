@@ -18,21 +18,15 @@ describe("IMS helpers", () => {
     expect(fmt(null)).toBe("—")
   })
 
-  it("only links to implemented IMS routes", () => {
+  it("only links to the trimmed set of IMS routes shown in the sidebar", () => {
     expect(imsNav.map((n) => n.href)).toEqual([
       "/ims",
-      "/ims/products",
       "/ims/categories",
-      "/ims/skus",
       "/ims/warehouses",
       "/ims/stock",
       "/ims/transfers",
-      "/ims/returns",
-      "/ims/packaging",
-      "/ims/adjustments",
+      "/ims/delivered",
       "/ims/history",
-      "/ims/reports",
-      "/ims/settings",
     ])
   })
 })

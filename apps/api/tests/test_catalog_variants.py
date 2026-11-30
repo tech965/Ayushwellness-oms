@@ -706,7 +706,7 @@ async def test_catalog_variant_total_adjust_rejects_zero_quantity(
         assert resp.status_code == 422
 
 
-async def test_catalog_variant_total_adjust_requires_a_reason(
+async def test_catalog_variant_total_adjust_reason_is_optional(
     db_session: AsyncSession, make_authenticated_client
 ) -> None:
     _product, _by_sku, cv = await _herbal_masala_gold_red_blue(db_session)
@@ -716,9 +716,9 @@ async def test_catalog_variant_total_adjust_requires_a_reason(
     ) as client:
         resp = await client.post(
             f"/api/v1/inventory/catalog-variants/{cv['blue'].id}/adjust",
-            json={"quantity_to_add": 500, "reason": "   "},
+            json={"quantity_to_add": 500},
         )
-        assert resp.status_code == 422
+        assert resp.status_code == 200
 
 
 async def test_catalog_variant_total_adjust_requires_inventory_manage(

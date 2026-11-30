@@ -331,8 +331,7 @@ class TelecallingStatus(StrEnum):
     independently accurate.
 
     OTHER is the escape hatch for anything not covered by a specific
-    status -- the API requires a non-empty `notes` value whenever OTHER
-    is logged (see `LogCallRequest`), so the reason is always captured.
+    status; `notes` explaining it are optional.
     """
 
     NOT_CALLED = "not_called"

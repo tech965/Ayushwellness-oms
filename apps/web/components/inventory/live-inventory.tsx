@@ -41,7 +41,7 @@ function Movements({ variantId }: { variantId: string }) {
             <td>{row.movement_type.replace(/_/g, " ")}</td>
             <td className="text-right tabular-nums">{row.quantity_delta}</td>
             <td className="text-right tabular-nums">{row.quantity_after}</td>
-            <td>{row.reason ?? "—"}</td>
+            <td>{row.reason || "—"}</td>
           </tr>
         ))}
       </tbody>
@@ -81,7 +81,6 @@ function AddStock({ row, onDone }: { row: InventoryOverviewRow; onDone: () => vo
         onChange={(e) => setQuantity(e.target.value)}
       />
       <Input
-        required
         className="w-64"
         placeholder="Reason"
         aria-label="Reason"
