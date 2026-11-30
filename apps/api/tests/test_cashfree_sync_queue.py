@@ -12,6 +12,7 @@ from app.api.v1.endpoints import remittance_reconciliation as endpoint
 from app.models.audit_log import AuditLog
 from app.models.remittance_reconciliation import GatewaySyncState
 from app.services.cashfree_gateway_sync_service import (
+    MANUAL_SYNC_MESSAGE_TTL,
     QUEUE_TTL,
     CashfreeGatewaySyncService,
 )
@@ -61,7 +62,8 @@ async def test_sync_now_only_enqueues_and_returns_at_once(db_session, monkeypatc
     assert status["last_sync_status"] == "queued" and status["last_attempt_at"] is None
     (message,) = published
     assert message["retry"] is False
-    assert message["expires"] == int(QUEUE_TTL.total_seconds())
+    assert message["expires"] == int(MANUAL_SYNC_MESSAGE_TTL.total_seconds())
+    assert MANUAL_SYNC_MESSAGE_TTL > QUEUE_TTL  # the broker TTL must outlive the dashboard's
     assert SECRET not in str(message) and CLIENT_ID not in str(message)
 
 

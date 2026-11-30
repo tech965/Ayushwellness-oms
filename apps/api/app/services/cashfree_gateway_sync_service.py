@@ -71,9 +71,17 @@ GATEWAY = "cashfree"
 GATEWAY_LABEL = "Cashfree"
 MAX_PAGES_PER_RUN = 50
 LOCK_TTL = timedelta(minutes=15)
-# A manual sync waiting for a Celery worker. The Celery message expires after
-# the same time, so an expired marker really means "this will never run".
+# A manual sync waiting for a Celery worker, purely for the dashboard's own
+# queued/staleness display (see `status()` below).
 QUEUE_TTL = timedelta(minutes=15)
+# The Celery broker message's own `expires=` TTL for the manual-sync enqueue
+# (see `_publish_manual_sync` in the remittance_reconciliation endpoint).
+# Deliberately longer than QUEUE_TTL: a worker that is merely busy or
+# mid-deploy for a few minutes should still run the task once free, rather
+# than having Celery silently discard it as "revoked" before its body ever
+# executes, which previously happened whenever the broker message outlived
+# the identical 15-minute QUEUE_TTL value this used to share.
+MANUAL_SYNC_MESSAGE_TTL = timedelta(minutes=60)
 QUEUED_PREFIX = "queued:"
 QUEUE_EXPIRED_MESSAGE = (
     "The queued sync never finished: no Celery worker completed it. Check that the "
