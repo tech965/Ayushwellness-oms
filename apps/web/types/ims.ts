@@ -36,6 +36,8 @@ export interface ImsItem {
 }
 
 export interface ImsItemDetail extends ImsItem {
+  /** Stock of the whole product (all pack sizes), keyed by warehouse id. */
+  available_by_warehouse: Record<string, number>
   by_warehouse: (ImsWarehouse & { quantity: number })[]
   total: number
   status: StockStatus
@@ -289,6 +291,8 @@ export interface CategoriesOverview {
   items: CategoryOverviewEntry[]
   locations: NamedLocation[]
   unclassified: UnclassifiedProduct[]
+  /** Finished stock of products that no category above lists. */
+  other_stock: { by_warehouse: Record<string, number>; total: number }
 }
 
 export interface Dashboard {
@@ -333,6 +337,38 @@ export interface ReportData {
   columns: string[]
   rows: (string | number)[][]
   truncated?: boolean
+}
+
+export interface WarehouseDateTotals {
+  opening: number
+  inward: number
+  outward: number
+  closing: number
+}
+
+export interface WarehouseDateSummaryRow extends WarehouseDateTotals {
+  warehouse: WarehouseRef
+}
+
+export interface WarehouseDateSummary {
+  date_from: string
+  date_to: string
+  all_warehouses: WarehouseDateTotals
+  warehouses: WarehouseDateSummaryRow[]
+}
+
+export interface ItemDateSummaryRow extends WarehouseDateTotals {
+  item: ImsItem
+}
+
+export interface ItemDateSummary {
+  date_from: string
+  date_to: string
+  warehouse_id: string | null
+  items: ItemDateSummaryRow[]
+  total_items: number
+  page: number
+  page_size: number
 }
 
 export const MOVEMENT_LABELS: Record<string, string> = {

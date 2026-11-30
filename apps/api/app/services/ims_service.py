@@ -22,14 +22,20 @@ from datetime import UTC, date, datetime, time, timedelta
 from fractions import Fraction
 from typing import Any
 
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import case, delete, func, or_, select
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
-from app.core.exceptions import ConflictError, NotFoundError, OMSError, ValidationError
+from app.core.exceptions import (
+    ConflictError,
+    IntegrationError,
+    NotFoundError,
+    OMSError,
+    ValidationError,
+)
 from app.core.timezone import IST_OFFSET, ist_today
 from app.models.auth import User
 from app.models.inventory_architecture import Warehouse
@@ -73,6 +79,9 @@ def day_range_utc(date_from: date | None, date_to: date | None) -> tuple[datetim
     return start, end
 
 
+NO_REASON = "Not specified"
+
+
 def new_reference(prefix: str) -> str:
     return f"{prefix}-{ist_today():%Y%m%d}-{uuid.uuid4().hex[:8].upper()}"
 
@@ -104,11 +113,44 @@ def effective_threshold(item: ImsItem) -> int | None:
     return settings.IMS_DEFAULT_LOW_STOCK_THRESHOLD if item.kind == KIND_FINISHED else None
 
 
+def display_name(item: ImsItem) -> str:
+    """Finished goods are named by product only -- never by pack size."""
+    if item.kind != KIND_FINISHED:
+        return item.name
+    return ims_catalog.product_name(item.name, item.sku)
+
+
+def group_key(item: ImsItem) -> str:
+    """Items sharing this key are one product with one stock quantity."""
+    if item.kind != KIND_FINISHED:
+        return str(item.id)
+    return ims_catalog.product_key(item.shopify_product_id, item.sku)
+
+
+def representatives(items: Iterable[ImsItem]) -> dict[uuid.UUID, ImsItem]:
+    """Map every item id to the one item that stands for its product."""
+    items = list(items)
+    first: dict[str, ImsItem] = {}
+    for i in sorted(items, key=lambda i: (not i.is_active, ims_catalog.pack_rank(i.sku), i.name)):
+        first.setdefault(group_key(i), i)
+    return {i.id: first[group_key(i)] for i in items}
+
+
+def item_search(q: str) -> Any:
+    like = f"%{q.strip()}%"
+    return or_(
+        ImsItem.name.ilike(like),
+        ImsItem.sku.ilike(like),
+        ImsItem.sku.in_(ims_catalog.curated_skus_matching(q)),
+    )
+
+
 def item_dict(item: ImsItem) -> dict[str, Any]:
     return {
         "id": str(item.id),
         "kind": item.kind,
-        "name": item.name,
+        "name": display_name(item),
+        "product_key": group_key(item),
         "sku": item.sku,
         "category": item.category,
         "unit": item.unit,
@@ -268,10 +310,10 @@ class IMSService:
         after = before + delta
         if after < 0:
             raise ConflictError(
-                f"Insufficient stock for {item.name}: available {before}, requested {-delta}.",
+                f"Insufficient stock for {display_name(item)}: available {before}, requested {-delta}.",
                 details={
                     "item_id": str(item.id),
-                    "item": item.name,
+                    "item": display_name(item),
                     "available": before,
                     "requested": -delta,
                 },
@@ -321,6 +363,43 @@ class IMSService:
             if not found[i].is_active:
                 raise ValidationError(f"{found[i].name} is inactive.")
         return found
+
+    async def _product_items(self, item: ImsItem) -> list[ImsItem]:
+        """Every stock record of `item`'s product, `item` itself first."""
+        if item.kind != KIND_FINISHED:
+            return [item]
+        rows = (
+            await self.session.execute(
+                select(ImsItem).where(ImsItem.kind == KIND_FINISHED, ImsItem.is_active.is_(True))
+            )
+        ).scalars()
+        others = [i for i in rows if i.id != item.id and group_key(i) == group_key(item)]
+        return [item, *sorted(others, key=lambda i: (ims_catalog.pack_rank(i.sku), i.name))]
+
+    def _draw(
+        self, locked: dict, warehouse_id: uuid.UUID, members: list[ImsItem], qty: int
+    ) -> list[tuple[ImsItem, int]]:
+        """Split an outgoing `qty` over the product's stock records in one
+        warehouse, because the product has ONE quantity even when older stock
+        sits under another pack size."""
+        held = [(i, int(locked[(warehouse_id, i.id)].quantity)) for i in members]
+        available = sum(n for _, n in held)
+        if qty > available:
+            name = display_name(members[0])
+            raise ConflictError(
+                f"Insufficient stock for {name}: available {available}, requested {qty}.",
+                details={
+                    "item_id": str(members[0].id), "item": name,
+                    "available": available, "requested": qty,
+                },
+            )
+        parts = []
+        for item, n in held:
+            take = min(n, qty)
+            if take:
+                parts.append((item, take))
+                qty -= take
+        return parts
 
     async def _guard(self, coro_fn):  # noqa: ANN001
         """Run a write; any domain error rolls the whole transaction back."""
@@ -426,7 +505,7 @@ class IMSService:
             if existing.shopify_product_id != product_id:
                 raise NotFoundError("That variant does not belong to the given product.")
             return item_dict(existing)
-        snap = await ims_catalog.get_catalog()
+        snap = await ims_catalog.get_catalog(self.session)
         hit = ims_catalog.find_variant(snap.products, variant_id)
         if hit is None or hit[0]["product_id"] != product_id:
             raise NotFoundError("That variant was not found in the Shopify catalogue.")
@@ -811,7 +890,8 @@ class IMSService:
         page_size: int = 25,
         include_inactive: bool = False,
     ) -> dict[str, Any]:
-        """One row per item, with its quantity in every IMS warehouse."""
+        """One row per product (or packaging unit), with its quantity in every
+        IMS warehouse."""
         stmt = select(ImsItem)
         if not include_inactive:
             stmt = stmt.where(ImsItem.is_active.is_(True))
@@ -820,10 +900,12 @@ class IMSService:
         if category:
             stmt = stmt.where(ImsItem.category == category)
         if q and q.strip():
-            like = f"%{q.strip()}%"
-            stmt = stmt.where(or_(ImsItem.name.ilike(like), ImsItem.sku.ilike(like)))
-        items = (await self.session.execute(stmt.order_by(ImsItem.name))).scalars().all()
-        per_wh = await self._qty_by_item_wh([i.id for i in items])
+            stmt = stmt.where(item_search(q))
+        reps = representatives((await self.session.execute(stmt)).scalars())
+        per_wh: dict[tuple, int] = defaultdict(int)
+        for (item_id, wid), n in (await self._qty_by_item_wh(list(reps))).items():
+            per_wh[(reps[item_id].id, wid)] += n
+        items = sorted({r.id: r for r in reps.values()}.values(), key=display_name)
         whs = await self.list_warehouses()
         rows = []
         for i in items:
@@ -833,6 +915,16 @@ class IMSService:
             if status and st != status:
                 continue
             rows.append({**item_dict(i), "by_warehouse": by_wh, "total": total, "status": st})
+
+        catalog_available = True
+        if not kind or kind == KIND_FINISHED:
+            listed_keys = {group_key(i) for i in items}
+            zero_rows, catalog_available = await self._catalog_zero_product_rows(
+                listed_keys=listed_keys, category=category, q=q, whs=whs, status=status,
+            )
+            rows.extend(zero_rows)
+        rows.sort(key=lambda r: r["name"])
+
         total_items = len(rows)
         start = (page - 1) * page_size
         # Totals across the FULL filtered set (not just the current page) --
@@ -847,11 +939,48 @@ class IMSService:
             "page": page,
             "page_size": page_size,
             "warehouses": whs,
+            "catalog_available": catalog_available,
             "totals": {
                 "by_warehouse": dict(totals_by_warehouse),
                 "total": sum(r["total"] for r in rows),
             },
         }
+
+    async def _catalog_zero_product_rows(
+        self, *, listed_keys: set[str], category: str | None, q: str | None,
+        whs: list[dict[str, Any]], status: str | None,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Stock-Overview-shaped zero rows for curated catalogue products
+        with no `ImsItem` at all (never touched by any stock entry) -- one
+        row per product, keyed the same way `group_key`/`product_choices`
+        already group real items, so a product never appears twice. Reuses
+        the existing, hand-confirmed `ims_catalog.product_choices` grouping
+        unchanged; only decides which of its entries still need a
+        synthetic zero row."""
+        if status and status != "out_of_stock":
+            return [], True  # a zero row can only ever match the out-of-stock filter
+        try:
+            snap = await ims_catalog.get_catalog(self.session)
+        except IntegrationError:
+            return [], False
+        products = ims_catalog.filter_products(snap.products, status="active")
+        by_wh_zero = {w["id"]: 0 for w in whs}
+        rows = []
+        for choice in ims_catalog.product_choices(products, q):
+            if choice["product_key"] in listed_keys:
+                continue
+            if category and choice["category"] != category:
+                continue
+            rows.append({
+                "id": f"catalog:{choice['variant_id']}", "kind": KIND_FINISHED,
+                "name": choice["label"], "product_key": choice["product_key"],
+                "sku": choice["sku"], "category": choice["category"], "unit": None,
+                "packaging_product_id": None, "shopify_product_id": choice["product_id"],
+                "shopify_variant_id": choice["variant_id"], "is_active": True,
+                "low_stock_threshold": None, "effective_low_stock_threshold": None,
+                "by_warehouse": dict(by_wh_zero), "total": 0, "status": "out_of_stock",
+            })
+        return rows, True
 
     async def item_detail(self, item_id: uuid.UUID) -> dict[str, Any]:
         item = (
@@ -865,9 +994,15 @@ class IMSService:
             {**w, "quantity": per_wh.get((item.id, uuid.UUID(w["id"])), 0)} for w in whs
         ]
         total = sum(w["quantity"] for w in by_wh)
+        members = await self._product_items(item)
+        member_qty = await self._qty_by_item_wh([m.id for m in members])
         data = {
             **item_dict(item),
             "by_warehouse": by_wh,
+            "available_by_warehouse": {
+                w["id"]: sum(member_qty.get((m.id, uuid.UUID(w["id"])), 0) for m in members)
+                for w in whs
+            },
             "total": total,
             "status": stock_status(total, effective_threshold(item)),
         }
@@ -910,8 +1045,6 @@ class IMSService:
                 return {**await self._adjustment_dict(replay), "replayed": True}
             qty = _check_qty(data["quantity"])
             reason = (data.get("reason") or "").strip()
-            if len(reason) < 3:
-                raise ValidationError("A reason is required (at least 3 characters).")
             if kind == "inward":
                 adj_type, direction, mtype = "increase", "in", "inward"
             else:
@@ -938,7 +1071,8 @@ class IMSService:
                 adjustment_type=adj_type,
                 direction=direction,
                 quantity=qty,
-                reason=reason[:500],
+                # The table requires a non-empty reason; the user does not have to give one.
+                reason=reason[:500] or NO_REASON,
                 notes=_clean(data.get("notes")),
                 created_by=self.actor.id if self.actor else None,
             )
@@ -951,13 +1085,17 @@ class IMSService:
                 if replay is None:
                     raise
                 return {**await self._adjustment_dict(replay), "replayed": True}
-            bal = (await self._lock_balances([(wh.id, item.id)]))[(wh.id, item.id)]
-            self._move(
-                bal, qty if direction == "in" else -qty, mtype, item=item,
-                reference_no=adj.reference_no, occurred_at=datetime.now(UTC),
-                notes=f"{reason}" + (f" | {adj.notes}" if adj.notes else ""),
-                adjustment_id=adj.id,
-            )
+            members = [item] if direction == "in" else await self._product_items(item)
+            locked = await self._lock_balances([(wh.id, i.id) for i in members])
+            parts = [(item, qty)] if direction == "in" else self._draw(locked, wh.id, members, qty)
+            now = datetime.now(UTC)
+            for part, amount in parts:
+                self._move(
+                    locked[(wh.id, part.id)], amount if direction == "in" else -amount, mtype,
+                    item=part, reference_no=adj.reference_no, occurred_at=now,
+                    notes=" | ".join(filter(None, (reason, adj.notes))) or None,
+                    adjustment_id=adj.id,
+                )
             await self._audit("ims.stock_adjusted" if kind == "adjustment" else "ims.stock_in",
                               "ims_adjustment", adj.id,
                               {"reference_no": adj.reference_no, "item": item.name,
@@ -1054,17 +1192,18 @@ class IMSService:
                 self.session.add(
                     ImsTransferLine(transfer_id=transfer.id, item_id=l["item_id"], quantity=l["quantity"])
                 )
-            keys = [(src.id, i) for i in ids] + [(dst.id, i) for i in ids]
+            members = {i: await self._product_items(items[i]) for i in ids}
+            keys = [(w.id, m.id) for ms in members.values() for m in ms for w in (src, dst)]
             locked = await self._lock_balances(keys)
             now = datetime.now(UTC)
             for l in lines:
-                item, qty = items[l["item_id"]], l["quantity"]
-                common = dict(
-                    item=item, reference_no=transfer.reference_no, occurred_at=now,
-                    notes=transfer.notes, transfer_id=transfer.id,
-                )
-                self._move(locked[(src.id, item.id)], -qty, "transfer_out", **common)
-                self._move(locked[(dst.id, item.id)], qty, "transfer_in", **common)
+                for item, qty in self._draw(locked, src.id, members[l["item_id"]], l["quantity"]):
+                    common = dict(
+                        item=item, reference_no=transfer.reference_no, occurred_at=now,
+                        notes=transfer.notes, transfer_id=transfer.id,
+                    )
+                    self._move(locked[(src.id, item.id)], -qty, "transfer_out", **common)
+                    self._move(locked[(dst.id, item.id)], qty, "transfer_in", **common)
             await self._audit("ims.stock_transferred", "ims_transfer", transfer.id,
                               {"reference_no": transfer.reference_no, "from": src.code,
                                "to": dst.code, "lines": len(lines)})
@@ -1340,7 +1479,7 @@ class IMSService:
                     ImsTransfer.id.in_(
                         select(ImsTransferLine.transfer_id)
                         .join(ImsItem, ImsItem.id == ImsTransferLine.item_id)
-                        .where(or_(ImsItem.name.ilike(like), ImsItem.sku.ilike(like)))
+                        .where(item_search(q))
                     ),
                 )
             )
@@ -1456,12 +1595,7 @@ class IMSService:
         if reference_no:
             conds.append(ImsLedger.reference_no == reference_no)
         if q and q.strip():
-            like = f"%{q.strip()}%"
-            conds.append(
-                ImsLedger.item_id.in_(
-                    select(ImsItem.id).where(or_(ImsItem.name.ilike(like), ImsItem.sku.ilike(like)))
-                )
-            )
+            conds.append(ImsLedger.item_id.in_(select(ImsItem.id).where(item_search(q))))
         if category:
             conds.append(ImsLedger.item_id.in_(select(ImsItem.id).where(ImsItem.category == category)))
         start, end = day_range_utc(date_from, date_to)
@@ -1543,8 +1677,7 @@ class IMSService:
         if category:
             stmt = stmt.where(ImsItem.category == category)
         if q and q.strip():
-            like = f"%{q.strip()}%"
-            stmt = stmt.where(or_(ImsItem.name.ilike(like), ImsItem.sku.ilike(like)))
+            stmt = stmt.where(item_search(q))
         sums = (await self.session.execute(stmt)).all()
         items = {
             i.id: i
@@ -1554,9 +1687,13 @@ class IMSService:
                 )
             ).scalars()
         } if sums else {}
+        reps = representatives(items.values())
+        merged: dict[tuple, int] = defaultdict(int)
+        for wid, iid, qty in sums:
+            merged[(wid, reps[iid].id)] += int(qty or 0)
         whs = await self._wh_map()
         out = []
-        for wid, iid, qty in sums:
+        for (wid, iid), qty in merged.items():
             if wid not in whs:
                 continue
             out.append(
@@ -1565,6 +1702,217 @@ class IMSService:
             )
         out.sort(key=lambda r: (r["warehouse"]["code"] or "", r["item"]["name"]))
         return out
+
+    # ------------------------------------------------- date-range summaries
+    def _inward_outward_exprs(self) -> tuple[Any, Any]:
+        """Split each ledger row's signed `quantity_delta` into its inward
+        (positive) and outward (negative, negated) contribution. Reused by
+        both summaries below so "inward"/"outward" always mean the same
+        thing regardless of grouping -- a plain CASE/SUM, not a movement-
+        type allowlist, so every existing and future movement type is
+        covered without maintaining a second classification table.
+        """
+        inward = func.sum(case((ImsLedger.quantity_delta > 0, ImsLedger.quantity_delta), else_=0))
+        outward = func.sum(case((ImsLedger.quantity_delta < 0, -ImsLedger.quantity_delta), else_=0))
+        return inward, outward
+
+    def _default_range(
+        self, date_from: date | None, date_to: date | None
+    ) -> tuple[date, date]:
+        today = ist_today()
+        date_to = date_to or today
+        date_from = date_from or (date_to - timedelta(days=29))
+        if date_from > date_to:
+            raise ValidationError("'date_from' cannot be after 'date_to'.")
+        return date_from, date_to
+
+    async def warehouse_date_summary(
+        self, *, date_from: date | None = None, date_to: date | None = None,
+        category: str | None = None, q: str | None = None,
+        movement_type: str | None = None, reference_no: str | None = None,
+    ) -> dict[str, Any]:
+        """Opening/inward/outward/closing per IMS warehouse, plus a
+        synthetic "All Warehouses" total, for the IST calendar range
+        [date_from, date_to] (defaults to the trailing 30 days). Opening is
+        the ledger-derived balance immediately before `date_from` (never
+        today's `ims_balances` row -- see `stock_as_of`); inward/outward
+        are this range's ledger deltas, split by sign.
+
+        The "All Warehouses" total is a plain sum of every warehouse's own
+        row: a transfer's `transfer_out`/`transfer_in` legs are equal and
+        opposite on two different warehouse rows, so adding them together
+        cancels automatically -- nothing here needs to detect or special-
+        case a transfer to avoid double-counting it.
+
+        `movement_type`/`reference_no` narrow which ledger rows count
+        toward inward/outward (so filtering the detailed history and this
+        summary together stays consistent), but never narrow the opening
+        balance -- that is always the true historical stock position.
+        """
+        date_from, date_to = self._default_range(date_from, date_to)
+
+        opening_rows = await self.stock_as_of(
+            date_from - timedelta(days=1), category=category, q=q
+        )
+        opening_by_wh: dict[str, int] = defaultdict(int)
+        for r in opening_rows:
+            opening_by_wh[r["warehouse"]["id"]] += r["quantity"]
+
+        conds = self._ledger_conditions(
+            warehouse_id=None, item_id=None, movement_type=movement_type, q=q,
+            category=category, reference_no=reference_no, date_from=date_from, date_to=date_to,
+        )
+        inward_expr, outward_expr = self._inward_outward_exprs()
+        rows = (
+            await self.session.execute(
+                select(ImsLedger.warehouse_id, inward_expr, outward_expr)
+                .where(*conds)
+                .group_by(ImsLedger.warehouse_id)
+            )
+        ).all()
+        inward_by_wh = {str(r[0]): int(r[1] or 0) for r in rows}
+        outward_by_wh = {str(r[0]): int(r[2] or 0) for r in rows}
+
+        whs = await self.list_warehouses()
+        out = []
+        all_opening = all_inward = all_outward = 0
+        for w in whs:
+            wid = w["id"]
+            opening, inward, outward = (
+                opening_by_wh.get(wid, 0), inward_by_wh.get(wid, 0), outward_by_wh.get(wid, 0)
+            )
+            all_opening += opening
+            all_inward += inward
+            all_outward += outward
+            out.append(
+                {
+                    "warehouse": {"id": w["id"], "name": w["name"], "code": w["code"]},
+                    "opening": opening, "inward": inward, "outward": outward,
+                    "closing": opening + inward - outward,
+                }
+            )
+        return {
+            "date_from": date_from.isoformat(),
+            "date_to": date_to.isoformat(),
+            "all_warehouses": {
+                "opening": all_opening, "inward": all_inward, "outward": all_outward,
+                "closing": all_opening + all_inward - all_outward,
+            },
+            "warehouses": out,
+        }
+
+    async def item_date_summary(
+        self, *, date_from: date | None = None, date_to: date | None = None,
+        warehouse_id: uuid.UUID | None = None, category: str | None = None,
+        q: str | None = None, movement_type: str | None = None,
+        reference_no: str | None = None, page: int = 1, page_size: int = 50,
+    ) -> dict[str, Any]:
+        """Per-product opening/inward/outward/closing for one warehouse, or
+        consolidated across every IMS warehouse when `warehouse_id` is
+        omitted (same "plain sum cancels transfers" reasoning as
+        `warehouse_date_summary`). Only items with an opening balance or
+        in-range activity are returned, sorted by name.
+        """
+        date_from, date_to = self._default_range(date_from, date_to)
+
+        opening_rows = await self.stock_as_of(
+            date_from - timedelta(days=1), warehouse_id=warehouse_id, category=category, q=q
+        )
+        opening_by_item: dict[uuid.UUID, int] = defaultdict(int)
+        for r in opening_rows:
+            opening_by_item[uuid.UUID(r["item"]["id"])] += r["quantity"]
+
+        conds = self._ledger_conditions(
+            warehouse_id=warehouse_id, item_id=None, movement_type=movement_type, q=q,
+            category=category, reference_no=reference_no, date_from=date_from, date_to=date_to,
+        )
+        inward_expr, outward_expr = self._inward_outward_exprs()
+        rows = (
+            await self.session.execute(
+                select(ImsLedger.item_id, inward_expr, outward_expr)
+                .where(*conds)
+                .group_by(ImsLedger.item_id)
+            )
+        ).all()
+        inward_by_item = {r[0]: int(r[1] or 0) for r in rows}
+        outward_by_item = {r[0]: int(r[2] or 0) for r in rows}
+
+        item_ids = set(opening_by_item) | set(inward_by_item) | set(outward_by_item)
+        items = (
+            {
+                i.id: i
+                for i in (
+                    await self.session.execute(select(ImsItem).where(ImsItem.id.in_(item_ids)))
+                ).scalars()
+            }
+            if item_ids
+            else {}
+        )
+
+        reps = representatives(items.values())
+        by_product: dict[str, dict[str, Any]] = {}
+        for iid, item in items.items():
+            row = by_product.setdefault(
+                group_key(item),
+                {"item": item_dict(reps[iid]), "opening": 0, "inward": 0, "outward": 0, "closing": 0},
+            )
+            opening, inward, outward = (
+                opening_by_item.get(iid, 0), inward_by_item.get(iid, 0), outward_by_item.get(iid, 0)
+            )
+            row["opening"] += opening
+            row["inward"] += inward
+            row["outward"] += outward
+            row["closing"] += opening + inward - outward
+
+        zero_rows, catalog_available = await self._catalog_zero_summary_rows(
+            listed_keys=set(by_product), category=category, q=q,
+        )
+        for zr in zero_rows:
+            by_product.setdefault(zr["item"]["product_key"], zr)
+
+        summaries = list(by_product.values())
+        summaries.sort(key=lambda r: r["item"]["name"])
+        total_items = len(summaries)
+        start = (page - 1) * page_size
+        return {
+            "date_from": date_from.isoformat(),
+            "date_to": date_to.isoformat(),
+            "warehouse_id": str(warehouse_id) if warehouse_id else None,
+            "items": summaries[start : start + page_size],
+            "total_items": total_items,
+            "page": page,
+            "page_size": page_size,
+            "catalog_available": catalog_available,
+        }
+
+    async def _catalog_zero_summary_rows(
+        self, *, listed_keys: set[str], category: str | None, q: str | None,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """All-zero opening/inward/outward/closing rows for curated
+        catalogue products that have never had stock -- same grouping and
+        matching rule as `_catalog_zero_product_rows` (Stock Overview);
+        kept as a separate method only because the row shape differs."""
+        try:
+            snap = await ims_catalog.get_catalog(self.session)
+        except IntegrationError:
+            return [], False
+        products = ims_catalog.filter_products(snap.products, status="active")
+        rows = []
+        for choice in ims_catalog.product_choices(products, q):
+            if choice["product_key"] in listed_keys:
+                continue
+            if category and choice["category"] != category:
+                continue
+            item = {
+                "id": f"catalog:{choice['variant_id']}", "kind": KIND_FINISHED,
+                "name": choice["label"], "product_key": choice["product_key"],
+                "sku": choice["sku"], "category": choice["category"], "unit": None,
+                "packaging_product_id": None, "shopify_product_id": choice["product_id"],
+                "shopify_variant_id": choice["variant_id"], "is_active": True,
+                "low_stock_threshold": None, "effective_low_stock_threshold": None,
+            }
+            rows.append({"item": item, "opening": 0, "inward": 0, "outward": 0, "closing": 0})
+        return rows, True
 
     # ------------------------------------------------------------- dashboard
     async def dashboard(
@@ -1580,10 +1928,12 @@ class IMSService:
         if category:
             item_stmt = item_stmt.where(ImsItem.category == category)
         if q and q.strip():
-            like = f"%{q.strip()}%"
-            item_stmt = item_stmt.where(or_(ImsItem.name.ilike(like), ImsItem.sku.ilike(like)))
-        items = {i.id: i for i in (await self.session.execute(item_stmt)).scalars()}
-        per_wh = await self._qty_by_item_wh(list(items))
+            item_stmt = item_stmt.where(item_search(q))
+        reps = representatives((await self.session.execute(item_stmt)).scalars())
+        items = {r.id: r for r in reps.values()}
+        per_wh: dict[tuple, int] = defaultdict(int)
+        for (item_id, wid), n in (await self._qty_by_item_wh(list(reps))).items():
+            per_wh[(reps[item_id].id, wid)] += n
 
         def qty(item_id, wid) -> int:  # noqa: ANN001
             return per_wh.get((item_id, uuid.UUID(wid)), 0)
@@ -1645,7 +1995,7 @@ class IMSService:
                 {
                     **w,
                     "distinct_products": len(
-                        {i.shopify_product_id or str(i.packaging_product_id) for i in held}
+                        {str(i.packaging_product_id) if i.packaging_product_id else group_key(i) for i in held}
                     ),
                     "finished_skus": len(fin_held),
                     "finished_quantity": sum(qty(i.id, w["id"]) for i in fin_held),
@@ -1738,7 +2088,7 @@ class IMSService:
         (e.g. Mardshakti Kit, Gut & Detox Bundle) never silently appears in
         one of the three buckets; it is reported under `unclassified`
         instead."""
-        snap = await ims_catalog.get_catalog()
+        snap = await ims_catalog.get_catalog(self.session)
         whs = await self.list_warehouses()
         locations = label_locations(whs)
         sku_index = {v["sku"]: (p, v) for p in snap.products for v in p["variants"] if v["sku"]}
@@ -1791,12 +2141,6 @@ class IMSService:
 
         result_items = []
         for category, groups in ims_catalog.CURATED_CATALOG.items():
-            if category == ims_catalog.KITS_AND_COMBOS:
-                # Hand-removed from the Categories page per business request
-                # (2026-11-18) -- underlying ImsItem/ledger rows for
-                # Mardshakti Kit / Gut & Detox Bundle are untouched, this
-                # bucket just no longer renders here.
-                continue
             group_rows = []
             for group in groups:
                 sku_rows = [sku_row(sku, packaging) for sku, packaging in group["skus"]]
@@ -1849,5 +2193,27 @@ class IMSService:
                 }
             )
 
-        return {"items": result_items, "locations": locations, "unclassified": unclassified}
+        # Reconciliation: the page lists only some products, so report what it
+        # leaves out. listed + other = the stock every other IMS screen shows.
+        listed_ids = {i.id for i in items if any(
+            i.shopify_variant_id == s["variant_id"]
+            for entry in result_items for g in entry["groups"] for s in g["skus"]
+        )}
+        finished_ids = (
+            await self.session.execute(
+                select(ImsItem.id).where(ImsItem.kind == KIND_FINISHED, ImsItem.is_active.is_(True))
+            )
+        ).scalars().all()
+        other_qty = await self._qty_by_item_wh([i for i in finished_ids if i not in listed_ids])
+        other_by_wh = {loc["id"]: 0 for loc in locations}
+        for (_, wid), n in other_qty.items():
+            if str(wid) in other_by_wh:
+                other_by_wh[str(wid)] += n
+
+        return {
+            "items": result_items,
+            "locations": locations,
+            "unclassified": unclassified,
+            "other_stock": {"by_warehouse": other_by_wh, "total": sum(other_by_wh.values())},
+        }
 

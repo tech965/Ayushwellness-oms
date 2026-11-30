@@ -13,6 +13,7 @@ import {
   StockBadge,
   UnitBadge,
   useDebounced,
+  WarehouseBadge,
   WarehouseSelect,
 } from "@/components/ims/common"
 import { PageHeader } from "@/components/shared/page-header"
@@ -142,7 +143,7 @@ export default function ImsStockPage() {
         )}
       </div>
       <div className="flex flex-wrap items-center gap-3">
-        <Input className="w-64" placeholder="Search item or SKU…" value={q} onChange={(e) => { setQ(e.target.value); reset() }} />
+        <Input className="w-64" placeholder="Search product…" value={q} onChange={(e) => { setQ(e.target.value); reset() }} />
         <div className="w-52">
           <WarehouseSelect includeAll value={warehouse} onChange={(v) => { setWarehouse(v); reset() }} />
         </div>
@@ -168,11 +169,10 @@ export default function ImsStockPage() {
                 <TableHeader>
                   <TableRow>
                     <TableHead>Item</TableHead>
-                    <TableHead>SKU</TableHead>
                     <TableHead>Unit</TableHead>
                     {d.warehouses.map((w) => (
-                      <TableHead key={w.id} className="text-right" title={w.name}>
-                        {w.code}
+                      <TableHead key={w.id} className="text-right">
+                        <WarehouseBadge code={w.code} name={w.name} />
                       </TableHead>
                     ))}
                     <TableHead className="text-right">Total</TableHead>
@@ -185,7 +185,6 @@ export default function ImsStockPage() {
                       <TableCell className="font-medium">
                         {r.name} {!r.is_active && <span className="text-muted-foreground text-xs">(inactive)</span>}
                       </TableCell>
-                      <TableCell className="font-mono text-xs">{r.sku ?? "—"}</TableCell>
                       <TableCell>
                         <UnitBadge item={r} />
                       </TableCell>
@@ -204,7 +203,7 @@ export default function ImsStockPage() {
                 {category && (
                   <TableFooter>
                     <TableRow>
-                      <TableCell className="font-semibold" colSpan={3}>
+                      <TableCell className="font-semibold" colSpan={2}>
                         {category} total
                       </TableCell>
                       {d.warehouses.map((w) => (

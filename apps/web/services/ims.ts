@@ -12,6 +12,7 @@ import type {
   ImsItem,
   ImsItemDetail,
   ImsWarehouse,
+  ItemDateSummary,
   LedgerRow,
   Paged,
   PackagingProduct,
@@ -20,6 +21,7 @@ import type {
   StockOverview,
   StockReturn,
   Transfer,
+  WarehouseDateSummary,
 } from "@/types/ims"
 
 type Params = Record<string, string | number | boolean | undefined | null>
@@ -240,6 +242,36 @@ export function useLedger(params: Params) {
     queryFn: () => get<Paged<LedgerRow>>("/ledger", params),
     placeholderData: (p) => p,
   })
+}
+
+export function useLedgerSummary(params: Params) {
+  return useQuery({
+    queryKey: ["ims", "ledger-summary", params],
+    queryFn: () => get<WarehouseDateSummary>("/ledger/summary", params),
+    placeholderData: (p) => p,
+  })
+}
+
+export function useLedgerItemSummary(params: Params, enabled = true) {
+  return useQuery({
+    queryKey: ["ims", "ledger-item-summary", params],
+    queryFn: () => get<ItemDateSummary>("/ledger/item-summary", params),
+    enabled,
+    placeholderData: (p) => p,
+  })
+}
+
+export async function downloadHistoryExport(params: Params) {
+  const res = await apiClient.get("/ims/reports/inventory_history", {
+    params: { ...clean(params), format: "xlsx" },
+    responseType: "blob",
+  })
+  const url = URL.createObjectURL(res.data as Blob)
+  const a = document.createElement("a")
+  a.href = url
+  a.download = "ims-inventory-history.xlsx"
+  a.click()
+  URL.revokeObjectURL(url)
 }
 
 export function useReport(name: string, params: Params) {

@@ -68,7 +68,7 @@ export default function ImsDashboardPage() {
             options={(query.data?.categories ?? []).map((c) => ({ label: c, value: c }))}
           />
         </div>
-        <Input className="w-52" placeholder="Product / SKU" value={q} onChange={(e) => setQ(e.target.value)} />
+        <Input className="w-52" placeholder="Product" value={q} onChange={(e) => setQ(e.target.value)} />
         <label className="text-muted-foreground text-xs">
           From
           <Input type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} className="w-40" />
@@ -96,9 +96,9 @@ export default function ImsDashboardPage() {
             <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
               <StatTile label="All Products" value={d.catalog ? fmt(d.catalog.total_products) : "—"} icon={Package} accent="slate" href="/ims/products" />
               <StatTile label="Active Products" value={d.catalog ? fmt(d.catalog.active_products) : "—"} icon={Package} accent="blue" href="/ims/products" />
-              <StatTile label="Total Inventory" value={fmt(d.cards.total_physical_stock)} icon={Boxes} accent="emerald" subtext="Warehouse 1 + Warehouse 2 + Office" href="/ims/stock" />
+              <StatTile label="Total Inventory" value={fmt(d.cards.total_physical_stock)} icon={Boxes} accent="emerald" subtext="All warehouses and office" href="/ims/stock" />
               {d.named_locations.map((loc) => (
-                <StatTile key={loc.id} label={`${loc.label} Stock`} value={fmt(loc.finished_quantity)} icon={loc.label === "Office" ? Warehouse : Boxes} accent="violet" href={`/ims/stock?warehouse_id=${loc.id}`} />
+                <StatTile key={loc.id} label={`${loc.label === "Office" ? "Office" : "Warehouse"} ${loc.code} Stock`} value={fmt(loc.finished_quantity)} icon={loc.label === "Office" ? Warehouse : Boxes} accent="violet" href={`/ims/stock?warehouse_id=${loc.id}`} />
               ))}
             </div>
 
@@ -165,8 +165,6 @@ export default function ImsDashboardPage() {
                       <dl className="mt-3 grid grid-cols-2 gap-y-1 text-sm">
                         <dt className="text-muted-foreground">Products</dt>
                         <dd className="text-right tabular-nums">{fmt(w.distinct_products)}</dd>
-                        <dt className="text-muted-foreground">SKUs</dt>
-                        <dd className="text-right tabular-nums">{fmt(w.finished_skus)}</dd>
                         <dt className="text-muted-foreground">Finished units</dt>
                         <dd className="text-right font-medium tabular-nums">{fmt(w.finished_quantity)}</dd>
                         <dt className="text-muted-foreground">Low stock</dt>
@@ -313,7 +311,7 @@ function StockList({
         <div key={r.id} className="flex items-center justify-between gap-2 border-b py-2 text-sm last:border-0">
           <div className="min-w-0">
             <div className="truncate font-medium">{r.name}</div>
-            <div className="text-muted-foreground text-xs">{r.sku ?? r.unit ?? "—"}</div>
+            <div className="text-muted-foreground text-xs">{r.unit ?? ""}</div>
           </div>
           <div className="flex items-center gap-2">
             <span className="tabular-nums">{fmt(r.total)}</span>
