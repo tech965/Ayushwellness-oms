@@ -558,10 +558,12 @@ class OrderRepository(BaseRepository[Order]):
         *,
         courier_id: uuid.UUID | None = None,
         payment_type: str | None = None,
+        fulfillment_status: str | None = None,
         sku: str | None = None,
         date_from: datetime | None = None,
         date_to: datetime | None = None,
         with_eager: bool = False,
+        exclude_cancelled: bool = False,
     ):
         """Every `Order` LEFT JOINed to its "controlling" `Shipment` —
         simply the most recently created one, if any — for OMS SOW
@@ -585,6 +587,28 @@ class OrderRepository(BaseRepository[Order]):
         narrow the `SELECT` to just a few columns via `with_only_columns`
         afterwards, and an eager-load option for an entity no longer in
         the `SELECT` list is itself an error.
+
+        `exclude_cancelled=True` drops `Order.status == CANCELLED` rows
+        from this population entirely (not just the "cancelled" unified-
+        status label) -- needed by the Fulfilled/Unfulfilled payment
+        breakdown's "fulfilled" slice specifically: a cancelled order
+        that was fulfilled and already has an active, non-cancelled
+        `Shipment` (e.g. shipped-then-cancelled, `current_status ==
+        DELIVERED`) classifies into that shipment's real unified status
+        (e.g. `delivered`), NOT `cancelled` -- `unified_status_sql_case`
+        checks the shipment's own status before the order-level
+        `CANCELLED` fallback, which only applies when there is no
+        `Shipment` row at all. Without this flag, such an order would be
+        excluded from `AnalyticsService.get_fulfillment_payment_
+        breakdown`'s "fulfilled" total (which filters `Order.status`
+        directly) but still counted into `get_fulfillment_payment_
+        classification`'s "fulfilled" slice and still appear in its
+        drill-down -- the exact reconciliation mismatch this flag
+        closes. Callers pass it only for the `fulfillment_status ==
+        "fulfilled"` case; Module 2's own Shipment Tracking page never
+        sets `fulfillment_status` at all, so it is never affected by
+        this flag and keeps showing cancelled orders under their own
+        `cancelled` bucket as before.
         """
         active_shipment = aliased(Shipment)
         latest_shipment_id = (
@@ -608,6 +632,17 @@ class OrderRepository(BaseRepository[Order]):
             stmt = stmt.where(active_shipment.courier_id == courier_id)
         if payment_type:
             stmt = stmt.where(Order.payment_type == payment_type)
+        if fulfillment_status:
+            # Shopify's own `Order.fulfillment_status` (FULFILLED/
+            # UNFULFILLED/PARTIAL) -- a different axis from the unified
+            # 12-status classification above (e.g. a Shopify-FULFILLED
+            # order can still be `ready_to_ship` here if it has no local
+            # Shipment row -- see `fulfilled_tracking_unavailable` in
+            # `app.services.shipment_status`). Added for the Fulfilled/
+            # Unfulfilled dashboard, which filters on the Shopify
+            # definition first and then shows the unified-status
+            # classification *within* that slice.
+            stmt = stmt.where(Order.fulfillment_status == fulfillment_status)
         if sku:
             stmt = stmt.where(
                 exists(
@@ -620,6 +655,8 @@ class OrderRepository(BaseRepository[Order]):
             stmt = stmt.where(Order.order_datetime >= date_from)
         if date_to:
             stmt = stmt.where(Order.order_datetime <= date_to)
+        if exclude_cancelled:
+            stmt = stmt.where(Order.status != OrderStatus.CANCELLED)
         return stmt, active_shipment
 
     async def unified_status_counts(
@@ -627,6 +664,7 @@ class OrderRepository(BaseRepository[Order]):
         *,
         courier_id: uuid.UUID | None = None,
         payment_type: str | None = None,
+        fulfillment_status: str | None = None,
         sku: str | None = None,
         date_from: datetime | None = None,
         date_to: datetime | None = None,
@@ -638,6 +676,7 @@ class OrderRepository(BaseRepository[Order]):
         base_stmt, active_shipment = self.unified_status_base_query(
             courier_id=courier_id,
             payment_type=payment_type,
+            fulfillment_status=fulfillment_status,
             sku=sku,
             date_from=date_from,
             date_to=date_to,
@@ -661,6 +700,122 @@ class OrderRepository(BaseRepository[Order]):
         for status, count in rows:
             counts[status] = count
         return counts
+
+    async def unified_status_amounts(
+        self,
+        *,
+        courier_id: uuid.UUID | None = None,
+        payment_type: str | None = None,
+        fulfillment_status: str | None = None,
+        sku: str | None = None,
+        date_from: datetime | None = None,
+        date_to: datetime | None = None,
+        exclude_cancelled: bool = False,
+    ) -> dict[str, dict[str, object]]:
+        """Like `unified_status_counts`, but also sums `Order.total_amount`
+        per bucket -- the Fulfilled/Unfulfilled analytics and COD Orders
+        dashboard both need amount, not just count, per unified-status
+        classification. Purely additive (new method, new return shape);
+        does not change `unified_status_counts`'s existing `dict[str,
+        int]` contract or any of its callers (Modules 2/3/4). Each order
+        contributes its `total_amount` exactly once -- same
+        most-recent-shipment join as every other unified-status query,
+        so a reshipped order is never double-summed. `exclude_cancelled`
+        -- see `unified_status_base_query`'s docstring.
+        """
+        base_stmt, active_shipment = self.unified_status_base_query(
+            courier_id=courier_id,
+            payment_type=payment_type,
+            fulfillment_status=fulfillment_status,
+            sku=sku,
+            date_from=date_from,
+            date_to=date_to,
+            exclude_cancelled=exclude_cancelled,
+        )
+        bucket = unified_status_sql_case(
+            order_status_col=Order.status,
+            fulfillment_status_col=Order.fulfillment_status,
+            shipment_current_status_col=active_shipment.current_status,
+            shipment_rto_status_col=active_shipment.rto_status,
+        )
+        classified = (
+            base_stmt.order_by(None)
+            .with_only_columns(
+                bucket.label("unified_status"), Order.total_amount.label("total_amount")
+            )
+            .subquery()
+        )
+        stmt = select(
+            classified.c.unified_status,
+            func.count(),
+            func.coalesce(func.sum(classified.c.total_amount), 0),
+        ).group_by(classified.c.unified_status)
+        rows = (await self.session.execute(stmt)).all()
+        result: dict[str, dict[str, object]] = {
+            status: {"count": 0, "amount": Decimal("0")} for status in UNIFIED_STATUSES
+        }
+        for status, count, amount in rows:
+            result[status] = {"count": count, "amount": Decimal(amount)}
+        return result
+
+    async def unified_status_shipment_coverage(
+        self,
+        *,
+        courier_id: uuid.UUID | None = None,
+        payment_type: str | None = None,
+        fulfillment_status: str | None = None,
+        sku: str | None = None,
+        date_from: datetime | None = None,
+        date_to: datetime | None = None,
+    ) -> dict[str, int | Decimal]:
+        """Orders split by whether they have a "controlling" `Shipment`
+        row at all (the same most-recent-shipment join every other
+        `unified_status_*` method uses), independent of what unified
+        status that shipment (or its absence) classifies into. This is
+        the Module 2 dashboard's own population vs. a courier's
+        shipment-level export: an order can land in `order_placed`/
+        `ready_to_ship`/`fulfilled_tracking_unavailable`/`cancelled`
+        with zero local `Shipment` row (never pushed to Shiprocket, or
+        fulfilled directly through Shopify -- see `unified_status_base_
+        query`'s own docstring), and none of those orders will ever
+        appear in Shiprocket's own counts, correctly. Surfacing the
+        split explicitly here is what lets the dashboard self-explain a
+        gap like "7,491 OMS orders vs. 4,997 Shiprocket shipments"
+        instead of that gap looking like missing/wrong data.
+        `with_count + without_count` always equals the matching
+        `unified_status_counts` call's `total_orders`.
+        """
+        base_stmt, active_shipment = self.unified_status_base_query(
+            courier_id=courier_id,
+            payment_type=payment_type,
+            fulfillment_status=fulfillment_status,
+            sku=sku,
+            date_from=date_from,
+            date_to=date_to,
+        )
+        has_shipment = active_shipment.id.is_not(None)
+        narrowed = base_stmt.order_by(None).with_only_columns(
+            has_shipment.label("has_shipment"), Order.total_amount.label("total_amount")
+        )
+        subquery = narrowed.subquery()
+        stmt = select(
+            subquery.c.has_shipment,
+            func.count(),
+            func.coalesce(func.sum(subquery.c.total_amount), 0),
+        ).group_by(subquery.c.has_shipment)
+        rows = (await self.session.execute(stmt)).all()
+        with_count = with_amount = without_count = without_amount = 0
+        for has_shipment_value, count, amount in rows:
+            if has_shipment_value:
+                with_count, with_amount = count, Decimal(amount)
+            else:
+                without_count, without_amount = count, Decimal(amount)
+        return {
+            "orders_with_shipment_count": with_count,
+            "orders_with_shipment_amount": Decimal(with_amount),
+            "orders_without_shipment_count": without_count,
+            "orders_without_shipment_amount": Decimal(without_amount),
+        }
 
     async def unified_status_counts_by_courier(
         self,
@@ -822,24 +977,29 @@ class OrderRepository(BaseRepository[Order]):
         unified_statuses: Sequence[str] | None = None,
         courier_id: uuid.UUID | None = None,
         payment_type: str | None = None,
+        fulfillment_status: str | None = None,
         sku: str | None = None,
         date_from: datetime | None = None,
         date_to: datetime | None = None,
+        exclude_cancelled: bool = False,
     ):
         """Every order whose derived unified status equals
         `unified_status` — the SOW's "ability to view individual orders
         under each status". Same filters/join as the aggregate counts,
         just with an extra `WHERE` on the classification expression
         itself (a `case()` is a normal SQL column expression, usable in
-        `WHERE` exactly like any other).
+        `WHERE` exactly like any other). `exclude_cancelled` -- see
+        `unified_status_base_query`'s docstring.
         """
         base_stmt, active_shipment = self.unified_status_base_query(
             courier_id=courier_id,
             payment_type=payment_type,
+            fulfillment_status=fulfillment_status,
             sku=sku,
             date_from=date_from,
             date_to=date_to,
             with_eager=True,
+            exclude_cancelled=exclude_cancelled,
         )
         bucket = unified_status_sql_case(
             order_status_col=Order.status,

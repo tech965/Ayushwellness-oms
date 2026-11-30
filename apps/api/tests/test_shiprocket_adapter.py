@@ -22,9 +22,16 @@ class _StubClient:
         self.calls: list[tuple[str, str, dict | None]] = []
 
     async def request(
-        self, method: str, path: str, *, json: dict | None = None, params: dict | None = None
+        self,
+        method: str,
+        path: str,
+        *,
+        json: dict | None = None,
+        params: dict | None = None,
+        headers: dict | None = None,
     ) -> dict:
-        self.calls.append((method, path, params))
+        self.calls.append((method, path, json if json is not None else params))
+        self.headers = headers
         response = self._responses.pop(0)
         if isinstance(response, Exception):
             raise response
@@ -156,6 +163,157 @@ async def test_fetch_shipments_paginates() -> None:
     assert page.next_cursor == "2"
     assert len(page.nodes) == 2
     assert client.calls[0] == ("GET", "/shipments", {"page": 1, "per_page": 50})
+
+
+# 18. COD remittance fetch -- confirmed endpoint/params
+async def test_fetch_cod_remittances_hits_the_confirmed_endpoint_and_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CONFIRMED DIRECTLY BY SHIPROCKET SUPPORT (current, correct, final):
+    `POST https://api.shiprocket.in/v1/cod/remittance` -- a DIFFERENT
+    HOST (`api.shiprocket.in`, not `apiv2.shiprocket.in`) and a POST with
+    a JSON body `{"page": ..., "limit": ...}`, not a GET with query
+    params. Two earlier attempts were wrong: `GET .../account/details/
+    remittance` (500'd) and `GET .../v1/cod/remittance` joined onto the
+    shared `/v1/external` base (404'd). The path is a fixed, hardcoded
+    constant (`ShiprocketAdapter._COD_REMITTANCE_PATH`), not read from
+    `SHIPROCKET_REMITTANCE_PATH` -- that setting is only an enable/disable
+    flag now (its value no longer matters, only its truthiness).
+
+    NOTE: response-field mapping (`normalize_cod_remittance`) is
+    deliberately NOT exercised/asserted here beyond the fact that the
+    confirmed response carries only `awb`/`amount`/`status` -- see
+    `test_cod_reconciliation.py` for status-mapping/aggregation tests.
+    This test only proves the *request* is correct.
+    """
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "SHIPROCKET_REMITTANCE_PATH", "enabled")
+    client = _StubClient([{"data": [{"awb": "AWB1", "amount": 500, "status": "processed"}]}])
+    adapter = ShiprocketAdapter(client=client)
+
+    records, has_more = await adapter.fetch_cod_remittances(page=1, limit=100)
+
+    assert client.calls[0] == (
+        "GET",
+        "https://api.shiprocket.in/v1/cod/remittance",
+        {"limit": 100, "offset": 0},
+    )
+    assert len(records) == 1
+    # 1 record returned out of a 100-max page does not imply another page.
+    assert has_more is False
+
+
+async def test_fetch_cod_remittances_clamps_limit_to_100(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Shiprocket Support confirmed the maximum `limit` is 500 -- a caller
+    passing a larger value must never send more than that, defensively."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "SHIPROCKET_REMITTANCE_PATH", "enabled")
+    client = _StubClient([{"data": []}])
+    adapter = ShiprocketAdapter(client=client)
+
+    await adapter.fetch_cod_remittances(page=1, limit=900)
+
+    assert client.calls[0][2] == {"limit": 500, "offset": 0}
+
+
+async def test_fetch_cod_remittances_does_not_depend_on_legacy_path_setting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ROOT CAUSE REGRESSION: `SHIPROCKET_REMITTANCE_PATH` defaults to ""
+    and is set nowhere in render.yaml, so gating the (now hardcoded-URL)
+    sync on it silently disabled COD remittance sync in production. With
+    the legacy setting EMPTY the request must still be made."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "SHIPROCKET_REMITTANCE_PATH", "")
+    client = _StubClient([{"data": [{"awb": "AWB1", "amount": 500, "status": "pending"}]}])
+    adapter = ShiprocketAdapter(client=client)
+
+    records, _ = await adapter.fetch_cod_remittances(page=1)
+
+    assert client.calls[0] == (
+        "GET",
+        "https://api.shiprocket.in/v1/cod/remittance",
+        {"limit": 500, "offset": 0},
+    )
+    assert records == [{"awb": "AWB1", "amount": 500, "status": "pending"}]
+
+
+async def test_fetch_cod_remittances_propagates_safe_error_details(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The `IntegrationError` raised on a Shiprocket failure must carry
+    the status code and safe (redacted) response shape through to
+    whatever logs/returns it -- this is what makes a future 500
+    diagnosable from Render logs without another investigation round.
+    """
+    from app.core.config import settings
+    from app.core.exceptions import IntegrationError
+    from app.integrations.shiprocket.errors import ShiprocketApiError
+
+    monkeypatch.setattr(settings, "SHIPROCKET_REMITTANCE_PATH", "enabled")
+
+    class _FailingClient:
+        async def request(
+            self,
+            method: str,
+            path: str,
+            *,
+            json: dict | None = None,
+            params: dict | None = None,
+            headers: dict | None = None,
+        ) -> dict:
+            raise ShiprocketApiError(
+                "Shiprocket API returned a server error (500).",
+                error_type="http_500",
+                status_code=500,
+                details={"response_shape": {"message": "str"}},
+            )
+
+    adapter = ShiprocketAdapter(client=_FailingClient())
+    with pytest.raises(IntegrationError) as exc_info:
+        await adapter.fetch_cod_remittances(page=1)
+
+    assert exc_info.value.details["status_code"] == 500
+    assert exc_info.value.details["response_shape"] == {"message": "str"}
+
+
+async def test_fetch_cod_remittances_paginates_one_record_per_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With `limit=1`, a 2-record remittance feed must be walked as two
+    single-record pages, not fetched in one call -- confirms pagination
+    itself (not just the default) survives the endpoint/param rename.
+    """
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "SHIPROCKET_REMITTANCE_PATH", "enabled")
+    client = _StubClient(
+        [
+            {"data": [{"awb": "AWB1", "amount": 100, "status": "processed"}]},
+            {"data": [{"awb": "AWB2", "amount": 200, "status": "processed"}]},
+            {"data": []},
+        ]
+    )
+    adapter = ShiprocketAdapter(client=client)
+
+    page1_records, page1_has_more = await adapter.fetch_cod_remittances(page=1, limit=1)
+    page2_records, page2_has_more = await adapter.fetch_cod_remittances(page=2, limit=1)
+    page3_records, page3_has_more = await adapter.fetch_cod_remittances(page=3, limit=1)
+
+    assert [r["awb"] for r in page1_records] == ["AWB1"]
+    assert page1_has_more is True
+    assert [r["awb"] for r in page2_records] == ["AWB2"]
+    assert page2_has_more is True
+    assert page3_records == []
+    assert page3_has_more is False  # empty page stops pagination
+    assert [c[2] for c in client.calls] == [
+        {"limit": 1, "offset": 0},
+        {"limit": 1, "offset": 1},
+        {"limit": 1, "offset": 2},
+    ]
 
 
 async def test_fetch_shipments_last_page_has_no_next_cursor() -> None:

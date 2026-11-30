@@ -58,6 +58,10 @@ class ShiprocketClient:
         self._token: str | None = None
         self._token_expires_at: datetime | None = None
 
+    @property
+    def api_key(self) -> str | None:
+        return self._config.api_key
+
     async def aclose(self) -> None:
         if self._owns_client:
             await self._client.aclose()
@@ -93,8 +97,16 @@ class ShiprocketClient:
             )
             raise error from exc
 
-        body = response.json()
-        token = body.get("token")
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise ShiprocketApiError(
+                "Shiprocket login returned a non-JSON response.",
+                error_type="invalid_response",
+                status_code=response.status_code,
+                details={"response_body_type": "non_json"},
+            ) from exc
+        token = body.get("token") if isinstance(body, dict) else None
         if not token:
             logger.warning(
                 "shiprocket_login_failed",
@@ -132,13 +144,27 @@ class ShiprocketClient:
         *,
         json: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Runs one REST request, retrying transient failures (timeout,
         network error, 429, 5xx) with exponential backoff, and forcing one
         token refresh + retry on a 401 (a cached token can go stale before
         our tracked expiry, e.g. if revoked). Raises `ShiprocketApiError`
         — never a raw `httpx` exception.
+
+        `path` may be either a relative path (joined onto
+        `self._config.api_base_url`, e.g. `/v1/external/...` -- the shape
+        every other Shiprocket call in this codebase uses) or an already-
+        absolute `http(s)://` URL, used as-is. COD remittance needs this:
+        Shiprocket Support confirmed its real endpoint lives directly
+        under `/v1/cod/remittance`, NOT under the shared `/v1/external`
+        base every other call (orders, shipments, NDR, wallet,
+        serviceability) correctly uses -- so it must bypass
+        `api_base_url` entirely rather than that base changing for
+        everyone.
         """
+        is_absolute = path.startswith(("http://", "https://"))
+        url = path if is_absolute else f"{self._config.api_base_url}{path}"
         attempt = 0
         reauthenticated = False
         while True:
@@ -146,13 +172,27 @@ class ShiprocketClient:
                 token = await self._ensure_token()
                 response = await self._client.request(
                     method,
-                    f"{self._config.api_base_url}{path}",
+                    url,
                     json=json,
                     params=params,
-                    headers={"Authorization": f"Bearer {token}"},
+                    headers={**(headers or {}), "Authorization": f"Bearer {token}"},
                 )
                 response.raise_for_status()
-                return response.json()
+                try:
+                    return response.json()
+                except ValueError as exc:
+                    # A 2xx that is not JSON (HTML error page, proxy page): a
+                    # classified, non-retryable error instead of a raw
+                    # JSONDecodeError escaping as an opaque 500.
+                    raise ShiprocketApiError(
+                        "Shiprocket returned a non-JSON response.",
+                        error_type="invalid_response",
+                        status_code=response.status_code,
+                        details={
+                            "response_body_type": "non_json",
+                            "response_body_length": len(response.text),
+                        },
+                    ) from exc
 
             except httpx.HTTPStatusError as exc:
                 error = classify_http_error(exc)
@@ -169,13 +209,25 @@ class ShiprocketClient:
             if attempt > self._retry_policy.max_retries or error.error_type not in (
                 _RETRYABLE_ERROR_TYPES
             ):
+                logger.warning(
+                    "shiprocket_request_failed",
+                    method=method,
+                    path=path,
+                    error_type=error.error_type,
+                    status_code=error.status_code,
+                    **error.details,
+                )
                 raise error
 
             delay = compute_backoff_seconds(attempt=attempt, policy=self._retry_policy)
             logger.warning(
                 "shiprocket_request_retrying",
+                method=method,
+                path=path,
                 attempt=attempt,
                 error_type=error.error_type,
+                status_code=error.status_code,
                 delay_seconds=delay,
+                **error.details,
             )
             await asyncio.sleep(delay)

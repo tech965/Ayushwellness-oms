@@ -81,6 +81,7 @@ from app.models.returns import Return
 from app.models.rto import RTO
 from app.models.shipment import Shipment
 from app.repositories.customer import CustomerRepository
+from app.repositories.order import OrderRepository
 from app.schemas.analytics import (
     AnalyticsSummaryResponse,
     BreakdownsResponse,
@@ -105,6 +106,7 @@ from app.schemas.analytics import (
     TimeseriesPoint,
     TopProduct,
 )
+from app.services.shipment_status import UNIFIED_STATUSES, unified_status_sql_case
 
 DEFAULT_WINDOW_DAYS = 30
 
@@ -190,7 +192,20 @@ class AnalyticsService:
                     func.count(),
                     func.coalesce(func.sum(Order.total_amount), 0),
                     _count_if(Order.fulfillment_status == FulfillmentStatus.FULFILLED),
-                    _count_if(Order.fulfillment_status == FulfillmentStatus.UNFULFILLED),
+                    # Excludes CANCELLED orders: a cancelled order was
+                    # never genuinely "unfulfilled" in the actionable
+                    # sense this tile is meant to convey (nothing is
+                    # pending fulfilment on it), and `get_fulfillment_
+                    # payment_breakdown`'s own "unfulfilled" bucket
+                    # (below) applies the same exclusion -- this keeps
+                    # the Main Dashboard tile and the breakdown page's
+                    # own Unfulfilled KPI in agreement instead of
+                    # silently disagreeing by whatever count of
+                    # cancelled orders exists in the range.
+                    _count_if(
+                        (Order.fulfillment_status == FulfillmentStatus.UNFULFILLED)
+                        & (Order.status != OrderStatus.CANCELLED)
+                    ),
                     _count_if(Order.payment_type == PaymentType.COD),
                     _count_if(Order.payment_type == PaymentType.PREPAID),
                     # `Order.status` (OMS-internal pack/ship workflow) is a
@@ -849,6 +864,460 @@ class AnalyticsService:
                 for p_id, p_order_id, p_amount, p_status, p_created_at in payments
             ],
         )
+
+    async def get_fulfillment_payment_breakdown(
+        self, date_from: datetime | None, date_to: datetime | None
+    ) -> dict[str, object]:
+        """Total/COD/Prepaid/Other amount + order count + % for Shopify-
+        fulfilled vs Shopify-unfulfilled orders (`Order.fulfillment_status`
+        -- the SAME field `_summary_counts`' `fulfilled_orders`/
+        `unfulfilled_orders` already uses; this does NOT introduce a
+        second "fulfilled" definition). `FulfillmentStatus.PARTIAL`
+        orders fall into neither bucket -- the exact same thing already
+        true of `fulfilled_orders + unfulfilled_orders` not summing to
+        `total_orders` in `_summary_counts`, not a new exclusion rule.
+
+        Within each bucket, `cod`/`prepaid`/`other` percentages are of
+        that BUCKET's own amount (not the grand total), so "what share of
+        Fulfilled revenue is COD" reads directly off the response.
+        `cod.amount + prepaid.amount + other.amount` always equals the
+        bucket's own `amount` exactly -- `PaymentType.OTHER` orders (real
+        rows; the enum has three values, not two) used to be counted into
+        the bucket total while silently absent from every displayed
+        sub-figure, which was the actual cause of a production
+        reconciliation gap between a bucket's headline amount and its
+        COD+Prepaid sub-figures. Both buckets also exclude CANCELLED
+        orders entirely (see the `fulfilled`/`unfulfilled` predicates
+        below) so a cancelled order is never double-counted into either
+        one on top of its own separate Cancelled total.
+        """
+        r = resolve_range(date_from, date_to)
+
+        def _count_if(condition):  # noqa: ANN001, ANN202
+            return func.count(case((condition, 1)))
+
+        def _sum_if(condition):  # noqa: ANN001, ANN202
+            return func.coalesce(func.sum(case((condition, Order.total_amount))), 0)
+
+        # Both buckets exclude CANCELLED orders -- cancelled is its own
+        # mutually-exclusive category (see `get_breakdowns`'s separate
+        # status-grouped count), never double-counted into Fulfilled or
+        # Unfulfilled too. This used to be asserted ("a cancelled order
+        # can only ever have fulfillment_status == UNFULFILLED") rather
+        # than enforced: `OrderService.sync_from_shopify` applies Shopify's
+        # `fulfillment_status` and the cancelled-derived `status` from
+        # independent payload fields in the same update, so a real Shopify
+        # order that shipped and was later cancelled/refunded can land
+        # with `status=CANCELLED, fulfillment_status=FULFILLED`
+        # simultaneously -- nothing in the schema or sync path prevents
+        # it. Without this exclusion such an order was counted in BOTH
+        # "Fulfilled" and the separate Cancelled total, while
+        # `total_orders` counted it once -- the exact mechanism behind a
+        # production `fulfilled + unfulfilled + cancelled` sum that was
+        # one higher than `total_orders`.
+        fulfilled = (Order.fulfillment_status == FulfillmentStatus.FULFILLED) & (
+            Order.status != OrderStatus.CANCELLED
+        )
+        unfulfilled = (Order.fulfillment_status == FulfillmentStatus.UNFULFILLED) & (
+            Order.status != OrderStatus.CANCELLED
+        )
+        is_cod = Order.payment_type == PaymentType.COD
+        is_prepaid = Order.payment_type == PaymentType.PREPAID
+        is_other = Order.payment_type == PaymentType.OTHER
+
+        row = (
+            await self.session.execute(
+                select(
+                    func.count(),
+                    func.coalesce(func.sum(Order.total_amount), 0),
+                    _count_if(fulfilled),
+                    _sum_if(fulfilled),
+                    _count_if(fulfilled & is_cod),
+                    _sum_if(fulfilled & is_cod),
+                    _count_if(fulfilled & is_prepaid),
+                    _sum_if(fulfilled & is_prepaid),
+                    _count_if(fulfilled & is_other),
+                    _sum_if(fulfilled & is_other),
+                    _count_if(unfulfilled),
+                    _sum_if(unfulfilled),
+                    _count_if(unfulfilled & is_cod),
+                    _sum_if(unfulfilled & is_cod),
+                    _count_if(unfulfilled & is_prepaid),
+                    _sum_if(unfulfilled & is_prepaid),
+                    _count_if(unfulfilled & is_other),
+                    _sum_if(unfulfilled & is_other),
+                ).where(Order.order_datetime >= r.date_from, Order.order_datetime <= r.date_to)
+            )
+        ).one()
+        (
+            total_orders,
+            total_amount_raw,
+            f_count,
+            f_amount_raw,
+            f_cod_count,
+            f_cod_amount_raw,
+            f_prepaid_count,
+            f_prepaid_amount_raw,
+            f_other_count,
+            f_other_amount_raw,
+            u_count,
+            u_amount_raw,
+            u_cod_count,
+            u_cod_amount_raw,
+            u_prepaid_count,
+            u_prepaid_amount_raw,
+            u_other_count,
+            u_other_amount_raw,
+        ) = row
+        total_amount = Decimal(total_amount_raw)
+
+        def _pct(amount: Decimal, denom: Decimal) -> float:
+            return float(amount / denom * 100) if denom else 0.0
+
+        def _bucket(  # noqa: ANN001, ANN202
+            count,
+            amount_raw,
+            cod_count,
+            cod_amount_raw,
+            prepaid_count,
+            prepaid_amount_raw,
+            other_count,
+            other_amount_raw,
+        ):
+            amount = Decimal(amount_raw)
+            cod_amount = Decimal(cod_amount_raw)
+            prepaid_amount = Decimal(prepaid_amount_raw)
+            other_amount = Decimal(other_amount_raw)
+            return {
+                "order_count": int(count),
+                "amount": amount,
+                "percent_of_total_amount": _pct(amount, total_amount),
+                "cod": {
+                    "order_count": int(cod_count),
+                    "amount": cod_amount,
+                    "percent_of_bucket_amount": _pct(cod_amount, amount),
+                },
+                "prepaid": {
+                    "order_count": int(prepaid_count),
+                    "amount": prepaid_amount,
+                    "percent_of_bucket_amount": _pct(prepaid_amount, amount),
+                },
+                # `PaymentType.OTHER` orders -- previously counted toward
+                # this bucket's total but silently absent from both
+                # sub-figures, which is exactly why cod+prepaid didn't sum
+                # to the bucket total/count on the dashboard. Always
+                # present (zero when there are none), per spec: "show
+                # Other/Unclassified payment types when present."
+                "other": {
+                    "order_count": int(other_count),
+                    "amount": other_amount,
+                    "percent_of_bucket_amount": _pct(other_amount, amount),
+                },
+            }
+
+        return {
+            "date_from": r.date_from,
+            "date_to": r.date_to,
+            "total_orders": int(total_orders),
+            "total_amount": total_amount,
+            "fulfilled": _bucket(
+                f_count,
+                f_amount_raw,
+                f_cod_count,
+                f_cod_amount_raw,
+                f_prepaid_count,
+                f_prepaid_amount_raw,
+                f_other_count,
+                f_other_amount_raw,
+            ),
+            "unfulfilled": _bucket(
+                u_count,
+                u_amount_raw,
+                u_cod_count,
+                u_cod_amount_raw,
+                u_prepaid_count,
+                u_prepaid_amount_raw,
+                u_other_count,
+                u_other_amount_raw,
+            ),
+        }
+
+    async def get_fulfillment_payment_classification(
+        self,
+        *,
+        fulfillment_status: str,
+        payment_type: str,
+        date_from: datetime | None,
+        date_to: datetime | None,
+    ) -> dict[str, object]:
+        """Shipment-status classification (Module 2's 12 unified
+        statuses, reused as-is -- see `app.services.shipment_status`) for
+        one Fulfilled/Unfulfilled x COD/Prepaid slice. This is the
+        "clicking COD or Prepaid expands a detailed classification"
+        requirement: every classification row shows order count, amount
+        and % of the SLICE's own amount (so the rows sum to ~100% of the
+        slice, modulo rounding) -- not invented reason labels. The
+        request's "Fulfilled classification: Delivered, RTO, In Transit,
+        NDR, Awaiting Pickup" list IS this unified-status list (Awaiting
+        Pickup = `pickup_pending`); "Unfulfilled classification" reuses
+        the SAME list rather than inventing separate reason buckets like
+        "customer not answering"/"pincode issue" that have no backing
+        data anywhere in this schema -- an unfulfilled order shows up
+        under whichever real pipeline state it's actually in
+        (`order_placed`/`ready_to_ship`/`pickup_pending`/`cancelled`/
+        `ndr`/the RTO buckets). See `get_ndr_reason_breakdown` for the
+        one place real reason text does exist (NDR).
+        """
+        r = resolve_range(date_from, date_to)
+        repo = OrderRepository(self.session)
+        # `exclude_cancelled`: only the "fulfilled" slice needs this at
+        # the base-query level. A cancelled order that was fulfilled and
+        # already has an active, non-cancelled `Shipment` (shipped then
+        # cancelled/refunded) classifies into that shipment's real
+        # unified status (e.g. `delivered`), not `cancelled` --
+        # `unified_status_sql_case` checks shipment status first, see
+        # `unified_status_base_query`'s docstring. Excluding the
+        # "cancelled" LABEL alone (below) doesn't catch that case; only
+        # dropping the order from the population entirely does, matching
+        # `get_fulfillment_payment_breakdown`'s "fulfilled" predicate,
+        # which filters `Order.status` directly. The "unfulfilled" slice
+        # doesn't need this: a cancelled order with `fulfillment_status
+        # == UNFULFILLED` and an active non-cancelled "shipped further"
+        # Shipment is not a real-world case this schema produces, so the
+        # "cancelled"-label exclusion below is already sufficient there.
+        amounts = await repo.unified_status_amounts(
+            payment_type=payment_type,
+            fulfillment_status=fulfillment_status,
+            date_from=r.date_from,
+            date_to=r.date_to,
+            exclude_cancelled=(fulfillment_status == "fulfilled"),
+        )
+        # The "cancelled" unified-status row is always shown below for
+        # transparency (a cancelled order is still a real, visible
+        # record), but is excluded from `slice_amount`/`slice_count` so
+        # this denominator agrees with `get_fulfillment_payment_
+        # breakdown`'s own cancelled-order exclusion -- now applied to
+        # BOTH its "fulfilled" and "unfulfilled" buckets (a cancelled
+        # order is NOT guaranteed to have `fulfillment_status ==
+        # UNFULFILLED`: Shopify can report a shipped-then-cancelled order
+        # as still FULFILLED). Without this exclusion here, the
+        # classification rows' percentages would be "% of a larger slice
+        # than the parent KPI actually reports," and this endpoint's
+        # `slice_amount` would silently disagree with the breakdown
+        # endpoint's `fulfilled.amount`/`unfulfilled.amount` for the
+        # identical (fulfillment_status, payment_type) pair.
+        slice_amount = sum(
+            (v["amount"] for status, v in amounts.items() if status != "cancelled"), Decimal("0")
+        )
+        slice_count = sum(int(v["count"]) for status, v in amounts.items() if status != "cancelled")
+
+        def _pct(amount: Decimal) -> float:
+            return float(amount / slice_amount * 100) if slice_amount else 0.0
+
+        return {
+            "fulfillment_status": fulfillment_status,
+            "payment_type": payment_type,
+            "date_from": r.date_from,
+            "date_to": r.date_to,
+            "slice_order_count": slice_count,
+            "slice_amount": slice_amount,
+            "classifications": [
+                {
+                    "unified_status": status,
+                    "order_count": int(amounts[status]["count"]),
+                    "amount": amounts[status]["amount"],
+                    "percent_of_slice_amount": _pct(amounts[status]["amount"]),
+                }
+                for status in UNIFIED_STATUSES
+            ],
+        }
+
+    async def get_ndr_reason_breakdown(
+        self,
+        *,
+        fulfillment_status: str | None,
+        payment_type: str | None,
+        date_from: datetime | None,
+        date_to: datetime | None,
+    ) -> dict[str, object]:
+        """Real NDR reasons (`NDR.normalized_reason`, falling back to
+        raw `NDR.reason`) for orders currently classified `ndr` by
+        Module 2's unified-status funnel, within one optional
+        Fulfilled/Unfulfilled x COD/Prepaid slice. This is the ONLY
+        place genuine "why unfulfilled" reason text exists in this
+        schema (confirmed in the preceding read-only audit -- no
+        `cancel_reason` is persisted anywhere, and persisting Shopify's
+        is explicitly out of scope for this task). An NDR'd order with
+        no `normalized_reason`/`reason` at all -- or more than one NDR
+        row with differing reasons, in which case the MOST RECENT row
+        (by `created_at`) wins, mirroring the "most-recent-shipment"
+        rule used everywhere else in Module 2 -- reports as
+        `Unknown/Unclassified` rather than guessing. Percentages are of
+        this NDR population's own amount.
+        """
+        r = resolve_range(date_from, date_to)
+        repo = OrderRepository(self.session)
+        base_stmt, active_shipment = repo.unified_status_base_query(
+            payment_type=payment_type,
+            fulfillment_status=fulfillment_status,
+            date_from=r.date_from,
+            date_to=r.date_to,
+        )
+        bucket = unified_status_sql_case(
+            order_status_col=Order.status,
+            fulfillment_status_col=Order.fulfillment_status,
+            shipment_current_status_col=active_shipment.current_status,
+            shipment_rto_status_col=active_shipment.rto_status,
+        )
+        ndr_orders = base_stmt.where(bucket == "ndr").with_only_columns(
+            Order.id.label("order_id"), Order.total_amount.label("total_amount")
+        )
+        ndr_subq = ndr_orders.subquery()
+
+        latest_ndr_id = (
+            select(NDR.id)
+            .where(NDR.order_id == ndr_subq.c.order_id)
+            .order_by(NDR.created_at.desc())
+            .limit(1)
+            .correlate(ndr_subq)
+            .scalar_subquery()
+        )
+        stmt = (
+            select(
+                func.coalesce(NDR.normalized_reason, NDR.reason),
+                func.count(),
+                func.coalesce(func.sum(ndr_subq.c.total_amount), 0),
+            )
+            .select_from(ndr_subq)
+            .outerjoin(NDR, NDR.id == latest_ndr_id)
+            .group_by(func.coalesce(NDR.normalized_reason, NDR.reason))
+        )
+        rows = (await self.session.execute(stmt)).all()
+
+        ndr_amount = sum((Decimal(amount) for _, _, amount in rows), Decimal("0"))
+        ndr_count = sum(count for _, count, _ in rows)
+
+        def _pct(amount: Decimal) -> float:
+            return float(amount / ndr_amount * 100) if ndr_amount else 0.0
+
+        reasons = [
+            {
+                "reason": reason or "Unknown/Unclassified",
+                "order_count": count,
+                "amount": Decimal(amount),
+                "percent_of_ndr_amount": _pct(Decimal(amount)),
+            }
+            for reason, count, amount in rows
+        ]
+        reasons.sort(key=lambda item: item["amount"], reverse=True)
+
+        return {
+            "fulfillment_status": fulfillment_status,
+            "payment_type": payment_type,
+            "date_from": r.date_from,
+            "date_to": r.date_to,
+            "ndr_order_count": ndr_count,
+            "ndr_amount": ndr_amount,
+            "reasons": reasons,
+        }
+
+    async def get_cod_dashboard(
+        self, date_from: datetime | None, date_to: datetime | None
+    ) -> dict[str, object]:
+        """Total COD / Fulfilled COD / Unfulfilled COD / Delivered COD --
+        4 KPIs, each order count + amount + % of Total COD's own amount.
+        `Total COD` = every `payment_type == COD` order regardless of
+        fulfillment/shipment state (the true COD population, includes
+        `FulfillmentStatus.PARTIAL`) -- the denominator for the other 3,
+        so its own % is always 100.0. `Fulfilled COD`/`Unfulfilled COD`
+        reuse the exact same Shopify `fulfillment_status` definition as
+        `get_fulfillment_payment_breakdown` (no second "fulfilled"
+        definition invented for this dashboard) -- because `PARTIAL`
+        orders are in `Total COD` but neither sub-bucket, Fulfilled% +
+        Unfulfilled% need not sum to 100%, same convention as that
+        method. `Delivered COD` is intentionally the DIFFERENT,
+        shipment-status axis (Module 2's unified `delivered` bucket,
+        reused via `OrderRepository.unified_status_amounts` -- the same
+        most-recent-shipment join as everywhere else, so a reshipped
+        order is never double-counted) -- it is not mutually exclusive
+        with Fulfilled/Unfulfilled COD and is not expected to sum with
+        them.
+        """
+        r = resolve_range(date_from, date_to)
+        repo = OrderRepository(self.session)
+
+        def _count_if(condition):  # noqa: ANN001, ANN202
+            return func.count(case((condition, 1)))
+
+        def _sum_if(condition):  # noqa: ANN001, ANN202
+            return func.coalesce(func.sum(case((condition, Order.total_amount))), 0)
+
+        is_cod = Order.payment_type == PaymentType.COD
+        # Same cancelled-order exclusion as `get_fulfillment_payment_
+        # breakdown`'s "fulfilled"/"unfulfilled" buckets, applied to both
+        # here too -- kept consistent so this dashboard's Fulfilled/
+        # Unfulfilled COD agree with that endpoint. A cancelled order is
+        # not guaranteed to have `fulfillment_status == UNFULFILLED`
+        # (Shopify can report a shipped-then-cancelled order as still
+        # FULFILLED), so the exclusion applies to both, not just
+        # Unfulfilled.
+        fulfilled_cod = (
+            is_cod
+            & (Order.fulfillment_status == FulfillmentStatus.FULFILLED)
+            & (Order.status != OrderStatus.CANCELLED)
+        )
+        unfulfilled_cod = (
+            is_cod
+            & (Order.fulfillment_status == FulfillmentStatus.UNFULFILLED)
+            & (Order.status != OrderStatus.CANCELLED)
+        )
+
+        row = (
+            await self.session.execute(
+                select(
+                    _count_if(is_cod),
+                    _sum_if(is_cod),
+                    _count_if(fulfilled_cod),
+                    _sum_if(fulfilled_cod),
+                    _count_if(unfulfilled_cod),
+                    _sum_if(unfulfilled_cod),
+                ).where(Order.order_datetime >= r.date_from, Order.order_datetime <= r.date_to)
+            )
+        ).one()
+        (
+            total_count,
+            total_amount_raw,
+            fulfilled_count,
+            fulfilled_amount_raw,
+            unfulfilled_count,
+            unfulfilled_amount_raw,
+        ) = row
+        total_amount = Decimal(total_amount_raw)
+
+        delivered_amounts = await repo.unified_status_amounts(
+            payment_type="cod", date_from=r.date_from, date_to=r.date_to
+        )
+        delivered_count = int(delivered_amounts["delivered"]["count"])
+        delivered_amount = Decimal(delivered_amounts["delivered"]["amount"])
+
+        def _pct(amount: Decimal) -> float:
+            return float(amount / total_amount * 100) if total_amount else 0.0
+
+        def _kpi(count, amount: Decimal):  # noqa: ANN001
+            return {
+                "order_count": int(count),
+                "amount": amount,
+                "percent_of_total_cod_amount": _pct(amount),
+            }
+
+        return {
+            "date_from": r.date_from,
+            "date_to": r.date_to,
+            "total_cod": _kpi(total_count, total_amount),
+            "fulfilled_cod": _kpi(fulfilled_count, Decimal(fulfilled_amount_raw)),
+            "unfulfilled_cod": _kpi(unfulfilled_count, Decimal(unfulfilled_amount_raw)),
+            "delivered_cod": _kpi(delivered_count, delivered_amount),
+        }
 
 
 # The OMS's business calendar day is IST, not UTC (spec: "this OMS operates

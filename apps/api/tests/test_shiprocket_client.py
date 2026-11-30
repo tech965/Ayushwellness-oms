@@ -48,6 +48,49 @@ async def test_client_logs_in_and_sends_bearer_token() -> None:
     assert seen["auth_header"] == "Bearer tok_abc123"
 
 
+async def test_relative_path_still_joins_onto_api_base_url() -> None:
+    """Every existing Shiprocket integration (orders, shipments, NDR,
+    wallet, serviceability) passes a relative path and must keep using
+    the shared `/v1/external` base unchanged by the COD remittance fix.
+    """
+    seen_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/auth/login"):
+            return httpx.Response(200, json={"token": "tok"})
+        seen_urls.append(str(request.url))
+        return httpx.Response(200, json={"ok": True})
+
+    client = _client_with(handler)
+    await client.request("GET", "/orders")
+
+    assert seen_urls == ["https://apiv2.shiprocket.in/v1/external/orders"]
+
+
+async def test_absolute_url_is_used_as_is_not_joined_onto_api_base_url() -> None:
+    """Root-cause fix: COD remittance lives directly under `/v1/`, not
+    under the shared `/v1/external` base -- passing an absolute
+    `http(s)://` URL must bypass `api_base_url` entirely rather than
+    being joined onto it (which previously produced the wrong, 404'ing
+    `.../v1/external/cod/remittance`).
+    """
+    seen_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/auth/login"):
+            return httpx.Response(200, json={"token": "tok"})
+        seen_urls.append(str(request.url))
+        return httpx.Response(200, json={"data": []})
+
+    client = _client_with(handler)
+    data = await client.request(
+        "GET", "https://apiv2.shiprocket.in/v1/cod/remittance", params={"page": 1, "limit": 1}
+    )
+
+    assert data == {"data": []}
+    assert seen_urls == ["https://apiv2.shiprocket.in/v1/cod/remittance?page=1&limit=1"]
+
+
 async def test_client_reuses_cached_token_across_requests() -> None:
     seen = {"login_calls": 0}
 
@@ -125,6 +168,55 @@ async def test_client_gives_up_after_max_retries_exhausted() -> None:
     with pytest.raises(ShiprocketApiError) as exc_info:
         await client.request("GET", "/orders")
     assert exc_info.value.error_type == "http_503"
+
+
+async def test_a_500_response_body_is_captured_as_a_safe_shape_never_raw_values() -> None:
+    """Regression for the production remittance 500 investigation: the
+    raised error must carry enough to diagnose the failure from logs
+    alone (key names/types of the Shiprocket error body), while never
+    exposing an actual value -- a secret, token, or customer field in
+    that body must never surface in `.details`.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/auth/login"):
+            return httpx.Response(200, json={"token": "tok"})
+        return httpx.Response(
+            500,
+            json={
+                "message": "Internal Server Error: something broke",
+                "errors": {"remittance": ["could not be processed"]},
+            },
+        )
+
+    client = _client_with(handler)
+    with pytest.raises(ShiprocketApiError) as exc_info:
+        await client.request("GET", "/cod/remittance", params={"limit": 1})
+
+    error = exc_info.value
+    assert error.error_type == "http_500"
+    assert error.status_code == 500
+    shape = error.details["response_shape"]
+    assert shape == {"message": "str", "errors": {"remittance": ["list[1]", "str"]}}
+    # The real message text and real list contents must never appear.
+    assert "something broke" not in str(error.details)
+    assert "could not be processed" not in str(error.details)
+
+
+async def test_non_json_error_body_reports_length_only_not_raw_text() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/auth/login"):
+            return httpx.Response(200, json={"token": "tok"})
+        return httpx.Response(500, text="<html>Internal Server Error</html>")
+
+    client = _client_with(handler)
+    with pytest.raises(ShiprocketApiError) as exc_info:
+        await client.request("GET", "/cod/remittance")
+
+    details = exc_info.value.details
+    assert details["response_body_type"] == "non_json"
+    assert isinstance(details["response_body_length"], int) and details["response_body_length"] > 0
+    assert "Internal Server Error" not in str(details)
 
 
 # 20. Non-retryable errors

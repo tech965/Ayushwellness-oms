@@ -28,6 +28,7 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { formatDate, formatDateTime } from "@/lib/format"
+import { formatShare } from "@/lib/percent"
 import {
   groupOfStatus,
   paymentLabel,
@@ -55,6 +56,14 @@ import type {
 } from "@/types/shipment"
 
 const ALL_COURIERS = "__all__"
+
+/** "72.9% of total orders" -- the share of every order in the current
+ * filtered period; "—" when there are no orders (never 0% or NaN).
+ */
+function ofTotal(count: number, total: number): string {
+  const share = formatShare(count, total)
+  return share === "—" ? "—" : `${share} of total orders`
+}
 
 type Selection =
   { type: "kpi"; key: StatusKpiKey } | { type: "group"; key: StatusGroupKey }
@@ -315,6 +324,7 @@ function ShipmentTrackingPageContent() {
                 <SelectableStatCard
                   label="Total Orders"
                   value={kpis.total}
+                  detail={ofTotal(kpis.total, kpis.total)}
                   description="Every order placed in this period"
                   accent="blue"
                   selected={isKpi("total")}
@@ -323,6 +333,7 @@ function ShipmentTrackingPageContent() {
                 <SelectableStatCard
                   label="Total Fulfilled"
                   value={kpis.fulfilled}
+                  detail={ofTotal(kpis.fulfilled, kpis.total)}
                   description="Handed to a courier or already fulfilled in Shopify"
                   accent="violet"
                   selected={isKpi("fulfilled")}
@@ -331,6 +342,7 @@ function ShipmentTrackingPageContent() {
                 <SelectableStatCard
                   label="Total Delivered"
                   value={kpis.delivered}
+                  detail={ofTotal(kpis.delivered, kpis.total)}
                   description="Successfully reached the customer"
                   accent="green"
                   selected={isKpi("delivered")}
@@ -339,12 +351,34 @@ function ShipmentTrackingPageContent() {
                 <SelectableStatCard
                   label="Total RTO"
                   value={kpis.rto}
+                  detail={ofTotal(kpis.rto, kpis.total)}
                   description="Being returned, or returned, to the warehouse"
                   accent="orange"
                   selected={isKpi("rto")}
                   onClick={() => select({ type: "kpi", key: "rto" })}
                 />
               </div>
+
+              <p className="text-muted-foreground text-xs">
+                Order coverage:{" "}
+                {data.orders_with_shipment_count ?? 0} order
+                {data.orders_with_shipment_count === 1 ? "" : "s"} matched to a shipment,{" "}
+                {data.orders_without_shipment_count ?? 0} order
+                {data.orders_without_shipment_count === 1 ? "" : "s"} have no shipment record
+                (fulfilled directly via Shopify, or not yet shipped) — these counts are
+                order-level, so they will not line up 1:1 with a courier&apos;s own
+                shipment-level export.
+                {data.rto_breakdown && (
+                  <>
+                    {" "}
+                    RTO breakdown: {data.rto_breakdown.rto_initiated} initiated,{" "}
+                    {data.rto_breakdown.rto_in_transit} in transit,{" "}
+                    {data.rto_breakdown.rto_delivered} delivered — compare against the matching
+                    single status on the courier&apos;s side rather than the combined total
+                    above.
+                  </>
+                )}
+              </p>
 
               <div className="grid gap-4 xl:grid-cols-2">
                 <section className="bg-card min-w-0 space-y-3 rounded-xl border p-4">
@@ -424,7 +458,7 @@ function ShipmentTrackingPageContent() {
                                 {group.count}
                               </TableCell>
                               <TableCell className="text-right tabular-nums">
-                                {group.percent_of_total}%
+                                {formatShare(group.count, kpis.total)}
                               </TableCell>
                             </TableRow>
                           )

@@ -121,6 +121,13 @@ class ShipmentStatusAnalyticsService:
             date_from=date_from,
             date_to=date_to,
         )
+        coverage = await self.orders.unified_status_shipment_coverage(
+            courier_id=courier_id,
+            payment_type=payment_type,
+            sku=sku,
+            date_from=date_from,
+            date_to=date_to,
+        )
         total_orders = sum(counts.values())
         total_eligible = sum(
             c for status, c in counts.items() if status not in _NOT_ELIGIBLE_STATUSES
@@ -137,6 +144,20 @@ class ShipmentStatusAnalyticsService:
             "total_fulfilled": sum(c for st, c in counts.items() if st in FULFILLED_STATUSES),
             "total_delivered": counts["delivered"],
             "total_rto": rto_count,
+            # Additive fields (existing `total_*` fields above are
+            # unchanged) so a caller comparing this OMS's order-level
+            # counts against a courier's own shipment-level export can
+            # see why the two populations differ, instead of the gap
+            # looking like missing/wrong data. `orders_with_shipment_
+            # count + orders_without_shipment_count` always equals
+            # `total_orders`. `rto_breakdown`'s three values always sum
+            # to `total_rto` -- lets a caller pick the matching single
+            # sub-status when the courier's own RTO figure isn't the
+            # same 3-state combination this dashboard's `total_rto` is.
+            "orders_with_shipment_count": coverage["orders_with_shipment_count"],
+            "orders_without_shipment_count": coverage["orders_without_shipment_count"],
+            "orders_without_shipment_amount": coverage["orders_without_shipment_amount"],
+            "rto_breakdown": {status: counts[status] for status in RTO_STATUSES},
             "status_groups": [
                 {
                     "key": key,
@@ -190,6 +211,7 @@ class ShipmentStatusAnalyticsService:
         q: str | None = None,
         courier_id: uuid.UUID | None = None,
         payment_type: str | None = None,
+        fulfillment_status: str | None = None,
         sku: str | None = None,
         date_from: datetime | None = None,
         date_to: datetime | None = None,
@@ -199,6 +221,17 @@ class ShipmentStatusAnalyticsService:
         filters and same join as the counts, so a drilldown total always
         equals the number on the card/row that opened it. Each order
         appears once (the controlling shipment is a single LEFT JOINed row).
+
+        `fulfillment_status == "fulfilled"` additionally excludes
+        cancelled orders at the `Order.status` level (not just the
+        `cancelled` unified-status label), mirroring
+        `AnalyticsService.get_fulfillment_payment_classification`'s
+        `exclude_cancelled` use -- otherwise a shipped-then-cancelled
+        order (e.g. `current_status == DELIVERED`) would still surface
+        in a `fulfillment_status=fulfilled` drilldown even though it's
+        excluded from the breakdown's/classification's "fulfilled"
+        totals. Module 2's own Shipment Tracking drilldown never passes
+        `fulfillment_status`, so this never affects it.
         """
         statuses: list[str] | None = None
         if group is not None:
@@ -211,9 +244,11 @@ class ShipmentStatusAnalyticsService:
             unified_statuses=statuses if unified_status is None else None,
             courier_id=courier_id,
             payment_type=payment_type,
+            fulfillment_status=fulfillment_status,
             sku=sku,
             date_from=date_from,
             date_to=date_to,
+            exclude_cancelled=(fulfillment_status == "fulfilled"),
         )
         if q and q.strip():
             term = f"%{q.strip()}%"

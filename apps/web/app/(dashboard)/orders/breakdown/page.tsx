@@ -13,16 +13,23 @@ import {
 import { endOfDay, startOfDay, subDays } from "date-fns"
 
 import { DrilldownOrdersTable } from "@/components/analytics/drilldown-orders-table"
+import { FulfillmentPaymentClassificationPanel } from "@/components/analytics/fulfillment-payment-classification-panel"
 import { SplitTimelineChart } from "@/components/analytics/split-timeline-chart"
 import { StatusDonutCard } from "@/components/dashboard/status-donut-card"
 import { PageHeader } from "@/components/shared/page-header"
+import { QueryStates } from "@/components/shared/query-states"
 import { StatTile } from "@/components/shared/stat-tile"
 import { Skeleton } from "@/components/ui/skeleton"
 import { formatDate, formatMoney } from "@/lib/format"
 import { useUrlFilters } from "@/lib/use-url-filters"
-import { useAnalyticsSummary, useBreakdowns, useRevenueTimeseries } from "@/services/analytics"
+import {
+  useAnalyticsSummary,
+  useBreakdowns,
+  useFulfillmentPaymentBreakdown,
+  useRevenueTimeseries,
+} from "@/services/analytics"
 
-const FILTER_DEFAULTS = { date_from: "", date_to: "" }
+const FILTER_DEFAULTS = { date_from: "", date_to: "", fulfillment_status: "" }
 
 function pct(part: number, total: number): string {
   if (total <= 0) return "0%"
@@ -52,6 +59,13 @@ export default function OrderBreakdownPage() {
 
 function OrderBreakdownContent() {
   const { filters } = useUrlFilters(FILTER_DEFAULTS)
+  const selectedFulfillment =
+    filters.fulfillment_status === "fulfilled" || filters.fulfillment_status === "unfulfilled"
+      ? filters.fulfillment_status
+      : null
+
+  const fulfilledPanelRef = React.useRef<HTMLDivElement>(null)
+  const unfulfilledPanelRef = React.useRef<HTMLDivElement>(null)
 
   // Same resolution/default window as the Dashboard (last 30 days) so a
   // direct visit to this page (not via the drill-down link) still shows a
@@ -70,7 +84,25 @@ function OrderBreakdownContent() {
   const summaryQuery = useAnalyticsSummary(dateParams)
   const breakdownsQuery = useBreakdowns(dateParams)
   const timeseriesQuery = useRevenueTimeseries({ ...dateParams, interval: "day" })
+  const fulfillmentPaymentQuery = useFulfillmentPaymentBreakdown(dateParams)
   const summary = summaryQuery.data
+
+  // Scrolls to and highlights the matching panel when arriving via a
+  // "Fulfilled Orders"/"Unfulfilled Orders" KPI link (Main Dashboard or
+  // this page's own tiles below) instead of leaving the user stranded at
+  // the top of the page — persists across refresh since it's a real URL
+  // query param, not component state. `fulfillmentPaymentQuery.data` is a
+  // dependency on purpose: on first mount the panels haven't rendered yet
+  // (the query is still loading), so the refs below are null and this is
+  // a no-op; re-running once the data arrives (and the panels actually
+  // exist in the DOM) is what makes the scroll/highlight actually happen
+  // instead of silently failing.
+  React.useEffect(() => {
+    if (!selectedFulfillment) return
+    const target =
+      selectedFulfillment === "fulfilled" ? fulfilledPanelRef.current : unfulfilledPanelRef.current
+    target?.scrollIntoView({ behavior: "smooth", block: "start" })
+  }, [selectedFulfillment, fulfillmentPaymentQuery.data])
 
   const ordersTimelineData = (timeseriesQuery.data?.points ?? []).map((p) => ({
     bucket: p.bucket,
@@ -156,7 +188,10 @@ function OrderBreakdownContent() {
               }
               subtext={pct(Number(summary?.fulfilled_orders.current ?? 0), totalOrders)}
               accent="emerald"
-              href={ordersHref({ fulfillment_status: "fulfilled" })}
+              // Scrolls to the Fulfilled/Unfulfilled panel below (same
+              // page) instead of the generic Orders list every other tile
+              // drills into — matches the Main Dashboard's equivalent KPI.
+              href={`?${orderQueryString}&fulfillment_status=fulfilled`}
             />
             <StatTile
               label="Unfulfilled Orders"
@@ -166,7 +201,7 @@ function OrderBreakdownContent() {
               }
               subtext={pct(Number(summary?.unfulfilled_orders.current ?? 0), totalOrders)}
               accent="amber"
-              href={ordersHref({ fulfillment_status: "unfulfilled" })}
+              href={`?${orderQueryString}&fulfillment_status=unfulfilled`}
             />
             <StatTile
               label="Cancelled Orders"
@@ -206,6 +241,62 @@ function OrderBreakdownContent() {
             filters={dateParams}
             ordersHref={ordersHref({})}
           />
+
+          <section className="space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-lg font-semibold">Fulfilled / Unfulfilled Breakdown</h2>
+              <a
+                href={`/orders/breakdown/cod-dashboard?${orderQueryString}`}
+                className="text-primary text-sm font-medium hover:underline"
+              >
+                View COD Orders Dashboard →
+              </a>
+            </div>
+            <QueryStates
+              isLoading={fulfillmentPaymentQuery.isLoading}
+              isError={fulfillmentPaymentQuery.isError}
+              error={fulfillmentPaymentQuery.error}
+              data={fulfillmentPaymentQuery.data}
+              onRetry={() => fulfillmentPaymentQuery.refetch()}
+            >
+              {(data) => (
+                <div className="grid gap-6 lg:grid-cols-2">
+                  <div
+                    ref={fulfilledPanelRef}
+                    className={
+                      selectedFulfillment === "fulfilled"
+                        ? "rounded-lg ring-2 ring-primary ring-offset-2"
+                        : undefined
+                    }
+                  >
+                    <FulfillmentPaymentClassificationPanel
+                      title="Fulfilled Orders — Payment Breakdown"
+                      fulfillmentStatus="fulfilled"
+                      bucket={data.fulfilled}
+                      dateFrom={dateParams.date_from}
+                      dateTo={dateParams.date_to}
+                    />
+                  </div>
+                  <div
+                    ref={unfulfilledPanelRef}
+                    className={
+                      selectedFulfillment === "unfulfilled"
+                        ? "rounded-lg ring-2 ring-primary ring-offset-2"
+                        : undefined
+                    }
+                  >
+                    <FulfillmentPaymentClassificationPanel
+                      title="Unfulfilled Orders — Payment Breakdown"
+                      fulfillmentStatus="unfulfilled"
+                      bucket={data.unfulfilled}
+                      dateFrom={dateParams.date_from}
+                      dateTo={dateParams.date_to}
+                    />
+                  </div>
+                </div>
+              )}
+            </QueryStates>
+          </section>
         </div>
       )}
     </>
