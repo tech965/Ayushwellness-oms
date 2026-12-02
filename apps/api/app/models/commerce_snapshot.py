@@ -20,6 +20,10 @@ class CommerceOrderSnapshot(Base, UUIDPrimaryKeyMixin):
     __tablename__ = "commerce_order_snapshots"
     __table_args__ = (
         UniqueConstraint("provider", "order_number", name="uq_commerce_order_snapshot"),
+        # The monthly order cohort report filters on the order's creation time.
+        Index(
+            "ix_commerce_order_snapshots_provider_created", "provider", "order_created_at"
+        ),
     )
 
     provider: Mapped[str] = mapped_column(String(20), nullable=False)
