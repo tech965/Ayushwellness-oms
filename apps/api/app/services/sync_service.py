@@ -11,6 +11,7 @@ import os
 import uuid
 from datetime import UTC, datetime, timedelta
 
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,6 +20,10 @@ from app.core.exceptions import ConflictError, IntegrationError, NotFoundError, 
 from app.core.logging import get_logger
 from app.integrations.base import IntegrationAdapter
 from app.integrations.entity_sync import ENTITY_UPSERT_HANDLERS, UpsertHandler
+from app.integrations.nimbuspost.sync import (
+    ENTITY_TYPE as NIMBUSPOST_ENTITY_TYPE,
+)
+from app.integrations.nimbuspost.sync import run_shipment_sync_job
 from app.integrations.registry import get_adapter, registered_codes
 from app.models.auth import User
 from app.models.enums import IntegrationStatus, SyncJobStatus, SyncType
@@ -341,7 +346,14 @@ class SyncService:
 
         integration = await self.integrations.get_by_id(job.integration_id)
         if integration is not None:
-            await self._update_integration_health(integration, status=status, now=now)
+            await self._update_integration_health(
+                integration,
+                status=status,
+                now=now,
+                failure_message=(
+                    await self._failure_message(job) if status == SyncJobStatus.FAILED else None
+                ),
+            )
 
         await self.audit.record(
             user=None,
@@ -368,8 +380,32 @@ class SyncService:
         await self.session.commit()
         return job
 
+    async def _failure_message(self, job: SyncJob) -> str:
+        """The failed job's own latest error, so the integration never shows a
+        time from one failure next to the message of another."""
+        latest = (
+            await self.session.execute(
+                select(SyncError)
+                .where(SyncError.sync_job_id == job.id)
+                .order_by(SyncError.created_at.desc(), SyncError.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        detail = (
+            f"{latest.error_message} ({latest.error_type})"
+            if latest is not None
+            else "no error detail was recorded"
+        )
+        # `Integration.last_failure_message` is String(500).
+        return f"{job.entity_type} sync failed: {detail}"[:500]
+
     async def _update_integration_health(
-        self, integration: Integration, *, status: SyncJobStatus, now: datetime
+        self,
+        integration: Integration,
+        *,
+        status: SyncJobStatus,
+        now: datetime,
+        failure_message: str | None = None,
     ) -> None:
         if status in (SyncJobStatus.COMPLETED, SyncJobStatus.PARTIAL):
             await self.integrations.update(
@@ -384,6 +420,7 @@ class SyncService:
                 status=IntegrationStatus.ERROR,
                 last_sync_at=now,
                 last_failure_at=now,
+                last_failure_message=failure_message,
             )
 
     async def execute_sync(self, sync_job_id: uuid.UUID) -> SyncJob:
@@ -424,6 +461,7 @@ class SyncService:
             IntegrationCode.SHOPIFY,
             IntegrationCode.SHIPROCKET,
             IntegrationCode.CASHFREE,
+            IntegrationCode.NIMBUSPOST,
         ):
             # API-first mode: Shopify data is read live, never pulled into
             # PostgreSQL. Refuse before any fetch/upsert can run.
@@ -510,6 +548,12 @@ class SyncService:
             return await self.complete_sync(job_id, success=False)
         assert integration is not None  # adapter is only non-None once integration is resolved
 
+        # NimbusPost shipments have their own importer (matching rules and
+        # counts the generic page-and-upsert loop does not have).
+        nimbuspost_shipments = (
+            integration_code == IntegrationCode.NIMBUSPOST
+            and entity_type == NIMBUSPOST_ENTITY_TYPE
+        )
         handler = ENTITY_UPSERT_HANDLERS.get(entity_type)
         if handler is None:
             await self.record_error(
@@ -521,17 +565,20 @@ class SyncService:
             return await self.complete_sync(job_id, success=False)
 
         try:
-            await self._run_entity_sync(
-                job_id=job_id,
-                integration_id=integration.id,
-                entity_type=entity_type,
-                sync_type=sync_type,
-                since=since,
-                adapter=adapter,
-                handler=handler,
-                resume_cursor=resume_cursor,
-                backlog_known_complete=backlog_known_complete,
-            )
+            if nimbuspost_shipments:
+                await run_shipment_sync_job(self, job_id, adapter.client())
+            else:
+                await self._run_entity_sync(
+                    job_id=job_id,
+                    integration_id=integration.id,
+                    entity_type=entity_type,
+                    sync_type=sync_type,
+                    since=since,
+                    adapter=adapter,
+                    handler=handler,
+                    resume_cursor=resume_cursor,
+                    backlog_known_complete=backlog_known_complete,
+                )
         except IntegrationError as exc:
             # A page-level failure (auth/permission/rate-limit/network) —
             # not a single bad record, which is instead caught inside

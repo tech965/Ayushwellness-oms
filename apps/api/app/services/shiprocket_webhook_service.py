@@ -37,6 +37,7 @@ from app.models.mixins import SourceSystem
 from app.models.order import Order
 from app.models.shipment import Shipment
 from app.repositories.shipment import ShipmentRepository
+from app.services.ims_shipment_stock_service import run_shipment_stock_hook
 from app.services.inventory_service import InventoryService
 from app.services.rto_service import RTOService
 from app.services.shipment_service import ShipmentService
@@ -119,6 +120,9 @@ class ShiprocketWebhookService:
             )
 
         await self._apply_identifier_updates(shipment, ids)
+        # Warehouse 402 stock (no-op unless activated). Runs after every event
+        # of this delivery is saved, in its own transaction, and never raises.
+        await run_shipment_stock_hook(self.session, shipment.id)
 
         logger.info(
             "shiprocket_webhook_shipment_updated",

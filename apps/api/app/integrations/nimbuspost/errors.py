@@ -12,11 +12,40 @@ import httpx
 
 
 class NimbusPostApiError(Exception):
-    def __init__(self, message: str, *, error_type: str, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_type: str,
+        status_code: int | None = None,
+        code: str | None = None,
+        retry_after: float | None = None,
+    ) -> None:
         super().__init__(message)
         self.message = message
         self.error_type = error_type
         self.status_code = status_code
+        # NimbusPost's documented `error.code` (e.g. `INVALID_CURSOR`).
+        self.code = code
+        # Seconds from the `Retry-After` header, sent with a 429 only.
+        self.retry_after = retry_after
+
+
+def _error_code(response: httpx.Response) -> str | None:
+    """`error.code` from the documented error body. The `detail` text is never
+    copied into our messages: it may quote request values."""
+    try:
+        code = response.json()["error"]["code"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    return code if isinstance(code, str) else None
+
+
+def _retry_after(response: httpx.Response) -> float | None:
+    try:
+        return max(float(response.headers["retry-after"]), 0.0)
+    except (KeyError, ValueError):
+        return None
 
 
 def classify_http_error(exc: httpx.HTTPStatusError) -> NimbusPostApiError:
@@ -33,6 +62,21 @@ def classify_http_error(exc: httpx.HTTPStatusError) -> NimbusPostApiError:
             error_type="authorization_error",
             status_code=status,
         )
+    if status == 400:
+        code = _error_code(exc.response)
+        return NimbusPostApiError(
+            f"NimbusPost rejected the request ({code or 'bad request'}).",
+            error_type="validation_error",
+            status_code=status,
+            code=code,
+        )
+    if status == 404:
+        return NimbusPostApiError(
+            "NimbusPost has no such record (404).",
+            error_type="not_found",
+            status_code=status,
+            code=_error_code(exc.response),
+        )
     if status == 422:
         return NimbusPostApiError(
             "NimbusPost rejected the request payload (validation error).",
@@ -41,7 +85,10 @@ def classify_http_error(exc: httpx.HTTPStatusError) -> NimbusPostApiError:
         )
     if status == 429:
         return NimbusPostApiError(
-            "NimbusPost rate limit exceeded (429).", error_type="http_429", status_code=status
+            "NimbusPost rate limit exceeded (429).",
+            error_type="http_429",
+            status_code=status,
+            retry_after=_retry_after(exc.response),
         )
     if 500 <= status < 600:
         return NimbusPostApiError(

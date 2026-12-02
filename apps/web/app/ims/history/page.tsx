@@ -9,6 +9,7 @@ import {
   ErrorNote,
   fmt,
   ItemPickerDialog,
+  LedgerShipmentCell,
   Pager,
   parseQty,
   SimpleSelect,
@@ -265,6 +266,10 @@ function WarehouseSummaryCard({
           <div className="tabular-nums font-semibold">{fmt(totals.closing)}</div>
         </div>
       </div>
+      <div className="text-muted-foreground flex justify-between border-t pt-1 text-xs tabular-nums">
+        <span>Transfers in +{fmt(totals.transfer_in ?? 0)}</span>
+        <span>Transfers out −{fmt(totals.transfer_out ?? 0)}</span>
+      </div>
     </div>
   )
 }
@@ -330,7 +335,14 @@ export default function ImsHistoryPage() {
       />
       {adding && <AddInventoryDialog onClose={() => setAdding(false)} />}
       <div className="flex flex-wrap gap-3">
-        <Input className="w-56" placeholder="Search product" value={q} onChange={(e) => { setQ(e.target.value); reset() }} />
+        <Input
+          className="w-72"
+          aria-label="Search inventory history"
+          placeholder="Product, SKU, order, AWB or reference"
+          title="Matches product name, SKU, order number, AWB number or courier/movement reference"
+          value={q}
+          onChange={(e) => { setQ(e.target.value); reset() }}
+        />
         <div className="w-52">
           <WarehouseSelect includeAll value={wh} onChange={(v) => { setWh(v); reset() }} />
         </div>
@@ -392,6 +404,7 @@ export default function ImsHistoryPage() {
                       <TableHead className="text-right">Added</TableHead>
                       <TableHead className="text-right">Removed</TableHead>
                       <TableHead>Reference</TableHead>
+                      <TableHead>Order / AWB</TableHead>
                       <TableHead>User</TableHead>
                       <TableHead>Remarks</TableHead>
                     </TableRow>
@@ -405,6 +418,7 @@ export default function ImsHistoryPage() {
                           <div className="flex items-center gap-2">
                             {m.item.name} <UnitBadge item={m.item} />
                           </div>
+                          {m.item.sku && <div className="text-muted-foreground font-mono text-xs">{m.item.sku}</div>}
                         </TableCell>
                         <TableCell>
                           <WarehouseBadge code={m.warehouse.code} />
@@ -416,6 +430,9 @@ export default function ImsHistoryPage() {
                           {m.quantity_delta < 0 ? `−${fmt(-m.quantity_delta)}` : "—"}
                         </TableCell>
                         <TableCell className="font-mono text-xs">{m.reference_no}</TableCell>
+                        <TableCell>
+                          <LedgerShipmentCell shipment={m.shipment} />
+                        </TableCell>
                         <TableCell>{m.actor ?? "—"}</TableCell>
                         <TableCell className="text-muted-foreground max-w-48 truncate text-xs" title={m.notes ?? undefined}>
                           {m.notes ?? "—"}
@@ -441,6 +458,8 @@ export default function ImsHistoryPage() {
                       <TableHead className="text-right">Opening</TableHead>
                       <TableHead className="text-right">Quantity in</TableHead>
                       <TableHead className="text-right">Quantity out</TableHead>
+                      <TableHead className="text-right">Transfers in</TableHead>
+                      <TableHead className="text-right">Transfers out</TableHead>
                       <TableHead className="text-right">Closing</TableHead>
                     </TableRow>
                   </TableHeader>
@@ -455,6 +474,8 @@ export default function ImsHistoryPage() {
                         <TableCell className="text-right tabular-nums">{fmt(row.opening)}</TableCell>
                         <TableCell className="text-right tabular-nums text-emerald-600">+{fmt(row.inward)}</TableCell>
                         <TableCell className="text-right tabular-nums text-red-600">−{fmt(row.outward)}</TableCell>
+                        <TableCell className="text-right tabular-nums">+{fmt(row.transfer_in ?? 0)}</TableCell>
+                        <TableCell className="text-right tabular-nums">−{fmt(row.transfer_out ?? 0)}</TableCell>
                         <TableCell className="text-right font-medium tabular-nums">{fmt(row.closing)}</TableCell>
                       </TableRow>
                     ))}

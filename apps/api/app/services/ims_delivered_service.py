@@ -21,8 +21,8 @@ Repeated order lines for the same product are summed once per product, so
 quantities are never duplicated by a join.
 
 Warehouse: every customer shipment originates from warehouse 402 (business
-rule). This page only DISPLAYS that; stock for those dispatches is not
-recorded against 402 in the IMS ledger (see the Stage C proposal).
+rule). This page only DISPLAYS that. Stock for those dispatches is moved only
+by `ims_shipment_stock_service` (off unless activated), never by this page.
 """
 
 from __future__ import annotations
@@ -37,6 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.exceptions import NotFoundError, ValidationError
+from app.integrations.nimbuspost.normalizer import normalize_tracking_status_code
 from app.integrations.shiprocket.normalizer import normalize_shipment_status
 from app.models.courier import Courier
 from app.models.enums import ShipmentStatus
@@ -116,10 +117,22 @@ def _conditions(
     return conds
 
 
+def _event_status(event: ShipmentEvent) -> ShipmentStatus | None:
+    """Each courier's own mapping. NimbusPost events are read by their status
+    code, never by Shiprocket's status words."""
+    if event.source.startswith("nimbuspost"):
+        raw = event.raw_payload if isinstance(event.raw_payload, dict) else {}
+        mapped = normalize_tracking_status_code(str(raw.get("status_code") or "").strip())
+        if mapped is None and (event.status or "").strip().lower() == "cancelled":
+            return ShipmentStatus.CANCELLED
+        return mapped
+    return normalize_shipment_status(event.status)
+
+
 def _dispatch_date(events: list[ShipmentEvent], shipment: Shipment) -> tuple[str | None, str]:
     """Earliest pickup scan; otherwise the earliest later scan (pickup scan
     missed); otherwise the shipment record's own pickup date."""
-    mapped = [(e.event_timestamp, normalize_shipment_status(e.status)) for e in events]
+    mapped = [(e.event_timestamp, _event_status(e)) for e in events]
     pickups = sorted(ts for ts, st in mapped if st == ShipmentStatus.PICKED_UP)
     if pickups:
         return pickups[0].isoformat(), "pickup_scan"
@@ -353,7 +366,7 @@ async def shipment_timeline(session: AsyncSession, shipment_id: uuid.UUID) -> di
         "events": [
             {
                 "status": e.status,
-                "mapped_status": (m.value if (m := normalize_shipment_status(e.status)) else None),
+                "mapped_status": (m.value if (m := _event_status(e)) else None),
                 "description": e.description,
                 "location": e.location,
                 "courier_name": e.courier_name,

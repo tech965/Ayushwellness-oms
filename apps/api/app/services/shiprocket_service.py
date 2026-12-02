@@ -45,6 +45,7 @@ from app.repositories.order import OrderRepository
 from app.repositories.shipment import ShipmentRepository
 from app.services.audit_service import AuditService
 from app.services.courier_service import CourierService
+from app.services.ims_shipment_stock_service import run_shipment_stock_hook
 from app.services.inventory_service import InventoryService
 from app.services.live_shiprocket import LiveShiprocketService, live_ref_for
 from app.services.ndr_service import NDRService
@@ -897,6 +898,7 @@ class ShiprocketOperationsService:
             new_value={},
         )
         await self.session.commit()
+        await run_shipment_stock_hook(self.session, shipment_id)
         return await self._get_shipment(shipment_id)
 
     async def ndr_reattempt(

@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.exceptions import ConflictError, NotFoundError, ValidationError
 from app.models.auth import User
 from app.models.enums import InventoryMovementType, RTORestockStatus, RTOStatus
+from app.models.mixins import SourceSystem
 from app.models.rto import RTO
 from app.repositories.rto import RTORepository
 from app.repositories.shipment import ShipmentRepository
@@ -152,12 +153,28 @@ class RTOService:
             )
 
         inventory = InventoryService(self.session)
+        shipment = await self.shipments.get_by_id(rto.shipment_id)
+        # NimbusPost only: a restock must undo a recorded dispatch. Without one
+        # the stock never left the books, and adding it would count it twice.
+        nimbuspost = SourceSystem.NIMBUSPOST in (
+            rto.source_system,
+            shipment.source_system if shipment else None,
+        )
+        if nimbuspost and not await inventory.has_dispatch(rto.order_id):
+            raise ConflictError(
+                "No OMS dispatch was ever recorded for this order, so there is nothing to "
+                "restock. Record the physical receipt of this NimbusPost return in IMS "
+                "Shipment Stock instead.",
+                details={"error_type": "rto_without_dispatch"},
+            )
         if product_variant_id is None:
             if accepted_quantity is not None or rejected_quantity is not None:
                 raise ValidationError(
                     "product_variant_id is required when specifying quantities."
                 )
-            restocked = await inventory.apply_rto_restock(order_id=rto.order_id, rto_id=rto.id)
+            restocked = await inventory.apply_rto_restock(
+                order_id=rto.order_id, rto_id=rto.id, require_dispatch=nimbuspost
+            )
             total_accepted, total_rejected = restocked, 0
         else:
             if accepted_quantity is None or rejected_quantity is None:
@@ -190,6 +207,7 @@ class RTOService:
                 rto_id=rto.id,
                 only_variant_id=product_variant_id,
                 max_boxes=accepted_quantity,
+                require_dispatch=nimbuspost,
             )
             total_accepted, total_rejected = restocked, rejected_quantity
 

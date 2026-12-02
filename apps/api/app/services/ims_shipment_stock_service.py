@@ -1,0 +1,1787 @@
+"""Automatic warehouse 402 stock for Shiprocket and NimbusPost customer shipments.
+
+Rules (see docs/inventory/warehouse-402-shipment-stock.md):
+
+* OFF unless `activation_blockers` is empty. While off, the tracking pipeline
+  never reaches the database through this module.
+* Deduct once, on a persisted courier OUT FOR DELIVERY event, only the
+  staff-confirmed contents of that AWB, converted by approved SKU rules.
+  All products of a shipment move together or not at all.
+* Delivered without Out for Delivery, NDR and every doubtful case deduct
+  nothing; they are flagged for a person.
+* RTO DELIVERED never restores stock. It only asks warehouse staff to confirm
+  what was received; `confirm_return` restores the sellable part, never more
+  than was deducted, into warehouse 402.
+* Decisions are made from the persisted events and movements, never from
+  `Shipment.current_status` alone (it only ever BLOCKS, e.g. cancelled).
+
+Balances and ledger rows are written only through `IMSService`
+(`_lock_balances`, `_draw`, `_move`) -- there is no second stock system. The
+OMS box inventory and the OMS RTO workflow are not read or changed here.
+
+Concurrency: every write takes, in this order, the order row, the shipment's
+state row, then the IMS balance rows (in `_lock_balances`' fixed order). The
+state-row lock serialises one shipment; the order-row lock serialises the
+per-order quantity cap across its AWBs; unique constraints on the movements
+are the final safety net.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import settings
+from app.core.exceptions import ConflictError, NotFoundError, ValidationError
+from app.core.logging import get_logger
+from app.integrations.nimbuspost.normalizer import (
+    _TRACKING_STATUS_TO_SHIPMENT_STATUS as NIMBUSPOST_STATUS_CODES,
+)
+from app.integrations.nimbuspost.normalizer import (
+    NIMBUSPOST_SYNC_SOURCE,
+    NIMBUSPOST_TRACKING_WEBHOOK_NORMALIZER,
+    normalize_tracking_status_code,
+)
+from app.integrations.shiprocket.normalizer import (
+    _SHIPMENT_STATUS_MAP as SHIPROCKET_STATUS_MAP,
+)
+from app.integrations.shiprocket.normalizer import (
+    TRACKING_NORMALIZER,
+    WEBHOOK_TRACKING_NORMALIZER,
+    normalize_shipment_status,
+)
+from app.models.auth import User
+from app.models.enums import ShipmentStatus
+from app.models.ims import KIND_FINISHED, ImsItem, ImsLedger
+from app.models.ims_shipment_stock import (
+    KIND_DEDUCTION,
+    KIND_RESTORATION,
+    STOCK_AWAITING_RETURN,
+    STOCK_AWAITING_TRIGGER,
+    STOCK_BLOCKED,
+    STOCK_CANCELLED,
+    STOCK_DEDUCTED,
+    STOCK_NEEDS_REVIEW,
+    STOCK_NOT_ELIGIBLE,
+    STOCK_RETURN_CONFIRMED,
+    ImsShipmentAllocationLine,
+    ImsShipmentMovement,
+    ImsShipmentReturnLine,
+    ImsShipmentStock,
+    ImsSkuUnitRule,
+)
+from app.models.inventory_architecture import Warehouse
+from app.models.mixins import SourceSystem
+from app.models.order import Order, OrderItem
+from app.models.product import ProductVariant
+from app.models.shipment import Shipment, ShipmentEvent
+from app.services import ims_catalog
+from app.services.audit_service import AuditService
+from app.services.ims_service import IMSService, display_name, group_key, new_reference
+
+logger = get_logger(__name__)
+
+WAREHOUSE_CODE = "402"
+# Event sources written by the courier webhook and tracking refresh paths.
+# Manually entered ("manual") events never move stock.
+SHIPROCKET_EVENT_SOURCES = ("shiprocket", "shiprocket_webhook")
+NIMBUSPOST_EVENT_SOURCES = ("nimbuspost_webhook",)
+STOCK_EVENT_SOURCES = SHIPROCKET_EVENT_SOURCES + NIMBUSPOST_EVENT_SOURCES
+# Written by the historical import; never moves stock (see history_import).
+SHIPROCKET_HISTORY_SOURCE = "shiprocket_history"
+# Shiprocket times arrive without a time zone and are stored as if UTC. They
+# may really be IST, so a time is only PROVEN to be after the start when it
+# still is after subtracting the IST offset. NimbusPost documents `event_time`
+# as UTC, so its times need no margin.
+SHIPROCKET_CLOCK_MARGIN = timedelta(hours=5, minutes=30)
+_COURIER_SOURCE_SYSTEMS = (SourceSystem.SHIPROCKET, SourceSystem.NIMBUSPOST)
+
+_LEFT_WAREHOUSE = frozenset(
+    {
+        ShipmentStatus.PICKED_UP,
+        ShipmentStatus.IN_TRANSIT,
+        ShipmentStatus.OUT_FOR_DELIVERY,
+        ShipmentStatus.DELIVERED,
+        ShipmentStatus.NDR,
+        ShipmentStatus.RTO_INITIATED,
+        ShipmentStatus.RTO_DELIVERED,
+    }
+)
+_RELEVANT = _LEFT_WAREHOUSE | {ShipmentStatus.CANCELLED}
+ACTION_STATUSES = (STOCK_BLOCKED, STOCK_NEEDS_REVIEW, STOCK_AWAITING_RETURN)
+MAX_UNITS_PER_SALE = 10_000
+
+
+# --------------------------------------------------------------- activation
+def start_at() -> datetime | None:
+    """The configured start time, or None when blank, invalid or without a zone."""
+    raw = (settings.IMS_SHIPMENT_STOCK_START_AT or "").strip()
+    if not raw:
+        return None
+    try:
+        value = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return value.astimezone(UTC) if value.tzinfo else None
+
+
+def configuration_blockers() -> list[str]:
+    """Settings-only checks (no database access)."""
+    blockers = []
+    if not settings.IMS_SHIPMENT_STOCK_ENABLED:
+        blockers.append("Automation is switched off (IMS_SHIPMENT_STOCK_ENABLED).")
+    if start_at() is None:
+        blockers.append(
+            "No valid start time with a time zone (IMS_SHIPMENT_STOCK_START_AT)."
+        )
+    elif start_at() > datetime.now(UTC):  # type: ignore[operator]
+        blockers.append("The start time is still in the future.")
+    if not (settings.IMS_SHIPMENT_STOCK_COUNT_REFERENCE or "").strip():
+        blockers.append(
+            "No warehouse 402 stock count recorded (IMS_SHIPMENT_STOCK_COUNT_REFERENCE)."
+        )
+    if not settings.IMS_SHIPMENT_STOCK_TRACKING_MODE_VERIFIED:
+        blockers.append(
+            "API and worker tracking modes are not marked as verified "
+            "(IMS_SHIPMENT_STOCK_TRACKING_MODE_VERIFIED)."
+        )
+    if settings.SHOPIFY_LIVE_MODE:
+        blockers.append(
+            "SHOPIFY_LIVE_MODE is on. Live mode does not store tracking events, "
+            "which this automation requires."
+        )
+    return blockers
+
+
+def is_configured() -> bool:
+    return not configuration_blockers()
+
+
+async def warehouse_402(session: AsyncSession) -> Warehouse | None:
+    """Looked up by code at run time; its database id is never assumed."""
+    return (
+        await session.execute(
+            select(Warehouse).where(
+                Warehouse.code == WAREHOUSE_CODE,
+                Warehouse.is_ims.is_(True),
+                Warehouse.is_active.is_(True),
+            )
+        )
+    ).scalar_one_or_none()
+
+
+async def ims_warehouse(session: AsyncSession, warehouse_id: uuid.UUID) -> Warehouse | None:
+    """An active IMS warehouse by id, or None."""
+    return (
+        await session.execute(
+            select(Warehouse).where(
+                Warehouse.id == warehouse_id,
+                Warehouse.is_ims.is_(True),
+                Warehouse.is_active.is_(True),
+            )
+        )
+    ).scalar_one_or_none()
+
+
+async def supplying_warehouse(
+    session: AsyncSession, state: ImsShipmentStock | None
+) -> tuple[Warehouse | None, str]:
+    """The warehouse a parcel's stock comes out of, and how it was decided:
+    "recorded" (staff chose it) or "default_402" (nothing recorded: the
+    earlier behaviour). A recorded warehouse that is no longer active gives
+    None; it is never swapped for another."""
+    if state is not None and state.source_warehouse_id is not None:
+        return await ims_warehouse(session, state.source_warehouse_id), "recorded"
+    return await warehouse_402(session), "default_402"
+
+
+async def activation_status(session: AsyncSession) -> dict[str, Any]:
+    blockers = configuration_blockers()
+    warehouse = await warehouse_402(session)
+    if warehouse is None:
+        blockers.append("Warehouse 402 is missing or inactive in the IMS.")
+    begin = start_at()
+    return {
+        "active": not blockers,
+        "blockers": blockers,
+        "start_at": begin.isoformat() if begin else None,
+        "stock_count_reference": settings.IMS_SHIPMENT_STOCK_COUNT_REFERENCE or None,
+        "warehouse_code": WAREHOUSE_CODE,
+    }
+
+
+# -------------------------------------------------------------- event facts
+@dataclass(frozen=True)
+class _Scan:
+    event: ShipmentEvent
+    status: ShipmentStatus
+    # False when the time was not supplied by the courier (the webhook path
+    # stamps "now" on a payload with no parsable time).
+    courier_timed: bool
+
+
+def scan_status(event: ShipmentEvent) -> ShipmentStatus | None:
+    """What one stored event means, using that courier's own mapping.
+
+    NimbusPost's stored status is free text; its reliable value is the
+    `status_code` kept in the raw payload. An `order.updated` cancellation has
+    only the word "cancelled". Anything else is unknown and moves nothing."""
+    if event.source in SHIPROCKET_EVENT_SOURCES:
+        return normalize_shipment_status(event.status)
+    if event.source in NIMBUSPOST_EVENT_SOURCES:
+        raw = event.raw_payload if isinstance(event.raw_payload, dict) else {}
+        mapped = normalize_tracking_status_code(str(raw.get("status_code") or "").strip())
+        if mapped is None and (event.status or "").strip().lower() == "cancelled":
+            return ShipmentStatus.CANCELLED
+        return mapped
+    return None
+
+
+def is_nimbuspost_shipment(shipment: Shipment, events: list[ShipmentEvent]) -> bool:
+    """A NimbusPost parcel with no sign of Shiprocket on it."""
+    if shipment.shiprocket_shipment_id or shipment.source_system == SourceSystem.SHIPROCKET:
+        return False
+    if any(e.source.startswith("shiprocket") for e in events):
+        return False
+    return shipment.source_system == SourceSystem.NIMBUSPOST or any(
+        e.source.startswith("nimbuspost") for e in events
+    )
+
+
+def rto_delivered_event(
+    shipment: Shipment, events: list[ShipmentEvent]
+) -> ShipmentEvent | None:
+    """The first stored courier RTO Delivered scan that allows a return to be
+    received. For NimbusPost a scan pulled by the shipment sync counts too: it
+    is evidence for a person to act on, and still never moves stock itself."""
+    found = [e for e in events if scan_status(e) == ShipmentStatus.RTO_DELIVERED]
+    if is_nimbuspost_shipment(shipment, events):
+        found += [
+            e
+            for e in events
+            if e.source == NIMBUSPOST_SYNC_SOURCE
+            and isinstance(e.raw_payload, dict)
+            and normalize_tracking_status_code(
+                str(e.raw_payload.get("status_code") or "").strip()
+            )
+            == ShipmentStatus.RTO_DELIVERED
+        ]
+    return min(found, key=lambda e: e.event_timestamp) if found else None
+
+
+def relevant_event_filter(
+    statuses: frozenset[ShipmentStatus] | set[ShipmentStatus], *, include_history: bool = False
+):
+    """SQL form of `scan_status(event) in statuses`. Imported history counts
+    only for read-only reporting (`include_history`), never for stock."""
+    shiprocket = [k for k, v in SHIPROCKET_STATUS_MAP.items() if v in statuses]
+    shiprocket_sources = SHIPROCKET_EVENT_SOURCES + (
+        (SHIPROCKET_HISTORY_SOURCE,) if include_history else ()
+    )
+    codes = [k for k, v in NIMBUSPOST_STATUS_CODES.items() if v in statuses]
+    nimbus_sources = NIMBUSPOST_EVENT_SOURCES + (
+        (NIMBUSPOST_SYNC_SOURCE,) if include_history else ()
+    )
+    nimbus = ShipmentEvent.raw_payload["status_code"].as_string().in_(codes)
+    if ShipmentStatus.CANCELLED in statuses:
+        nimbus = or_(nimbus, func.lower(func.trim(ShipmentEvent.status)) == "cancelled")
+    return or_(
+        and_(
+            ShipmentEvent.source.in_(shiprocket_sources),
+            func.upper(func.trim(ShipmentEvent.status)).in_(shiprocket),
+        ),
+        and_(ShipmentEvent.source.in_(nimbus_sources), nimbus),
+    )
+
+
+def _courier_timed(event: ShipmentEvent) -> bool:
+    raw = event.raw_payload
+    if event.source in NIMBUSPOST_EVENT_SOURCES:
+        # The webhook path stamps "now" when `event_time` is missing or unreadable.
+        if not isinstance(raw, dict):
+            return False
+        parsed = NIMBUSPOST_TRACKING_WEBHOOK_NORMALIZER.normalize_event(raw)
+        return parsed["event_timestamp"] is not None
+    if event.source != "shiprocket_webhook":
+        return True  # tracking refresh drops events without a courier time
+    if not isinstance(raw, dict):
+        return False
+    return any(
+        n.normalize_event(raw)["event_timestamp"] is not None
+        for n in (TRACKING_NORMALIZER, WEBHOOK_TRACKING_NORMALIZER)
+    )
+
+
+def _first(scans: list[_Scan], status: ShipmentStatus) -> _Scan | None:
+    found = [s for s in scans if s.status == status]
+    return min(found, key=lambda s: s.event.event_timestamp) if found else None
+
+
+def eligibility(scans: list[_Scan], shipment: Shipment, begin: datetime) -> tuple[str, str]:
+    """("ok"|"not_eligible"|"review", reason). A shipment qualifies only with a
+    courier-timed pickup scan proven to be after the start and no evidence that
+    it had left the warehouse before it."""
+    left = [s for s in scans if s.courier_timed and s.status in _LEFT_WAREHOUSE]
+    earliest = min((s.event.event_timestamp for s in left), default=None)
+    if (earliest is not None and earliest < begin) or (
+        shipment.pickup_date is not None and shipment.pickup_date < begin
+    ):
+        return "not_eligible", "dispatched_before_start"
+    if any(
+        s.event.source in SHIPROCKET_EVENT_SOURCES
+        and s.event.event_timestamp - SHIPROCKET_CLOCK_MARGIN < begin
+        for s in left
+    ):
+        return "review", "too_close_to_start_time"
+    if not any(s.status == ShipmentStatus.PICKED_UP for s in left):
+        return "review", "no_reliable_pickup_scan"
+    return "ok", ""
+
+
+def _iso(value: datetime | None) -> str | None:
+    return value.isoformat() if value else None
+
+
+class ShipmentStockService:
+    def __init__(self, session: AsyncSession, actor: User | None = None) -> None:
+        self.session = session
+        self.actor = actor
+        self.ims = IMSService(session, actor)
+        self.audit = AuditService(session)
+
+    # ------------------------------------------------------------ loading
+    async def _shipment(self, shipment_id: uuid.UUID) -> Shipment:
+        shipment = (
+            await self.session.execute(
+                select(Shipment)
+                .where(Shipment.id == shipment_id)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if shipment is None:
+            raise NotFoundError("Shipment not found.")
+        return shipment
+
+    async def _events(self, shipment_id: uuid.UUID) -> list[ShipmentEvent]:
+        return list(
+            (
+                await self.session.execute(
+                    select(ShipmentEvent)
+                    .where(ShipmentEvent.shipment_id == shipment_id)
+                    .order_by(ShipmentEvent.event_timestamp, ShipmentEvent.created_at)
+                    .execution_options(populate_existing=True)
+                )
+            ).scalars()
+        )
+
+    @staticmethod
+    def _scans(events: list[ShipmentEvent]) -> list[_Scan]:
+        scans = []
+        for event in events:
+            status = scan_status(event)
+            if status in _RELEVANT:
+                scans.append(_Scan(event, status, _courier_timed(event)))
+        return scans
+
+    @staticmethod
+    def _is_courier_shipment(shipment: Shipment, events: list[ShipmentEvent]) -> bool:
+        return bool(
+            shipment.source_system in _COURIER_SOURCE_SYSTEMS
+            or shipment.shiprocket_shipment_id
+            or any(e.source in STOCK_EVENT_SOURCES for e in events)
+        )
+
+    async def _items_of_order(self, order_id: uuid.UUID) -> list[OrderItem]:
+        return list(
+            (
+                await self.session.execute(
+                    select(OrderItem)
+                    .where(OrderItem.order_id == order_id)
+                    .order_by(OrderItem.sku, OrderItem.id)
+                    .execution_options(populate_existing=True)
+                )
+            ).scalars()
+        )
+
+    async def _movements(self, shipment_id: uuid.UUID) -> list[ImsShipmentMovement]:
+        return list(
+            (
+                await self.session.execute(
+                    select(ImsShipmentMovement)
+                    .where(ImsShipmentMovement.shipment_id == shipment_id)
+                    .order_by(ImsShipmentMovement.product_key, ImsShipmentMovement.movement_kind)
+                )
+            ).scalars()
+        )
+
+    async def _allocation(self, shipment_id: uuid.UUID) -> list[ImsShipmentAllocationLine]:
+        return list(
+            (
+                await self.session.execute(
+                    select(ImsShipmentAllocationLine)
+                    .where(ImsShipmentAllocationLine.shipment_id == shipment_id)
+                    .order_by(ImsShipmentAllocationLine.sku)
+                )
+            ).scalars()
+        )
+
+    async def _state(self, shipment_id: uuid.UUID) -> ImsShipmentStock | None:
+        return (
+            await self.session.execute(
+                select(ImsShipmentStock)
+                .where(ImsShipmentStock.shipment_id == shipment_id)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+
+    # ------------------------------------------------------------ locking
+    async def _lock(self, shipment: Shipment) -> ImsShipmentStock:
+        """Order row, then this shipment's state row (created if missing)."""
+        dialect = self.session.get_bind().dialect.name
+        if dialect == "postgresql":
+            # Never wait for ever behind a stuck transaction; the retry sweep
+            # picks the shipment up again.
+            await self.session.execute(text("SET LOCAL lock_timeout = '15s'"))
+        await self.session.execute(
+            select(Order.id).where(Order.id == shipment.order_id).with_for_update()
+        )
+        insert = (postgresql if dialect == "postgresql" else sqlite).insert(ImsShipmentStock)
+        await self.session.execute(
+            insert.values(
+                id=uuid.uuid4(),
+                shipment_id=shipment.id,
+                order_id=shipment.order_id,
+                awb=shipment.awb,
+                status=STOCK_AWAITING_TRIGGER,
+            ).on_conflict_do_nothing(index_elements=["shipment_id"])
+        )
+        return (
+            await self.session.execute(
+                select(ImsShipmentStock)
+                .where(ImsShipmentStock.shipment_id == shipment.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one()
+
+    # ------------------------------------------------------- per-order cap
+    async def _allocated_elsewhere(
+        self, order_id: uuid.UUID, shipment_id: uuid.UUID
+    ) -> dict[uuid.UUID, int]:
+        """Sold units already confirmed on the order's OTHER AWBs. An AWB stops
+        counting once its return is confirmed (the goods may be re-shipped), or
+        if it was cancelled without ever being deducted."""
+        lines = (
+            await self.session.execute(
+                select(ImsShipmentAllocationLine).where(
+                    ImsShipmentAllocationLine.order_id == order_id,
+                    ImsShipmentAllocationLine.shipment_id != shipment_id,
+                )
+            )
+        ).scalars().all()
+        if not lines:
+            return {}
+        ids = {line.shipment_id for line in lines}
+        states = {
+            s.shipment_id: s
+            for s in (
+                await self.session.execute(
+                    select(ImsShipmentStock).where(ImsShipmentStock.shipment_id.in_(ids))
+                )
+            ).scalars()
+        }
+        cancelled = set(
+            (
+                await self.session.execute(
+                    select(Shipment.id).where(
+                        Shipment.id.in_(ids),
+                        Shipment.current_status == ShipmentStatus.CANCELLED,
+                    )
+                )
+            ).scalars()
+        )
+        totals: dict[uuid.UUID, int] = defaultdict(int)
+        for line in lines:
+            state = states.get(line.shipment_id)
+            if state is not None and state.return_confirmed_at is not None:
+                continue
+            if line.shipment_id in cancelled and (state is None or state.deducted_at is None):
+                continue
+            totals[line.order_item_id] += line.quantity
+        return dict(totals)
+
+    async def _active_rules(self, skus: set[str]) -> dict[str, list[ImsSkuUnitRule]]:
+        rules: dict[str, list[ImsSkuUnitRule]] = defaultdict(list)
+        if skus:
+            rows = await self.session.execute(
+                select(ImsSkuUnitRule)
+                .where(ImsSkuUnitRule.sku.in_(skus), ImsSkuUnitRule.revoked_at.is_(None))
+                .order_by(ImsSkuUnitRule.sku, ImsSkuUnitRule.ims_item_id)
+            )
+            for rule in rows.scalars():
+                rules[rule.sku].append(rule)
+        return dict(rules)
+
+    # ------------------------------------------------------------ evaluate
+    async def reconcile(self, shipment_id: uuid.UUID) -> str | None:
+        """Bring one shipment's stock in line with its persisted tracking.
+        Idempotent. Returns the resulting state, or None when automation is off
+        or there is nothing to track. Owns its transaction."""
+        if not is_configured():
+            return None
+        try:
+            shipment = await self._shipment(shipment_id)
+            events = await self._events(shipment_id)
+            if not self._scans(events) and await self._state(shipment_id) is None:
+                await self.session.rollback()
+                return None
+            state = await self._lock(shipment)
+            # Re-read after the locks: another worker may have just committed.
+            shipment = await self._shipment(shipment_id)
+            events = await self._events(shipment_id)
+            scans = self._scans(events)
+            await self._evaluate(state, shipment, scans)
+            state.scan_count = len(scans)
+            state.last_evaluated_at = datetime.now(UTC)
+            state.awb = shipment.awb
+            status = state.status
+            await self.session.commit()
+            return status
+        except Exception:
+            await self.session.rollback()
+            raise
+
+    def _set(
+        self,
+        state: ImsShipmentStock,
+        status: str,
+        reason: str | None = None,
+        detail: dict | None = None,
+    ) -> None:
+        state.status = status
+        state.reason_code = reason
+        state.reason_detail = detail
+
+    async def _evaluate(
+        self, state: ImsShipmentStock, shipment: Shipment, scans: list[_Scan]
+    ) -> None:
+        ofd = _first(scans, ShipmentStatus.OUT_FOR_DELIVERY)
+        delivered = _first(scans, ShipmentStatus.DELIVERED)
+        returned = _first(scans, ShipmentStatus.RTO_DELIVERED)
+        cancelled = (
+            _first(scans, ShipmentStatus.CANCELLED) is not None
+            or shipment.current_status == ShipmentStatus.CANCELLED
+        )
+        state.ofd_at = ofd.event.event_timestamp if ofd else None
+        state.rto_delivered_at = returned.event.event_timestamp if returned else None
+
+        # What has already moved decides first -- never the current status.
+        if any(
+            m.movement_kind == KIND_DEDUCTION for m in await self._movements(shipment.id)
+        ):
+            if state.return_confirmed_at is not None:
+                self._set(state, STOCK_RETURN_CONFIRMED)
+            elif returned:
+                self._set(state, STOCK_AWAITING_RETURN)
+            elif cancelled:
+                self._set(state, STOCK_NEEDS_REVIEW, "cancelled_after_deduction")
+            else:
+                self._set(state, STOCK_DEDUCTED)
+            return
+
+        # Received back without a deduction (`ims_rto_receipt_service`): the
+        # parcel is closed to automation for good, so a late scan cannot take
+        # stock for goods that are already in the warehouse.
+        if state.return_confirmed_at is not None:
+            self._set(state, STOCK_RETURN_CONFIRMED, "received_without_deduction")
+            return
+
+        if state.manual_handled_at is not None:
+            self._set(state, STOCK_NOT_ELIGIBLE, "handled_manually")
+            return
+
+        begin = start_at()
+        assert begin is not None  # guaranteed by is_configured()
+        verdict, why = eligibility(scans, shipment, begin)
+        if verdict == "not_eligible":
+            self._set(state, STOCK_NOT_ELIGIBLE, why)
+            return
+        if ofd is None:
+            if returned:
+                self._set(state, STOCK_NEEDS_REVIEW, "returned_without_deduction")
+            elif delivered:
+                self._set(state, STOCK_NEEDS_REVIEW, "delivered_without_out_for_delivery")
+            elif cancelled:
+                self._set(state, STOCK_CANCELLED)
+            else:
+                self._set(state, STOCK_AWAITING_TRIGGER)
+            return
+        if cancelled:
+            self._set(state, STOCK_NEEDS_REVIEW, "cancelled_with_out_for_delivery")
+            return
+        if verdict != "ok":
+            self._set(state, STOCK_NEEDS_REVIEW, why)
+            return
+        await self._deduct(state, shipment, ofd, returned is not None)
+
+    async def _deduct(
+        self, state: ImsShipmentStock, shipment: Shipment, ofd: _Scan, already_returned: bool
+    ) -> None:
+        allocation = await self._allocation(shipment.id)
+        if state.contents_confirmed_at is None or not allocation:
+            self._set(state, STOCK_BLOCKED, "contents_unconfirmed")
+            return
+
+        items = {i.id: i for i in await self._items_of_order(shipment.order_id)}
+        stale = [
+            a.sku
+            for a in allocation
+            if a.order_item_id not in items or items[a.order_item_id].sku.strip() != a.sku
+        ]
+        if stale:
+            self._set(state, STOCK_BLOCKED, "order_changed_reconfirm_contents", {"skus": stale})
+            return
+        elsewhere = await self._allocated_elsewhere(shipment.order_id, shipment.id)
+        over = [
+            a.sku
+            for a in allocation
+            if a.quantity + elsewhere.get(a.order_item_id, 0) > items[a.order_item_id].quantity
+        ]
+        if over:
+            self._set(state, STOCK_BLOCKED, "allocation_exceeds_order", {"skus": over})
+            return
+
+        rules = await self._active_rules({a.sku for a in allocation})
+        unmapped = sorted({a.sku for a in allocation} - set(rules))
+        if unmapped:
+            self._set(state, STOCK_BLOCKED, "sku_not_approved", {"skus": unmapped})
+            return
+        rule_items = {
+            i.id: i
+            for i in (
+                await self.session.execute(
+                    select(ImsItem).where(
+                        ImsItem.id.in_({r.ims_item_id for rs in rules.values() for r in rs})
+                    )
+                )
+            ).scalars()
+        }
+        unusable = sorted(
+            sku
+            for sku, rs in rules.items()
+            if any(
+                not rule_items[r.ims_item_id].is_active
+                or rule_items[r.ims_item_id].kind != KIND_FINISHED
+                for r in rs
+            )
+        )
+        if unusable:
+            self._set(state, STOCK_BLOCKED, "mapped_item_inactive", {"skus": unusable})
+            return
+
+        # One movement per PRODUCT: pack sizes of a product share one stock.
+        plan: dict[str, dict[str, Any]] = {}
+        for line in allocation:
+            for rule in rules[line.sku]:
+                item = rule_items[rule.ims_item_id]
+                entry = plan.setdefault(
+                    group_key(item),
+                    {"item": item, "quantity": 0, "unit": rule.count_unit, "breakdown": []},
+                )
+                if entry["unit"].casefold() != rule.count_unit.casefold():
+                    self._set(
+                        state,
+                        STOCK_BLOCKED,
+                        "conflicting_count_units",
+                        {"product": display_name(item)},
+                    )
+                    return
+                units = line.quantity * rule.units_per_sale
+                entry["quantity"] += units
+                entry["breakdown"].append(
+                    {
+                        "sku": line.sku,
+                        "order_item_id": str(line.order_item_id),
+                        "sold_quantity": line.quantity,
+                        "units_per_sale": rule.units_per_sale,
+                        "units": units,
+                        "rule_id": str(rule.id),
+                    }
+                )
+
+        warehouse, basis = await supplying_warehouse(self.session, state)
+        if warehouse is None:
+            self._set(
+                state,
+                STOCK_BLOCKED,
+                "warehouse_402_unavailable"
+                if basis == "default_402"
+                else "source_warehouse_unavailable",
+            )
+            return
+        for entry in plan.values():
+            entry["members"] = await self.ims._product_items(entry["item"])  # noqa: SLF001
+        # All balance rows are locked in one call, in one fixed order.
+        locked = await self.ims._lock_balances(  # noqa: SLF001
+            (warehouse.id, m.id) for entry in plan.values() for m in entry["members"]
+        )
+        short = []
+        for entry in plan.values():
+            available = sum(int(locked[(warehouse.id, m.id)].quantity) for m in entry["members"])
+            if available < entry["quantity"]:
+                short.append(
+                    {
+                        "product": display_name(entry["item"]),
+                        "available": available,
+                        "required": entry["quantity"],
+                    }
+                )
+        if short:
+            self._set(state, STOCK_BLOCKED, "insufficient_stock", {"products": short})
+            return
+
+        now = datetime.now(UTC)
+        reference = new_reference("SHP")
+        for key, entry in sorted(plan.items()):
+            movement = ImsShipmentMovement(
+                id=uuid.uuid4(),
+                idempotency_key=f"{shipment.id}:{warehouse.id}:{key}:{KIND_DEDUCTION}",
+                movement_kind=KIND_DEDUCTION,
+                shipment_id=shipment.id,
+                order_id=shipment.order_id,
+                awb=shipment.awb,
+                warehouse_id=warehouse.id,
+                product_key=key,
+                ims_item_id=entry["item"].id,
+                quantity=entry["quantity"],
+                count_unit=entry["unit"],
+                sku_breakdown=entry["breakdown"],
+                trigger_event_id=ofd.event.id,
+                courier_event_at=ofd.event.event_timestamp,
+                actor_user_id=self.actor.id if self.actor else None,
+            )
+            self.session.add(movement)
+            await self.session.flush()  # the unique key rejects a second deduction here
+            for item, amount in self.ims._draw(  # noqa: SLF001
+                locked, warehouse.id, entry["members"], entry["quantity"]
+            ):
+                self.ims._move(  # noqa: SLF001
+                    locked[(warehouse.id, item.id)],
+                    -amount,
+                    "shipment_out",
+                    item=item,
+                    reference_no=reference,
+                    occurred_at=now,
+                    notes=self._note("Out for Delivery", shipment),
+                    shipment_movement_id=movement.id,
+                )
+        state.deducted_at = now
+        self._set(state, STOCK_AWAITING_RETURN if already_returned else STOCK_DEDUCTED)
+        await self.audit.record(
+            user=self.actor,
+            action="ims.shipment_stock_deducted",
+            entity_type="shipment",
+            entity_id=str(shipment.id),
+            new_value={
+                "reference_no": reference,
+                "awb": shipment.awb,
+                "order_id": str(shipment.order_id),
+                "warehouse_id": str(warehouse.id),
+                "warehouse_basis": basis,
+                "products": [
+                    {"product": key, "units": e["quantity"], "unit": e["unit"]}
+                    for key, e in sorted(plan.items())
+                ],
+            },
+        )
+
+    @staticmethod
+    def _note(event: str, shipment: Shipment) -> str:
+        return f"{event} · AWB {shipment.awb or 'n/a'} · shipment {shipment.id}"
+
+    # ----------------------------------------------------- staff: contents
+    async def confirm_contents(
+        self,
+        shipment_id: uuid.UUID,
+        lines: list[dict[str, Any]],
+        *,
+        warehouse_id: uuid.UUID | None = None,
+    ) -> dict[str, Any]:
+        """Staff state what is physically in this AWB. Never changes stock by
+        itself; `reconcile` deducts afterwards if every other rule is met."""
+        if self.actor is None:
+            raise ValidationError("A signed-in user must confirm parcel contents.")
+        try:
+            shipment = await self._shipment(shipment_id)
+            events = await self._events(shipment_id)
+            if not self._is_courier_shipment(shipment, events):
+                raise ValidationError("Only Shiprocket and NimbusPost shipments are handled here.")
+            state = await self._lock(shipment)
+            # A returned NimbusPost parcel can still be described after manual
+            # handling: that is needed to receive it, and moves no stock.
+            if state.manual_handled_at is not None and not (
+                is_nimbuspost_shipment(shipment, events)
+                and rto_delivered_event(shipment, events) is not None
+            ):
+                raise ConflictError("This shipment was marked as handled manually.")
+            if any(
+                m.movement_kind == KIND_DEDUCTION for m in await self._movements(shipment_id)
+            ):
+                raise ConflictError(
+                    "Stock has already been deducted for this shipment, so its contents "
+                    "can no longer be changed."
+                )
+            if state.return_confirmed_at is not None:
+                raise ConflictError(
+                    "This parcel's return has already been received, so its contents can "
+                    "no longer be changed."
+                )
+            if warehouse_id is not None and await ims_warehouse(self.session, warehouse_id) is None:
+                raise ValidationError("Choose an active IMS warehouse that supplied this parcel.")
+            items = {i.id: i for i in await self._items_of_order(shipment.order_id)}
+            if not lines:
+                raise ValidationError("Enter the quantity of at least one item in this parcel.")
+            ids = [line["order_item_id"] for line in lines]
+            if len(set(ids)) != len(ids):
+                raise ValidationError("Each order line can appear only once.")
+            elsewhere = await self._allocated_elsewhere(shipment.order_id, shipment.id)
+            for line in lines:
+                item = items.get(line["order_item_id"])
+                if item is None:
+                    raise ValidationError("That item does not belong to this shipment's order.")
+                quantity = line["quantity"]
+                if not isinstance(quantity, int) or isinstance(quantity, bool) or quantity <= 0:
+                    raise ValidationError("Quantities must be whole numbers above zero.")
+                if not (item.sku or "").strip():
+                    raise ValidationError(f"{item.product_name} has no SKU.")
+                remaining = item.quantity - elsewhere.get(item.id, 0)
+                if quantity > remaining:
+                    raise ConflictError(
+                        f"{item.sku}: only {max(remaining, 0)} of {item.quantity} ordered "
+                        "are not already confirmed on another AWB of this order."
+                    )
+            previous = await self._allocation(shipment_id)
+            for old in previous:
+                await self.session.delete(old)
+            await self.session.flush()
+            for line in lines:
+                self.session.add(
+                    ImsShipmentAllocationLine(
+                        shipment_id=shipment.id,
+                        order_id=shipment.order_id,
+                        order_item_id=line["order_item_id"],
+                        sku=items[line["order_item_id"]].sku.strip(),
+                        quantity=line["quantity"],
+                    )
+                )
+            state.contents_confirmed_by = self.actor.id
+            state.contents_confirmed_at = datetime.now(UTC)
+            previous_warehouse = state.source_warehouse_id
+            if warehouse_id is not None:
+                state.source_warehouse_id = warehouse_id
+            await self.audit.record(
+                user=self.actor,
+                action="ims.shipment_contents_confirmed",
+                entity_type="shipment",
+                entity_id=str(shipment.id),
+                previous_value={
+                    "lines": [{"sku": a.sku, "quantity": a.quantity} for a in previous],
+                    "source_warehouse_id": str(previous_warehouse) if previous_warehouse else None,
+                },
+                new_value={
+                    "source_warehouse_id": str(state.source_warehouse_id)
+                    if state.source_warehouse_id
+                    else None,
+                    "lines": [
+                        {
+                            "sku": items[line["order_item_id"]].sku,
+                            "quantity": line["quantity"],
+                        }
+                        for line in lines
+                    ]
+                },
+            )
+            await self.session.commit()
+        except IntegrityError as exc:
+            await self.session.rollback()
+            raise ConflictError("The contents were changed at the same time. Reload.") from exc
+        except Exception:
+            await self.session.rollback()
+            raise
+        try:
+            await self.reconcile(shipment_id)
+        except Exception:  # noqa: BLE001 - the contents ARE saved; the sweep retries stock
+            logger.exception("ims_shipment_stock_failed", shipment_id=str(shipment_id))
+        return await self.detail(shipment_id)
+
+    # ------------------------------------------------------ staff: returns
+    async def confirm_return(
+        self,
+        shipment_id: uuid.UUID,
+        lines: list[dict[str, Any]],
+        notes: str | None = None,
+        *,
+        warehouse_id: uuid.UUID | None = None,
+    ) -> dict[str, Any]:
+        """The one final receipt for a returned parcel. Restores only the
+        sellable units, into the warehouse that physically received it (the
+        warehouse that supplied it when none is given), linked to the original
+        deduction. The same stock records the units were drawn from are
+        refilled."""
+        if self.actor is None:
+            raise ValidationError("A signed-in user must confirm a return.")
+        try:
+            shipment = await self._shipment(shipment_id)
+            state = await self._lock(shipment)
+            if state.return_confirmed_at is not None:
+                raise ConflictError("This return has already been confirmed.")
+            returned = rto_delivered_event(shipment, await self._events(shipment_id))
+            if returned is None:
+                raise ConflictError("The courier has not reported RTO Delivered for this shipment.")
+            state.rto_delivered_at = state.rto_delivered_at or returned.event_timestamp
+            deductions = {
+                m.id: m
+                for m in await self._movements(shipment_id)
+                if m.movement_kind == KIND_DEDUCTION
+            }
+            if not deductions:
+                raise ConflictError(
+                    "No stock was deducted for this shipment, so there is nothing to restore."
+                )
+            ids = [line["movement_id"] for line in lines]
+            if len(set(ids)) != len(ids) or set(ids) != set(deductions):
+                raise ValidationError(
+                    "Confirm every deducted product exactly once, entering 0 where "
+                    "nothing was received."
+                )
+            for line in lines:
+                sellable, damaged = line["sellable_quantity"], line["damaged_quantity"]
+                for value in (sellable, damaged):
+                    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                        raise ValidationError("Quantities must be whole numbers, 0 or more.")
+                deducted = deductions[line["movement_id"]].quantity
+                if sellable + damaged > deducted:
+                    raise ConflictError(
+                        f"Sellable plus damaged ({sellable + damaged}) is more than the "
+                        f"{deducted} units deducted."
+                    )
+            if warehouse_id is None:
+                supplied_from = {m.warehouse_id for m in deductions.values()}
+                if len(supplied_from) != 1:
+                    raise ValidationError("Choose the warehouse that received this parcel.")
+                warehouse_id = next(iter(supplied_from))
+            warehouse = await ims_warehouse(self.session, warehouse_id)
+            if warehouse is None:
+                raise ConflictError("The receiving warehouse is missing or inactive.")
+
+            ledger = (
+                await self.session.execute(
+                    select(ImsLedger)
+                    .where(ImsLedger.shipment_movement_id.in_(deductions))
+                    .order_by(ImsLedger.item_id)
+                )
+            ).scalars().all()
+            drawn: dict[uuid.UUID, list[tuple[uuid.UUID, int]]] = defaultdict(list)
+            for row in ledger:
+                drawn[row.shipment_movement_id].append((row.item_id, -row.quantity_delta))
+            item_rows = {
+                i.id: i
+                for i in (
+                    await self.session.execute(
+                        select(ImsItem).where(ImsItem.id.in_({r.item_id for r in ledger}))
+                    )
+                ).scalars()
+            }
+            inactive = [display_name(i) for i in item_rows.values() if not i.is_active]
+            if inactive:
+                raise ConflictError(
+                    f"The stock record for {', '.join(sorted(set(inactive)))} is inactive. "
+                    "Reactivate it, then confirm the return."
+                )
+            locked = await self.ims._lock_balances(  # noqa: SLF001
+                (warehouse.id, item_id) for rows in drawn.values() for item_id, _ in rows
+            )
+
+            now = datetime.now(UTC)
+            reference = new_reference("RTO")
+            summary = []
+            for line in sorted(lines, key=lambda x: deductions[x["movement_id"]].product_key):
+                original = deductions[line["movement_id"]]
+                sellable, damaged = line["sellable_quantity"], line["damaged_quantity"]
+                missing = original.quantity - sellable - damaged
+                self.session.add(
+                    ImsShipmentReturnLine(
+                        shipment_id=shipment.id,
+                        deduction_movement_id=original.id,
+                        sellable_quantity=sellable,
+                        damaged_quantity=damaged,
+                        not_received_quantity=missing,
+                        confirmed_by=self.actor.id,
+                        confirmed_at=now,
+                    )
+                )
+                summary.append(
+                    {
+                        "product": original.product_key,
+                        "sellable": sellable,
+                        "damaged": damaged,
+                        "not_received": missing,
+                    }
+                )
+                if sellable == 0:
+                    continue
+                restoration = ImsShipmentMovement(
+                    id=uuid.uuid4(),
+                    idempotency_key=(
+                        f"{shipment.id}:{warehouse.id}:{original.product_key}:{KIND_RESTORATION}"
+                    ),
+                    movement_kind=KIND_RESTORATION,
+                    shipment_id=shipment.id,
+                    order_id=shipment.order_id,
+                    awb=shipment.awb,
+                    warehouse_id=warehouse.id,
+                    product_key=original.product_key,
+                    ims_item_id=original.ims_item_id,
+                    quantity=sellable,
+                    count_unit=original.count_unit,
+                    sku_breakdown=original.sku_breakdown,
+                    original_movement_id=original.id,
+                    courier_event_at=state.rto_delivered_at,
+                    actor_user_id=self.actor.id,
+                )
+                self.session.add(restoration)
+                await self.session.flush()
+                left = sellable
+                # Refill in the order stock was drawn (`_product_items`): the
+                # mapped record first, then the other pack sizes by rank.
+                for item_id, amount in sorted(
+                    drawn[original.id],
+                    key=lambda d, first=original.ims_item_id: (
+                        d[0] != first,
+                        ims_catalog.pack_rank(item_rows[d[0]].sku),
+                        item_rows[d[0]].name,
+                    ),
+                ):
+                    take = min(amount, left)
+                    if not take:
+                        continue
+                    self.ims._move(  # noqa: SLF001
+                        locked[(warehouse.id, item_id)],
+                        take,
+                        "shipment_return_in",
+                        item=item_rows[item_id],
+                        reference_no=reference,
+                        occurred_at=now,
+                        notes=self._note("Return received", shipment),
+                        shipment_movement_id=restoration.id,
+                    )
+                    left -= take
+                if left:
+                    raise ConflictError(
+                        "The ledger does not account for the deducted quantity; "
+                        "nothing was restored."
+                    )
+            state.return_confirmed_by = self.actor.id
+            state.return_confirmed_at = now
+            state.return_notes = (notes or "").strip() or None
+            state.last_evaluated_at = now
+            self._set(state, STOCK_RETURN_CONFIRMED)
+            await self.audit.record(
+                user=self.actor,
+                action="ims.shipment_return_confirmed",
+                entity_type="shipment",
+                entity_id=str(shipment.id),
+                new_value={
+                    "reference_no": reference,
+                    "awb": shipment.awb,
+                    "receiving_warehouse_id": str(warehouse.id),
+                    "lines": summary,
+                },
+            )
+            await self.session.commit()
+        except IntegrityError as exc:
+            await self.session.rollback()
+            raise ConflictError("This return was already confirmed.") from exc
+        except Exception:
+            await self.session.rollback()
+            raise
+        return await self.detail(shipment_id)
+
+    # ------------------------------------------------ staff: manual handling
+    async def mark_handled_manually(self, shipment_id: uuid.UUID, note: str) -> dict[str, Any]:
+        """For a flagged parcel whose stock staff correct themselves. Final:
+        without it a late scan could deduct the same parcel a second time."""
+        if self.actor is None:
+            raise ValidationError("A signed-in user is required.")
+        note = (note or "").strip()
+        if len(note) < 3:
+            raise ValidationError("Write what was done by hand.")
+        try:
+            shipment = await self._shipment(shipment_id)
+            if not self._is_courier_shipment(shipment, await self._events(shipment_id)):
+                raise ValidationError("Only Shiprocket and NimbusPost shipments are handled here.")
+            state = await self._lock(shipment)
+            if state.manual_handled_at is not None:
+                raise ConflictError("This shipment is already marked as handled manually.")
+            if any(
+                m.movement_kind == KIND_DEDUCTION for m in await self._movements(shipment_id)
+            ):
+                raise ConflictError(
+                    "Stock was already deducted automatically. Use the return receipt, or "
+                    "an IMS stock adjustment for anything else."
+                )
+            if state.return_confirmed_at is not None:
+                raise ConflictError("This parcel's return has already been received.")
+            now = datetime.now(UTC)
+            state.manual_handled_by = self.actor.id
+            state.manual_handled_at = now
+            state.manual_note = note[:2000]
+            state.last_evaluated_at = now
+            self._set(state, STOCK_NOT_ELIGIBLE, "handled_manually")
+            await self.audit.record(
+                user=self.actor,
+                action="ims.shipment_stock_handled_manually",
+                entity_type="shipment",
+                entity_id=str(shipment.id),
+                new_value={"note": note[:2000], "awb": shipment.awb},
+            )
+            await self.session.commit()
+        except Exception:
+            await self.session.rollback()
+            raise
+        return await self.detail(shipment_id)
+
+    # ------------------------------------------------------------- queries
+    async def list_shipments(
+        self, *, view: str = "action", q: str | None = None, page: int = 1, page_size: int = 25
+    ) -> dict[str, Any]:
+        stmt = select(ImsShipmentStock, Order.order_number).outerjoin(
+            Order, Order.id == ImsShipmentStock.order_id
+        )
+        if view == "action":
+            stmt = stmt.where(
+                or_(
+                    ImsShipmentStock.status.in_(ACTION_STATUSES),
+                    (ImsShipmentStock.status == STOCK_AWAITING_TRIGGER)
+                    & ImsShipmentStock.contents_confirmed_at.is_(None),
+                )
+            )
+        elif view != "all":
+            stmt = stmt.where(ImsShipmentStock.status == view)
+        if q and q.strip():
+            like = f"%{q.strip()}%"
+            stmt = stmt.where(
+                or_(ImsShipmentStock.awb.ilike(like), Order.order_number.ilike(like))
+            )
+        total = (
+            await self.session.execute(select(func.count()).select_from(stmt.subquery()))
+        ).scalar_one()
+        rows = (
+            await self.session.execute(
+                stmt.order_by(ImsShipmentStock.updated_at.desc(), ImsShipmentStock.id)
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        ).all()
+        counts = dict(
+            (
+                await self.session.execute(
+                    select(ImsShipmentStock.status, func.count()).group_by(
+                        ImsShipmentStock.status
+                    )
+                )
+            ).all()
+        )
+        return {
+            "items": [self._state_dict(s, number) for s, number in rows],
+            "total_items": total,
+            "page": page,
+            "page_size": page_size,
+            "counts": counts,
+        }
+
+    async def lookup(self, q: str) -> list[dict[str, Any]]:
+        """Courier shipments by AWB or order number, including ones not yet
+        tracked here, so contents can be confirmed before delivery."""
+        needle = q.strip()
+        if len(needle) < 3:
+            raise ValidationError("Enter at least 3 characters of an AWB or order number.")
+        like = f"%{needle}%"
+        rows = (
+            await self.session.execute(
+                select(Shipment, Order.order_number)
+                .join(Order, Order.id == Shipment.order_id)
+                .where(
+                    or_(Shipment.awb.ilike(like), Order.order_number.ilike(like)),
+                    or_(
+                        Shipment.source_system.in_(_COURIER_SOURCE_SYSTEMS),
+                        Shipment.shiprocket_shipment_id.is_not(None),
+                    ),
+                )
+                .order_by(Shipment.created_at.desc())
+                .limit(20)
+            )
+        ).all()
+        return [
+            {
+                "shipment_id": str(s.id),
+                "awb": s.awb,
+                "order_number": number,
+                "courier_status": s.current_status.value,
+            }
+            for s, number in rows
+        ]
+
+    @staticmethod
+    def _state_dict(state: ImsShipmentStock, order_number: str | None) -> dict[str, Any]:
+        return {
+            "shipment_id": str(state.shipment_id),
+            "order_id": str(state.order_id),
+            "order_number": order_number,
+            "awb": state.awb,
+            "status": state.status,
+            "reason_code": state.reason_code,
+            "reason_detail": state.reason_detail,
+            "contents_confirmed_at": _iso(state.contents_confirmed_at),
+            "ofd_at": _iso(state.ofd_at),
+            "deducted_at": _iso(state.deducted_at),
+            "rto_delivered_at": _iso(state.rto_delivered_at),
+            "return_confirmed_at": _iso(state.return_confirmed_at),
+            "return_notes": state.return_notes,
+            "manual_handled_at": _iso(state.manual_handled_at),
+            "manual_note": state.manual_note,
+            "source_warehouse_id": str(state.source_warehouse_id)
+            if state.source_warehouse_id
+            else None,
+        }
+
+    async def detail(self, shipment_id: uuid.UUID) -> dict[str, Any]:
+        shipment = await self._shipment(shipment_id)
+        events = await self._events(shipment_id)
+        if not self._is_courier_shipment(shipment, events):
+            raise ValidationError("Only Shiprocket and NimbusPost shipments are handled here.")
+        state = await self._state(shipment_id)
+        order = (
+            await self.session.execute(select(Order).where(Order.id == shipment.order_id))
+        ).scalar_one()
+        items = await self._items_of_order(shipment.order_id)
+        allocation = {a.order_item_id: a.quantity for a in await self._allocation(shipment_id)}
+        elsewhere = await self._allocated_elsewhere(shipment.order_id, shipment.id)
+        rules = await self._active_rules({i.sku.strip() for i in items})
+        movements = await self._movements(shipment_id)
+        names = {
+            i.id: display_name(i)
+            for i in (
+                await self.session.execute(
+                    select(ImsItem).where(
+                        ImsItem.id.in_(
+                            {m.ims_item_id for m in movements}
+                            | {r.ims_item_id for rs in rules.values() for r in rs}
+                        )
+                    )
+                )
+            ).scalars()
+        }
+        returns = {
+            r.deduction_movement_id: r
+            for r in (
+                await self.session.execute(
+                    select(ImsShipmentReturnLine).where(
+                        ImsShipmentReturnLine.shipment_id == shipment_id
+                    )
+                )
+            ).scalars()
+        }
+        shipment_count = (
+            await self.session.execute(
+                select(func.count()).select_from(Shipment).where(
+                    Shipment.order_id == shipment.order_id,
+                    Shipment.current_status != ShipmentStatus.CANCELLED,
+                )
+            )
+        ).scalar_one()
+        deducted = any(m.movement_kind == KIND_DEDUCTION for m in movements)
+        received = bool(state and state.return_confirmed_at)
+        manual = bool(state and state.manual_handled_at)
+        returned = rto_delivered_event(shipment, events)
+        describable = returned is not None and is_nimbuspost_shipment(shipment, events)
+
+        item_rows = []
+        for item in items:
+            remaining = max(item.quantity - elsewhere.get(item.id, 0), 0)
+            item_rows.append(
+                {
+                    "order_item_id": str(item.id),
+                    "sku": item.sku,
+                    "product_name": item.product_name,
+                    "ordered_quantity": item.quantity,
+                    "confirmed_on_other_awbs": elsewhere.get(item.id, 0),
+                    "remaining_quantity": remaining,
+                    "confirmed_quantity": allocation.get(item.id),
+                    # A starting point for staff on a single-AWB order only. It
+                    # is never used until a person confirms it.
+                    "suggested_quantity": remaining if shipment_count == 1 else None,
+                    "conversions": [
+                        {
+                            "product": names.get(r.ims_item_id),
+                            "units_per_sale": r.units_per_sale,
+                            "count_unit": r.count_unit,
+                        }
+                        for r in rules.get(item.sku.strip(), [])
+                    ],
+                }
+            )
+        base = (
+            self._state_dict(state, order.order_number)
+            if state is not None
+            else {
+                "shipment_id": str(shipment.id),
+                "order_id": str(shipment.order_id),
+                "order_number": order.order_number,
+                "awb": shipment.awb,
+                "status": None,
+                "reason_code": None,
+                "reason_detail": None,
+                "contents_confirmed_at": None,
+                "ofd_at": None,
+                "deducted_at": None,
+                "rto_delivered_at": None,
+                "return_confirmed_at": None,
+                "return_notes": None,
+                "manual_handled_at": None,
+                "manual_note": None,
+                "source_warehouse_id": None,
+            }
+        )
+        source, basis = await supplying_warehouse(self.session, state)
+        return {
+            **base,
+            "source_warehouse": {
+                "id": str(source.id) if source else None,
+                "code": source.code if source else None,
+                "name": source.name if source else None,
+                "basis": basis,
+            },
+            "courier_status": shipment.current_status.value,
+            "active_shipments_for_order": shipment_count,
+            "contents_locked": deducted or received or (manual and not describable),
+            "can_mark_manual": not (deducted or received or manual),
+            "can_confirm_return": bool(
+                deducted and state is not None and not received and returned is not None
+            ),
+            "order_items": item_rows,
+            "movements": [
+                {
+                    "movement_id": str(m.id),
+                    "kind": m.movement_kind,
+                    "product": names.get(m.ims_item_id, m.product_key),
+                    "quantity": m.quantity,
+                    "count_unit": m.count_unit,
+                    "skus": sorted({b["sku"] for b in m.sku_breakdown}),
+                    "created_at": _iso(m.created_at),
+                    "return": (
+                        {
+                            "sellable_quantity": returns[m.id].sellable_quantity,
+                            "damaged_quantity": returns[m.id].damaged_quantity,
+                            "not_received_quantity": returns[m.id].not_received_quantity,
+                        }
+                        if m.id in returns
+                        else None
+                    ),
+                }
+                for m in movements
+            ],
+            "events": [
+                {
+                    "status": e.status,
+                    "source": e.source,
+                    "event_timestamp": _iso(e.event_timestamp),
+                    "counts_for_stock": scan_status(e) in _RELEVANT,
+                    "meaning": (m.value if (m := scan_status(e)) else None),
+                }
+                for e in reversed(events)
+            ],
+        }
+
+    # ------------------------------------------------------- audit history
+    async def movement_history(
+        self,
+        *,
+        shipment_id: uuid.UUID | None = None,
+        q: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> dict[str, Any]:
+        """One row per stock record changed by a shipment, newest first, read
+        from the append-only ledger and its shipment movement.
+
+        Previous/new stock are that warehouse 402 stock record's own balance.
+        A product held under several pack-size records has one row per record
+        that changed."""
+        stmt = (
+            select(ImsLedger, ImsShipmentMovement, ImsItem, Order.order_number, Warehouse.code)
+            .join(ImsShipmentMovement, ImsShipmentMovement.id == ImsLedger.shipment_movement_id)
+            .join(ImsItem, ImsItem.id == ImsLedger.item_id)
+            .join(Warehouse, Warehouse.id == ImsLedger.warehouse_id)
+            .outerjoin(Order, Order.id == ImsShipmentMovement.order_id)
+        )
+        if shipment_id:
+            stmt = stmt.where(ImsShipmentMovement.shipment_id == shipment_id)
+        if q and q.strip():
+            like = f"%{q.strip()}%"
+            stmt = stmt.where(
+                or_(ImsShipmentMovement.awb.ilike(like), Order.order_number.ilike(like))
+            )
+        total = (
+            await self.session.execute(
+                select(func.count()).select_from(stmt.with_only_columns(ImsLedger.id).subquery())
+            )
+        ).scalar_one()
+        rows = (
+            await self.session.execute(
+                stmt.order_by(ImsLedger.occurred_at.desc(), ImsLedger.id)
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        ).all()
+        movements = [r[1] for r in rows]
+        line_ids = {uuid.UUID(b["order_item_id"]) for m in movements for b in m.sku_breakdown}
+        # The OMS product each sold line belongs to, when it is linked.
+        oms_products = dict(
+            (
+                await self.session.execute(
+                    select(OrderItem.id, ProductVariant.product_id)
+                    .join(ProductVariant, ProductVariant.id == OrderItem.product_variant_id)
+                    .where(OrderItem.id.in_(line_ids))
+                )
+            ).all()
+        )
+        triggers = dict(
+            (
+                await self.session.execute(
+                    select(ShipmentEvent.id, ShipmentEvent.source).where(
+                        ShipmentEvent.id.in_(
+                            {m.trigger_event_id for m in movements if m.trigger_event_id}
+                        )
+                    )
+                )
+            ).all()
+        )
+        actors = await self.ims._names(  # noqa: SLF001
+            {row.actor_user_id for row, *_ in rows} - {None}
+        )
+        # A restoration points back at the deduction it returns.
+        originals = {m.original_movement_id for m in movements if m.original_movement_id}
+        original_refs: dict[uuid.UUID, str | None] = {}
+        if originals:
+            original_refs = dict(
+                (
+                    await self.session.execute(
+                        select(ImsLedger.shipment_movement_id, func.min(ImsLedger.reference_no))
+                        .where(ImsLedger.shipment_movement_id.in_(originals))
+                        .group_by(ImsLedger.shipment_movement_id)
+                    )
+                ).all()
+            )
+        return {
+            "items": [
+                {
+                    "ledger_id": str(ledger.id),
+                    "original_movement_id": str(movement.original_movement_id)
+                    if movement.original_movement_id
+                    else None,
+                    "original_reference_no": original_refs.get(movement.original_movement_id),
+                    "movement_id": str(movement.id),
+                    "event_type": ledger.movement_type,
+                    "trigger": triggers.get(movement.trigger_event_id)
+                    if movement.movement_kind == KIND_DEDUCTION
+                    else "staff_return_receipt",
+                    "order_id": str(movement.order_id),
+                    "order_number": order_number,
+                    "shipment_id": str(movement.shipment_id),
+                    "awb": movement.awb,
+                    "product_id": str(item.id),
+                    "product": display_name(item),
+                    "oms_product_ids": sorted(
+                        {
+                            str(oms_products[uuid.UUID(b["order_item_id"])])
+                            for b in movement.sku_breakdown
+                            if uuid.UUID(b["order_item_id"]) in oms_products
+                        }
+                    ),
+                    "skus": sorted({b["sku"] for b in movement.sku_breakdown}),
+                    "warehouse_id": str(ledger.warehouse_id),
+                    "warehouse_code": code,
+                    "quantity": abs(ledger.quantity_delta),
+                    "quantity_change": ledger.quantity_delta,
+                    "count_unit": movement.count_unit,
+                    "previous_stock": ledger.quantity_before,
+                    "new_stock": ledger.quantity_after,
+                    "reference_no": ledger.reference_no,
+                    "actor": actors.get(ledger.actor_user_id),
+                    "courier_event_at": _iso(movement.courier_event_at),
+                    "occurred_at": _iso(ledger.occurred_at),
+                }
+                for ledger, movement, item, order_number, code in rows
+            ],
+            "total_items": total,
+            "page": page,
+            "page_size": page_size,
+        }
+
+    # ----------------------------------------------------------- SKU rules
+    async def list_sku_rules(self) -> list[dict[str, Any]]:
+        """Every SKU the OMS knows (catalogue, confirmed parcels, rules), with
+        its approved conversion or none."""
+        names: dict[str, str] = {}
+        for sku, title in (
+            await self.session.execute(select(ProductVariant.sku, ProductVariant.title))
+        ).all():
+            names[sku.strip()] = title or ""
+        for (sku,) in (
+            await self.session.execute(select(ImsShipmentAllocationLine.sku).distinct())
+        ).all():
+            names.setdefault(sku, "")
+        active = (
+            await self.session.execute(
+                select(ImsSkuUnitRule).where(ImsSkuUnitRule.revoked_at.is_(None))
+            )
+        ).scalars().all()
+        by_sku: dict[str, list[ImsSkuUnitRule]] = defaultdict(list)
+        for rule in active:
+            by_sku[rule.sku].append(rule)
+            names.setdefault(rule.sku, "")
+        items = {
+            i.id: i
+            for i in (
+                await self.session.execute(
+                    select(ImsItem).where(ImsItem.id.in_({r.ims_item_id for r in active}))
+                )
+            ).scalars()
+        }
+        return [
+            {
+                "sku": sku,
+                "variant_title": names[sku] or None,
+                "approved": bool(by_sku.get(sku)),
+                "components": [
+                    {
+                        "ims_item_id": str(r.ims_item_id),
+                        "product": display_name(items[r.ims_item_id]),
+                        "units_per_sale": r.units_per_sale,
+                        "count_unit": r.count_unit,
+                        "approved_at": _iso(r.approved_at),
+                    }
+                    for r in by_sku.get(sku, [])
+                ],
+            }
+            for sku in sorted(names)
+            if sku
+        ]
+
+    async def approve_sku_rule(
+        self, sku: str, components: list[dict[str, Any]], note: str | None = None
+    ) -> None:
+        """Replace a SKU's conversion. Several components describe a kit."""
+        if self.actor is None:
+            raise ValidationError("A signed-in user must approve a conversion.")
+        sku = sku.strip()
+        if not sku:
+            raise ValidationError("A SKU is required.")
+        if not components:
+            raise ValidationError("Add at least one product and its units per sale.")
+        try:
+            ids = [c["ims_item_id"] for c in components]
+            if len(set(ids)) != len(ids):
+                raise ValidationError("A product can appear only once for a SKU.")
+            items = await self.ims._items(ids)  # noqa: SLF001
+            if any(i.kind != KIND_FINISHED for i in items.values()):
+                raise ValidationError("Only finished products can be mapped, not packaging.")
+            if len({group_key(i) for i in items.values()}) != len(items):
+                raise ValidationError(
+                    "Two entries are pack sizes of the same product; add it once."
+                )
+            others = (
+                await self.session.execute(
+                    select(ImsSkuUnitRule, ImsItem)
+                    .join(ImsItem, ImsItem.id == ImsSkuUnitRule.ims_item_id)
+                    .where(ImsSkuUnitRule.revoked_at.is_(None), ImsSkuUnitRule.sku != sku)
+                )
+            ).all()
+            unit_of = {group_key(item): rule.count_unit for rule, item in others}
+            for component in components:
+                units = component["units_per_sale"]
+                unit = (component["count_unit"] or "").strip()
+                if (
+                    not isinstance(units, int)
+                    or isinstance(units, bool)
+                    or not 1 <= units <= MAX_UNITS_PER_SALE
+                ):
+                    raise ValidationError("Units per sale must be a whole number above zero.")
+                if not unit:
+                    raise ValidationError("Name the unit the IMS counts this product in.")
+                item = items[component["ims_item_id"]]
+                existing = unit_of.get(group_key(item))
+                if existing and existing.casefold() != unit.casefold():
+                    raise ConflictError(
+                        f"{display_name(item)} is already counted in '{existing}' for another "
+                        f"SKU. One product has one counting unit."
+                    )
+            previous = await self._revoke(sku)
+            now = datetime.now(UTC)
+            for component in components:
+                self.session.add(
+                    ImsSkuUnitRule(
+                        sku=sku,
+                        ims_item_id=component["ims_item_id"],
+                        count_unit=component["count_unit"].strip(),
+                        units_per_sale=component["units_per_sale"],
+                        note=(note or "").strip() or None,
+                        approved_by=self.actor.id,
+                        approved_at=now,
+                    )
+                )
+            await self.audit.record(
+                user=self.actor,
+                action="ims.sku_unit_rule_approved",
+                entity_type="ims_sku_unit_rule",
+                entity_id=sku,
+                previous_value={"components": previous},
+                new_value={
+                    "components": [
+                        {
+                            "ims_item_id": str(c["ims_item_id"]),
+                            "units_per_sale": c["units_per_sale"],
+                            "count_unit": c["count_unit"].strip(),
+                        }
+                        for c in components
+                    ]
+                },
+            )
+            await self.session.commit()
+        except IntegrityError as exc:
+            await self.session.rollback()
+            raise ConflictError("This SKU was changed at the same time. Reload.") from exc
+        except Exception:
+            await self.session.rollback()
+            raise
+
+    async def _revoke(self, sku: str) -> list[dict[str, Any]]:
+        rows = (
+            await self.session.execute(
+                select(ImsSkuUnitRule)
+                .where(ImsSkuUnitRule.sku == sku, ImsSkuUnitRule.revoked_at.is_(None))
+                .with_for_update()
+            )
+        ).scalars().all()
+        now = datetime.now(UTC)
+        previous = []
+        for row in rows:
+            previous.append(
+                {
+                    "ims_item_id": str(row.ims_item_id),
+                    "units_per_sale": row.units_per_sale,
+                    "count_unit": row.count_unit,
+                }
+            )
+            row.revoked_at = now
+            row.revoked_by = self.actor.id if self.actor else None
+        await self.session.flush()
+        return previous
+
+    async def revoke_sku_rule(self, sku: str) -> None:
+        previous = await self._revoke(sku.strip())
+        if not previous:
+            await self.session.rollback()
+            raise NotFoundError("This SKU has no approved conversion.")
+        await self.audit.record(
+            user=self.actor,
+            action="ims.sku_unit_rule_revoked",
+            entity_type="ims_sku_unit_rule",
+            entity_id=sku.strip(),
+            previous_value={"components": previous},
+        )
+        await self.session.commit()
+
+
+# ------------------------------------------------------------ entry points
+async def run_shipment_stock_hook(session: AsyncSession, shipment_id: uuid.UUID) -> None:
+    """Called by the Shiprocket webhook and tracking-refresh paths AFTER their
+    tracking writes are committed. Runs in its own session and never raises, so
+    it cannot undo or block tracking. A missed run is retried by `sweep`."""
+    if not is_configured():
+        return  # off: no database access at all
+    try:
+        async with AsyncSession(bind=session.bind, expire_on_commit=False) as own:
+            await ShipmentStockService(own).reconcile(shipment_id)
+    except Exception:  # noqa: BLE001 - stock must never break tracking ingestion
+        logger.exception("ims_shipment_stock_failed", shipment_id=str(shipment_id))
+
+
+async def sweep(session_factory: Any, *, limit: int = 500) -> dict[str, Any]:
+    """Retry safety net: interrupted hooks, blocked shipments whose problem has
+    since been fixed, and late events. Each shipment is its own transaction;
+    the least recently evaluated go first, so none is starved."""
+    if not is_configured():
+        return {"skipped": "inactive", "evaluated": 0, "failed": 0}
+    begin = start_at()
+    assert begin is not None
+    async with session_factory() as session:
+        ids = (
+            await session.execute(
+                select(ShipmentEvent.shipment_id)
+                .outerjoin(
+                    ImsShipmentStock,
+                    ImsShipmentStock.shipment_id == ShipmentEvent.shipment_id,
+                )
+                .where(
+                    relevant_event_filter(_RELEVANT),
+                    or_(
+                        ImsShipmentStock.id.is_(None),
+                        ImsShipmentStock.status.not_in(
+                            (STOCK_RETURN_CONFIRMED, STOCK_NOT_ELIGIBLE)
+                        ),
+                    ),
+                )
+                .group_by(
+                    ShipmentEvent.shipment_id,
+                    ImsShipmentStock.id,
+                    ImsShipmentStock.status,
+                    ImsShipmentStock.scan_count,
+                    ImsShipmentStock.last_evaluated_at,
+                )
+                # Never looked at, blocked (the cause may be fixed), or new scans.
+                # Settled shipments are skipped, so they cannot starve the rest.
+                .having(
+                    func.max(ShipmentEvent.created_at) >= begin,
+                    or_(
+                        ImsShipmentStock.id.is_(None),
+                        ImsShipmentStock.status == STOCK_BLOCKED,
+                        func.count(ShipmentEvent.id) != ImsShipmentStock.scan_count,
+                    ),
+                )
+                .order_by(
+                    ImsShipmentStock.last_evaluated_at.asc().nulls_first(),
+                    ShipmentEvent.shipment_id,
+                )
+                .limit(limit)
+            )
+        ).scalars().all()
+    evaluated = failed = 0
+    for shipment_id in ids:
+        try:
+            async with session_factory() as session:
+                await ShipmentStockService(session).reconcile(shipment_id)
+            evaluated += 1
+        except Exception:  # noqa: BLE001 - one shipment must not stop the sweep
+            failed += 1
+            logger.exception("ims_shipment_stock_sweep_failed", shipment_id=str(shipment_id))
+    return {"evaluated": evaluated, "failed": failed}

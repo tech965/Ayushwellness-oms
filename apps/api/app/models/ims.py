@@ -51,6 +51,10 @@ MOVEMENT_TYPES = (
     "adjustment_out",
     "damaged",
     "missing",
+    # Customer shipments (Shiprocket), warehouse 402 only -- see
+    # `app.services.ims_shipment_stock_service`.
+    "shipment_out",
+    "shipment_return_in",
 )
 
 ADJUSTMENT_TYPES = ("increase", "decrease", "damaged", "missing", "count_correction", "other")
@@ -324,6 +328,9 @@ class ImsLedger(Base, UUIDPrimaryKeyMixin):
     )
     adjustment_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("ims_adjustments.id", ondelete="RESTRICT"), nullable=True, index=True
+    )
+    shipment_movement_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("ims_shipment_movements.id", ondelete="RESTRICT"), nullable=True, index=True
     )
     actor_user_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("users.id", ondelete="RESTRICT"), nullable=True

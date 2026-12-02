@@ -96,10 +96,15 @@ class IntegrationService:
         now = datetime.now(UTC)
         was_connected = integration.status == IntegrationStatus.CONNECTED
         if result.connected:
+            # A connection test moves no data, so it never touches the sync
+            # timestamps; its own time is kept separately.
             await self.integrations.update(
                 integration,
                 status=IntegrationStatus.CONNECTED,
-                last_successful_sync_at=now,
+                configuration={
+                    **(integration.configuration or {}),
+                    "last_connection_test_at": now.isoformat(),
+                },
             )
         else:
             # "not configured" (missing credentials) is DISCONNECTED, not

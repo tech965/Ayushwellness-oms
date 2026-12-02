@@ -60,7 +60,12 @@ def _sqlite_friendly(module):
 
 def test_single_alembic_head_and_revision_chain():
     script = ScriptDirectory.from_config(Config(str(API_ROOT / "alembic.ini")))
-    assert script.get_heads() == ["a8c4e6f0b2d9"]  # merge of the RTO and payment chains
+    assert script.get_heads() == ["f1a9c7d3b5e2"]  # one head: NimbusPost return receipts
+    assert script.get_revision("f1a9c7d3b5e2").down_revision == "e8b2d4f6a1c3"
+    assert script.get_revision("e8b2d4f6a1c3").down_revision == "d7a1c3e5f9b2"
+    assert script.get_revision("d7a1c3e5f9b2").down_revision == "c5e9a2f7b4d1"
+    assert script.get_revision("c5e9a2f7b4d1").down_revision == "a8c4e6f0b2d9"
+    # a8c4e6f0b2d9 merges the RTO and payment chains.
     assert set(script.get_revision("a8c4e6f0b2d9").down_revision) == {
         "7f3a9c2e5d81",
         "f2b8d4a6c0e1",
