@@ -13,10 +13,13 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { getApiErrorMessage } from "@/lib/api-client"
 import { istDateKey } from "@/lib/ist-date"
 import { downloadProductReport, useDeliveredProducts, type DeliveredRange, type ReportKind } from "@/services/ims-delivered-products"
 import type { ConvertedSku, DeliveredProductsReport, ExceptionReason, SkuPacks, UnitQuantity } from "@/types/ims-delivered-products"
+
+import { MonthlyCohortReport } from "./cohort"
 
 type Preset = "today" | "this_month" | "last_month"
 
@@ -502,7 +505,7 @@ function Freshness({ data, onReload, loading }: { data: DeliveredProductsReport;
   )
 }
 
-export default function ImsDeliveredProductsPage() {
+function DateRangeReport({ switcher }: { switcher: React.ReactNode }) {
   const [today] = React.useState(() => istDateKey(new Date()))
   const [range, setRange] = React.useState<DeliveredRange>(() => presetRange("this_month", today))
   const [view, setView] = React.useState<ReportKind | null>(null)
@@ -537,6 +540,7 @@ export default function ImsDeliveredProductsPage() {
           </>
         }
       />
+      {switcher}
 
       <div className="bg-card flex flex-wrap items-end gap-3 rounded-md border p-3">
         {PRESETS.map((p) => {
@@ -632,4 +636,41 @@ export default function ImsDeliveredProductsPage() {
       )}
     </div>
   )
+}
+
+type Mode = "range" | "cohort"
+
+/** The report has two views: the date-range report (what was delivered / returned between two
+ * dates) and the monthly order cohort (every order placed in a month and where it stands). */
+export default function ImsDeliveredProductsPage() {
+  // `?view=cohort` opens the cohort view directly. Read from the address bar without an effect;
+  // the server renders the date-range view.
+  const linked = React.useSyncExternalStore(
+    (notify) => {
+      window.addEventListener("popstate", notify)
+      return () => window.removeEventListener("popstate", notify)
+    },
+    () => new URLSearchParams(window.location.search).get("view"),
+    () => null
+  )
+  const [picked, setPicked] = React.useState<Mode | null>(null)
+  const mode: Mode = picked ?? (linked === "cohort" ? "cohort" : "range")
+
+  const choose = (next: Mode) => {
+    setPicked(next)
+    const url = new URL(window.location.href)
+    if (next === "cohort") url.searchParams.set("view", "cohort")
+    else url.searchParams.delete("view")
+    window.history.replaceState(null, "", url)
+  }
+
+  const switcher = (
+    <Tabs value={mode} onValueChange={(v) => choose(v as Mode)}>
+      <TabsList aria-label="Report view">
+        <TabsTrigger value="range">Date range</TabsTrigger>
+        <TabsTrigger value="cohort">Monthly order cohort</TabsTrigger>
+      </TabsList>
+    </Tabs>
+  )
+  return mode === "cohort" ? <MonthlyCohortReport switcher={switcher} /> : <DateRangeReport switcher={switcher} />
 }
