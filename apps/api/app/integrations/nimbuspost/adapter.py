@@ -31,9 +31,16 @@ from app.integrations.base import FetchPage, HealthCheckResult, IntegrationAdapt
 from app.integrations.nimbuspost.client import NimbusPostClient
 from app.integrations.nimbuspost.config import NimbusPostConfig
 from app.integrations.nimbuspost.errors import NimbusPostApiError
+from app.integrations.retry import RetryPolicy
 from app.models.integration import IntegrationCode
 
 logger = get_logger(__name__)
+
+# Short waits: calls run inside a web request (Test Connection) or a time-limited
+# worker task, where the shared default (60s doubling) would not fit.
+_RETRY_POLICY = RetryPolicy(max_retries=3, base_delay_seconds=2.0, max_delay_seconds=20.0)
+# Just under the documented 60 requests per minute per key.
+_MIN_REQUEST_INTERVAL_SECONDS = 1.1
 
 
 class NimbusPostAdapter(IntegrationAdapter):
@@ -54,8 +61,17 @@ class NimbusPostAdapter(IntegrationAdapter):
                 "(missing NIMBUSPOST_API_KEY/NIMBUSPOST_API_SECRET).",
                 details={"error_type": "not_configured"},
             )
-        self._client = NimbusPostClient(config)
+        self._client = NimbusPostClient(
+            config,
+            retry_policy=_RETRY_POLICY,
+            min_interval_seconds=_MIN_REQUEST_INTERVAL_SECONDS,
+        )
         return self._client
+
+    def client(self) -> NimbusPostClient:
+        """The configured API client, for the shipment sync. Raises
+        `IntegrationError` when credentials are missing."""
+        return self._get_client()
 
     async def aclose(self) -> None:
         """Closes and drops the cached client — see `ShiprocketAdapter.

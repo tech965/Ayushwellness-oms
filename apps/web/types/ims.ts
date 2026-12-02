@@ -290,6 +290,19 @@ export interface LedgerRow {
   actor: string | null
   occurred_at: string
   notes: string | null
+  /** Set only on Warehouse 402 shipment movements (shipment_out / shipment_return_in). */
+  shipment?: LedgerShipment | null
+}
+
+export interface LedgerShipment {
+  shipment_id: string
+  order_id: string
+  order_number: string | null
+  awb: string | null
+  direction: "inward" | "outward"
+  courier_status: string
+  courier_event_at: string | null
+  source: string
 }
 
 export interface NamedLocation {
@@ -406,8 +419,13 @@ export interface ReportData {
 
 export interface WarehouseDateTotals {
   opening: number
+  /** Stock entering the business (stock-in, opening, increases). Never a transfer. */
   inward: number
+  /** Stock leaving the business (courier deductions, decreases, damage). Never a transfer. */
   outward: number
+  /** Stock moved between warehouses. Equal and opposite company-wide. */
+  transfer_in: number
+  transfer_out: number
   closing: number
 }
 
@@ -447,6 +465,8 @@ export const MOVEMENT_LABELS: Record<string, string> = {
   adjustment_out: "Adjustment (−)",
   damaged: "Damaged",
   missing: "Missing",
+  shipment_out: "Customer shipment (Out for Delivery)",
+  shipment_return_in: "Customer return received",
 }
 
 export const ADJUSTMENT_TYPES = [

@@ -199,7 +199,7 @@ describe("IntegrationDetailPage — NimbusPost", () => {
     }
   })
 
-  it("shows no Sync card for NimbusPost -- no entity types are registered for it yet", () => {
+  it("offers a recent and a full shipment sync, and never says 'Not connected' under a Connected badge", async () => {
     setUp({
       connected: false,
       status: "disconnected",
@@ -215,11 +215,23 @@ describe("IntegrationDetailPage — NimbusPost", () => {
       mutate: vi.fn(),
       isPending: false,
     } as unknown as ReturnType<typeof useRunHealthCheck>)
+    mockedUseIntegration.mockReturnValue(
+      queryResult({
+        ...NIMBUSPOST_INTEGRATION,
+        status: "connected",
+        enabled: false,
+        configuration: { last_connection_test_at: "2026-12-01T12:31:00Z" },
+      }) as ReturnType<typeof useIntegration>
+    )
 
     renderWithProviders(<IntegrationDetailPage />)
 
-    // ... the Sync card still doesn't render, because `SYNC_ENTITY_TYPES_BY_CODE`
-    // has no "nimbuspost" entry (shipment operations aren't implemented yet).
-    expect(screen.queryByText("Sync")).not.toBeInTheDocument()
+    expect(screen.queryByText("Not connected")).not.toBeInTheDocument()
+    expect(screen.getByText(/^Connection tested /)).toBeInTheDocument()
+    expect(screen.getByText("Never")).toBeInTheDocument()
+    expect(
+      screen.getByRole("button", { name: "Sync Recent Shipments" })
+    ).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Full Sync" })).toBeInTheDocument()
   })
 })

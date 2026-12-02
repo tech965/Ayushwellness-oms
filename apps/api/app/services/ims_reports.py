@@ -32,7 +32,15 @@ _MOVE_LABEL = {
     "adjustment_out": "Adjustment (−)",
     "damaged": "Damaged",
     "missing": "Missing",
+    "shipment_out": "Customer shipment (Out for Delivery)",
+    "shipment_return_in": "Customer return received",
 }
+
+
+def _shipment_cells(s: dict[str, Any] | None) -> list[str]:
+    if not s:
+        return ["", "", "", ""]
+    return [s["order_number"] or "", s["awb"] or "", s["courier_status"], s["source"]]
 
 
 def _unit(item: dict[str, Any]) -> str:
@@ -111,15 +119,17 @@ async def build_report(
             "name": name, "title": "Stock movement report",
             "subtitle": _range(date_from, date_to, wh_label),
             "truncated": res["total_items"] > EXPORT_CAP,
-            "columns": ["Date/time (UTC)", "Type", "Warehouse", "Code", "Item", "Unit",
-                        "Added", "Removed", "Reference", "User", "Notes"],
+            "columns": ["Date/time (UTC)", "Type", "Warehouse", "Code", "Item", "SKU", "Unit",
+                        "Added", "Removed", "Reference", "Order", "AWB", "Courier status",
+                        "Source", "User", "Notes"],
             "rows": [
                 [m["occurred_at"], _MOVE_LABEL.get(m["movement_type"], m["movement_type"]),
                  m["warehouse"]["name"], m["warehouse"]["code"], m["item"]["name"],
-                 _unit(m["item"]),
+                 m["item"].get("sku") or "", _unit(m["item"]),
                  m["quantity_delta"] if m["quantity_delta"] > 0 else 0,
                  -m["quantity_delta"] if m["quantity_delta"] < 0 else 0,
                  m["reference_no"] or "",
+                 *_shipment_cells(m.get("shipment")),
                  m["actor"] or "", m["notes"] or ""]
                 for m in res["items"]
             ],
@@ -137,20 +147,23 @@ async def build_report(
             )
             summary_rows = [
                 [row["warehouse"]["name"], row["warehouse"]["code"], row["opening"],
-                 row["inward"], row["outward"], row["closing"]]
+                 row["inward"], row["transfer_in"], row["outward"], row["transfer_out"],
+                 row["closing"]]
                 for row in summary["warehouses"]
             ]
             summary_rows.append(
                 [
                     "All warehouses", "", summary["all_warehouses"]["opening"],
-                    summary["all_warehouses"]["inward"], summary["all_warehouses"]["outward"],
+                    summary["all_warehouses"]["inward"], summary["all_warehouses"]["transfer_in"],
+                    summary["all_warehouses"]["outward"], summary["all_warehouses"]["transfer_out"],
                     summary["all_warehouses"]["closing"],
                 ]
             )
             report["extra_sheet"] = {
                 "title": "Summary",
                 "subtitle": f"Warehouse summary · {_range(date_from, date_to, wh_label)}",
-                "columns": ["Warehouse", "Code", "Opening", "Inward", "Outward", "Closing"],
+                "columns": ["Warehouse", "Code", "Opening", "Inward", "Transfer in", "Outward",
+                            "Transfer out", "Closing"],
                 "rows": summary_rows,
             }
             report["title"] = "Inventory history report"

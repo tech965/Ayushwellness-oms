@@ -2,13 +2,14 @@
 -- Run with:  psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -f apps/api/scripts/cod_summary_schema_diagnostic.sql
 -- Generated from the ORM metadata at commit e7acdc7 (columns of the tables the COD
 -- summary reads, plus the indexes declared on the remittance tables). Regenerate it
--- if those models change. Expected head: a8c4e6f0b2d9.
+-- if those models change. Expected head: f1a9c7d3b5e2. The revisions after
+-- a8c4e6f0b2d9 add IMS and reporting objects only, so the COD tables checked below are unchanged.
 -- (Never paste or print the connection string.)  Safe to run as a read-only DB role.
 BEGIN TRANSACTION READ ONLY;
 
--- 1. Alembic revision(s).  Expected: exactly one row, a8c4e6f0b2d9
+-- 1. Alembic revision(s).  Expected: exactly one row, f1a9c7d3b5e2
 SELECT '1_alembic_revision' AS check, version_num,
-       (version_num = 'a8c4e6f0b2d9') AS is_expected_head
+       (version_num = 'f1a9c7d3b5e2') AS is_expected_head
 FROM alembic_version;
 
 -- 2. Required tables.  Expected: zero rows (nothing missing)

@@ -104,7 +104,10 @@ describe("Stock Delivered page", () => {
   it("warns when Shiprocket tracking sync is failing", () => {
     state.sourceStatus = "error"
     renderWithProviders(<StockDeliveredPage />)
-    expect(screen.getByRole("alert")).toHaveTextContent("Shiprocket tracking sync reported an error: token expired")
+    const alert = screen.getByRole("alert")
+    expect(alert).toHaveTextContent("The latest Shiprocket sync or connection check failed")
+    expect(alert).toHaveTextContent("Last recorded error: token expired.")
+    expect(alert).not.toHaveTextContent("..")
   })
 
   const unavailableCases: [string | null, string][] = [

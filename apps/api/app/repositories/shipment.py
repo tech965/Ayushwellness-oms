@@ -191,7 +191,10 @@ class ShipmentEventRepository(AppendOnlyRepository[ShipmentEvent]):
         external_event_id: str | None,
         status: str,
         event_timestamp: datetime,
+        ignore_source: str | None = None,
     ) -> ShipmentEvent | None:
+        """The stored row this event repeats, if any. Rows from
+        `ignore_source` do not count as the same event."""
         if external_event_id:
             stmt = select(ShipmentEvent).where(
                 ShipmentEvent.shipment_id == shipment_id,
@@ -203,5 +206,11 @@ class ShipmentEventRepository(AppendOnlyRepository[ShipmentEvent]):
                 ShipmentEvent.status == status,
                 ShipmentEvent.event_timestamp == event_timestamp,
             )
-        result = await self.session.execute(stmt)
-        return result.scalar_one_or_none()
+        if ignore_source is not None:
+            stmt = stmt.where(ShipmentEvent.source != ignore_source)
+        # One scan can be stored once by each NimbusPost path, so more than one
+        # row may match.
+        result = await self.session.execute(
+            stmt.order_by(ShipmentEvent.created_at, ShipmentEvent.id).limit(1)
+        )
+        return result.scalars().first()

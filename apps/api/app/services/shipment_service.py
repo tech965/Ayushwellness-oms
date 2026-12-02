@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.exceptions import NotFoundError, ValidationError
 from app.core.timezone import ist_day_bounds
+from app.integrations.nimbuspost.normalizer import NIMBUSPOST_SYNC_SOURCE
 from app.models.auth import User
 from app.models.enums import ShipmentStatus
 from app.models.order import Order
@@ -320,13 +321,26 @@ class ShipmentService:
         """
         shipment = await self.get_shipment(shipment_id)
 
+        nimbuspost = source.startswith("nimbuspost")
+        if nimbuspost:
+            # One writer at a time per shipment (webhook deliveries and the
+            # shipment sync), so "check, then insert" cannot race.
+            await self.session.execute(
+                select(Shipment.id).where(Shipment.id == shipment_id).with_for_update()
+            )
         duplicate = await self.shipment_events.find_duplicate(
             shipment_id=shipment_id,
             external_event_id=external_event_id,
             status=status,
             event_timestamp=event_timestamp,
+            # A webhook is stored even when the sync already holds the same
+            # scan: only webhook evidence counts for stock. Stock itself is
+            # protected by its own once-only keys.
+            ignore_source=NIMBUSPOST_SYNC_SOURCE if source == "nimbuspost_webhook" else None,
         )
         if duplicate is not None:
+            if nimbuspost:
+                await self.session.commit()  # release the shipment lock
             return duplicate, False
 
         event = await self.shipment_events.create(

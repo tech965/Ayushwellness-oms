@@ -172,3 +172,28 @@
     @apply font-sans;
   }
 }
+
+/* IMS analytics chart colours. Series order (inward, outward, closing,
+   opening) validated for colour-vision deficiency in both modes; status
+   colours are reserved and always paired with an icon and a label. */
+:root {
+  --viz-inward: #257de0;
+  --viz-outward: #f47230;
+  --viz-closing: #00b894;
+  --viz-opening: #6a4ce2;
+  --viz-magnitude: #257de0;
+  --viz-magnitude-muted: #9dc8f7;
+  --viz-good: #0aac23;
+  --viz-warning: #fbb315;
+  --viz-critical: #dc3c3d;
+  --viz-grid: #e7e7e7;
+}
+.dark {
+  --viz-inward: #338ced;
+  --viz-outward: #e76624;
+  --viz-closing: #00a888;
+  --viz-opening: #9887ef;
+  --viz-magnitude: #338ced;
+  --viz-magnitude-muted: #1757ac;
+  --viz-grid: #2a3348;
+}

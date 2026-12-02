@@ -31,6 +31,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import get_logger
@@ -44,10 +45,12 @@ from app.integrations.shiprocket.sync import apply_tracking_event
 from app.models.enums import ShipmentStatus
 from app.models.mixins import SourceSystem
 from app.models.order import Order
+from app.models.rto import RTO
 from app.models.shipment import Shipment
 from app.repositories.order import OrderRepository
 from app.repositories.rto import RTORepository
 from app.repositories.shipment import ShipmentRepository
+from app.services.ims_shipment_stock_service import run_shipment_stock_hook
 from app.services.inventory_service import InventoryService
 from app.services.rto_service import RTOService
 from app.services.shipment_service import ShipmentService
@@ -55,6 +58,7 @@ from app.services.shipment_service import ShipmentService
 logger = get_logger(__name__)
 
 _SOURCE = "nimbuspost_webhook"
+RETURN_AWB_MATCH = "rto_awb"
 
 
 class NimbusPostWebhookMatchResult:
@@ -122,8 +126,12 @@ class NimbusPostWebhookService:
             source_system=SourceSystem.NIMBUSPOST,
         )
 
-        await self._apply_identifier_updates(shipment, ids)
+        if match_strategy != RETURN_AWB_MATCH:
+            await self._apply_identifier_updates(shipment, ids)
         await self._record_rto_awb(shipment, payload)
+        # Warehouse 402 stock (no-op unless activated). Runs after tracking is
+        # saved, in its own transaction, and never raises.
+        await run_shipment_stock_hook(self.session, shipment.id)
 
         return NimbusPostWebhookMatchResult(
             matched=True, match_strategy=match_strategy, shipment_id=shipment.id
@@ -142,7 +150,7 @@ class NimbusPostWebhookService:
         guessed, never a second, parallel RTO lookup path.
         """
         rto_awb = (payload.get("rto_awb") or "").strip()
-        if not rto_awb or not shipment.awb:
+        if not rto_awb or not shipment.awb or rto_awb == shipment.awb:
             return
         rto = await self.rtos.get_by_source_external_id(
             source_system=SourceSystem.NIMBUSPOST, external_id=shipment.awb
@@ -168,7 +176,7 @@ class NimbusPostWebhookService:
             )
 
         kind = order_updated_kind(payload.get("status") or "")
-        if kind == "awb_update":
+        if kind == "awb_update" and match_strategy != RETURN_AWB_MATCH:
             await self._apply_identifier_updates(shipment, ids)
         elif kind == "cancelled":
             normalized = {
@@ -192,6 +200,7 @@ class NimbusPostWebhookService:
                 source=_SOURCE,
                 source_system=SourceSystem.NIMBUSPOST,
             )
+            await run_shipment_stock_hook(self.session, shipment.id)
         else:
             # "not_handled": shipped/in transit/out for delivery/
             # delivered/rto * -- tracking.updated already owns these
@@ -249,6 +258,12 @@ class NimbusPostWebhookService:
             shipment = await self.shipments.get_by_awb(ids["awb"])
             if shipment is not None:
                 return shipment, "awb"
+            # A return leg can arrive under its own AWB. It is matched only
+            # through a return AWB already recorded for that shipment's
+            # NimbusPost RTO -- never guessed.
+            shipment = await self._find_by_return_awb(ids["awb"])
+            if shipment is not None:
+                return shipment, RETURN_AWB_MATCH
 
         if ids["nimbuspost_order_id"]:
             shipment = await self.shipments.get_by_source_external_id(
@@ -283,6 +298,20 @@ class NimbusPostWebhookService:
             awb=ids["awb"],
         )
         return shipment, "order_number_created_shipment"
+
+    async def _find_by_return_awb(self, awb: str) -> Shipment | None:
+        rtos = (
+            await self.session.execute(
+                select(RTO).where(
+                    RTO.source_system == SourceSystem.NIMBUSPOST,
+                    RTO.rto_metadata["rto_awb"].as_string() == awb,
+                )
+            )
+        ).scalars().all()
+        shipment_ids = {r.shipment_id for r in rtos}
+        if len(shipment_ids) != 1:
+            return None  # none, or ambiguous: never guess
+        return await self.shipments.get_by_id(shipment_ids.pop())
 
     async def _apply_identifier_updates(
         self, shipment: Shipment, ids: dict[str, str | None]

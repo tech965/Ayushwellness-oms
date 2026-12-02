@@ -26,7 +26,10 @@ import {
 } from "@/services/integrations"
 import type { SyncJob, SyncType, WebhookEvent } from "@/types/integration"
 
-const SYNC_ENTITY_TYPES_BY_CODE: Record<string, { label: string; value: string }[]> = {
+const SYNC_ENTITY_TYPES_BY_CODE: Record<
+  string,
+  { label: string; value: string; syncType?: SyncType }[]
+> = {
   shopify: [
     { label: "Sync Customers", value: "customers" },
     { label: "Sync Products", value: "products" },
@@ -46,6 +49,11 @@ const SYNC_ENTITY_TYPES_BY_CODE: Record<string, { label: string; value: string }
     { label: "Sync Shipments", value: "shipments" },
     { label: "Sync Tracking", value: "tracking" },
     { label: "Sync NDR", value: "ndr" },
+  ],
+  // Reads shipments and tracking from NimbusPost; never books or cancels.
+  // "Full Sync" reads all history, this button only recently created orders.
+  nimbuspost: [
+    { label: "Sync Recent Shipments", value: "shipments", syncType: "incremental" },
   ],
 }
 
@@ -79,11 +87,14 @@ export default function IntegrationDetailPage() {
       header: "Status",
       cell: (j) => <StatusBadge domain="sync_job" status={j.status} />,
     },
+    { id: "fetched", header: "Fetched", cell: (j) => j.records_received },
     {
       id: "records",
       header: "Created / Updated / Failed",
       cell: (j) => `${j.records_created} / ${j.records_updated} / ${j.records_failed}`,
     },
+    { id: "skipped", header: "Skipped", cell: (j) => j.records_skipped },
+    { id: "details", header: "Details", cell: (j) => syncDetails(j) },
     { id: "errors", header: "Errors", cell: (j) => j.error_count },
     {
       id: "started",
@@ -155,7 +166,7 @@ export default function IntegrationDetailPage() {
               <CardHeader className="flex flex-row items-center gap-2">
                 <StatusBadge domain="integration" status={integration.status} />
                 <CardTitle className="text-muted-foreground text-sm font-normal">
-                  {integration.enabled ? "Enabled" : "Not connected"}
+                  {connectionTestLabel(integration.configuration)}
                 </CardTitle>
               </CardHeader>
               <CardContent className="grid grid-cols-2 gap-4 sm:grid-cols-4">
@@ -316,7 +327,7 @@ export function SyncActions({ integrationId, code }: { integrationId: string; co
             variant="outline"
             size="sm"
             disabled={pendingEntity !== null}
-            onClick={() => trigger(entity.value)}
+            onClick={() => trigger(entity.value, entity.syncType)}
           >
             {pendingEntity === entity.value ? "Queuing..." : entity.label}
           </Button>
@@ -332,6 +343,28 @@ export function SyncActions({ integrationId, code }: { integrationId: string; co
       </CardContent>
     </Card>
   )
+}
+
+/** When the connection was last tested. The status badge alone says whether
+ * the integration is connected. */
+function connectionTestLabel(configuration: Record<string, unknown> | null) {
+  const tested = configuration?.last_connection_test_at
+  return typeof tested === "string"
+    ? `Connection tested ${formatDateTime(tested)}`
+    : null
+}
+
+/** Matched count and unfinished pages, for syncs that record them. */
+function syncDetails(job: SyncJob) {
+  const details = job.job_metadata?.nimbuspost as
+    { matched?: number; events_added?: number; more_pages?: boolean } | undefined
+  if (!details) return "—"
+  const parts = [
+    `${details.matched ?? 0} matched`,
+    `${details.events_added ?? 0} scans added`,
+  ]
+  if (details.more_pages) parts.push("more pages remain: run again")
+  return parts.join(", ")
 }
 
 function Stat({ label, value, span }: { label: string; value: string; span?: boolean }) {

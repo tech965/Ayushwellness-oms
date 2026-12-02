@@ -58,6 +58,8 @@ STALE_SYNC_JOB_THRESHOLD = timedelta(minutes=20)
 _SCHEDULED_SYNC_ENTITIES: dict[str, list[str]] = {
     IntegrationCode.SHOPIFY: ["orders", "customers", "products", "abandoned_checkouts"],
     IntegrationCode.SHIPROCKET: ["shipments", "ndr"],
+    # Only when NIMBUSPOST_SYNC_ENABLED is on (checked below).
+    IntegrationCode.NIMBUSPOST: ["shipments"],
 }
 
 
@@ -139,6 +141,13 @@ async def _run_scheduled_sync() -> list[tuple[str, str]]:
                 IntegrationCode.SHOPIFY,
                 IntegrationCode.SHIPROCKET,
                 IntegrationCode.CASHFREE,
+                IntegrationCode.NIMBUSPOST,
+            ):
+                continue
+            if integration.code == IntegrationCode.NIMBUSPOST and not (
+                settings.NIMBUSPOST_SYNC_ENABLED
+                and settings.NIMBUSPOST_API_KEY
+                and settings.NIMBUSPOST_API_SECRET
             ):
                 continue
             for entity_type in entity_types:

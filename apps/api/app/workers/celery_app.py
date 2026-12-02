@@ -84,6 +84,7 @@ celery_app = Celery(
         "app.tasks.cashfree_gateway_sync",
         "app.tasks.shiprocket_wallet_sync",
         "app.tasks.whatsapp_tasks",
+        "app.tasks.ims_shipment_stock",
         # Provider-specific task modules are added here as needed, e.g.:
         # "app.tasks.delay_detection",
     ],
@@ -235,6 +236,12 @@ celery_app.conf.update(
         "sync-cashfree-settlements": {
             "task": "cashfree.sync_settlements",
             "schedule": float(max(settings.CASHFREE_SYNC_INTERVAL_MINUTES, 5) * 60),
+        },
+        # Retry safety net for warehouse 402 shipment stock. Does nothing (no
+        # database access) unless the automation is activated.
+        "reconcile-ims-shipment-stock": {
+            "task": "ims.reconcile_shipment_stock",
+            "schedule": 600.0,
         },
         "reap-stale-sync-jobs": {
             "task": "sync.reap_stale",

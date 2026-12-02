@@ -229,9 +229,10 @@ export default function StockDeliveredPage() {
 
       {source && source.status === "error" && (
         <p role="alert" className="rounded-md border border-amber-500/50 bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
-          Shiprocket tracking sync reported an error{source.last_failure_at ? ` at ${formatDateTime(source.last_failure_at)}` : ""}
-          {source.last_failure_message ? `: ${source.last_failure_message}` : ""}. Statuses below may be out of date
-          {source.last_successful_sync_at ? ` (last successful sync ${formatDateTime(source.last_successful_sync_at)})` : ""}.
+          The latest Shiprocket sync or connection check failed
+          {source.last_failure_at ? ` at ${formatDateTime(source.last_failure_at)}` : ""}. Statuses below may be out of date
+          {source.last_successful_sync_at ? ` (last success ${formatDateTime(source.last_successful_sync_at)})` : ""}.
+          {source.last_failure_message ? ` Last recorded error: ${source.last_failure_message.replace(/\.+$/, "")}.` : ""}
         </p>
       )}
 

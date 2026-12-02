@@ -32,7 +32,7 @@ import { cn } from "@/lib/utils"
 
 export { fmt, parseQty }
 import { resolveFinishedItem, useCatalogVariantSearch, useItemDetail, useItemSearch, useWarehouses } from "@/services/ims"
-import type { CatalogVariantHit, ImsItem, StockStatus } from "@/types/ims"
+import type { CatalogVariantHit, ImsItem, LedgerShipment, StockStatus } from "@/types/ims"
 
 export function useDebounced<T>(value: T, ms = 300): T {
   const [v, setV] = React.useState(value)
@@ -76,6 +76,20 @@ export function WarehouseBadge({ code, name }: { code: string | null; name?: str
       </span>
       {name && <span className="text-muted-foreground">{name}</span>}
     </span>
+  )
+}
+
+/** Order, AWB, courier status and source of a Warehouse 402 shipment movement. */
+export function LedgerShipmentCell({ shipment }: { shipment: LedgerShipment | null | undefined }) {
+  if (!shipment) return <span className="text-muted-foreground">—</span>
+  return (
+    <div className="space-y-0.5 text-xs" aria-label="Shipment details">
+      <div className="text-sm">Order {shipment.order_number ?? "—"}</div>
+      <div className="font-mono">AWB {shipment.awb ?? "—"}</div>
+      <div className="text-muted-foreground">
+        {shipment.courier_status} · Source: {shipment.source}
+      </div>
+    </div>
   )
 }
 

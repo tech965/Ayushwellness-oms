@@ -1,7 +1,33 @@
 /// <reference types="vitest/globals" />
 
+import { render, screen } from "@testing-library/react"
+
+import { LedgerShipmentCell } from "@/components/ims/common"
 import { fmt, parseQty } from "@/lib/ims-utils"
 import { imsNav } from "@/lib/ims-nav"
+
+describe("LedgerShipmentCell", () => {
+  it("shows order, AWB, courier status and source for a shipment movement", () => {
+    render(
+      <LedgerShipmentCell
+        shipment={{
+          shipment_id: "s1", order_id: "o1", order_number: "#1001", awb: "SR123", direction: "outward",
+          courier_status: "Out for Delivery", courier_event_at: null, source: "Shiprocket",
+        }}
+      />,
+    )
+    const cell = screen.getByLabelText("Shipment details")
+    expect(cell).toHaveTextContent("Order #1001")
+    expect(cell).toHaveTextContent("AWB SR123")
+    expect(cell).toHaveTextContent("Out for Delivery · Source: Shiprocket")
+  })
+
+  it("shows a dash for ordinary stock movements", () => {
+    render(<LedgerShipmentCell shipment={null} />)
+    expect(screen.queryByLabelText("Shipment details")).toBeNull()
+    expect(screen.getByText("—")).toBeInTheDocument()
+  })
+})
 
 describe("IMS helpers", () => {
   it("accepts only positive whole-number quantities", () => {
@@ -25,7 +51,7 @@ describe("IMS helpers", () => {
       "/ims/warehouses",
       "/ims/stock",
       "/ims/transfers",
-      "/ims/delivered",
+      "/ims/delivery-report",
       "/ims/history",
     ])
   })
