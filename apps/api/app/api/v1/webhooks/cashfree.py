@@ -60,10 +60,18 @@ from app.models.integration import IntegrationCode
 from app.repositories.integration import IntegrationRepository
 from app.services.cashfree_gateway_sync_service import CashfreeGatewaySyncService
 from app.services.cashfree_payment_service import CashfreePaymentService
+from app.services.cashfree_webhook_diagnostics import register_cashfree_diagnostic_handlers
 from app.services.webhook_service import WebhookService
 
 router = APIRouter()
 logger = get_logger(__name__)
+
+# TEMPORARY -- see app.services.cashfree_webhook_diagnostics for scope and
+# removal condition. Registers a presence-only diagnostic handler for the
+# three recognized Cashfree payment webhook types; does not change this
+# endpoint's own signature verification, deduplication, or acknowledgement
+# behavior below.
+register_cashfree_diagnostic_handlers()
 
 
 @router.post("/payment", status_code=200)
