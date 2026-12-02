@@ -321,7 +321,9 @@ class ShipmentService:
         """
         shipment = await self.get_shipment(shipment_id)
 
-        nimbuspost = source.startswith("nimbuspost")
+        # Delhivery's webhook and poll share one event key, so the lock is what
+        # makes "check, then insert" safe between them.
+        nimbuspost = source.startswith(("nimbuspost", "delhivery"))
         if nimbuspost:
             # One writer at a time per shipment (webhook deliveries and the
             # shipment sync), so "check, then insert" cannot race.

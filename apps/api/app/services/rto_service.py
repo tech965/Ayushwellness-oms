@@ -160,10 +160,17 @@ class RTOService:
             rto.source_system,
             shipment.source_system if shipment else None,
         )
+        # Delhivery tracking never records a dispatch, so the same rule applies.
+        delhivery = SourceSystem.DELHIVERY in (
+            rto.source_system,
+            shipment.source_system if shipment else None,
+        )
+        nimbuspost = nimbuspost or delhivery
         if nimbuspost and not await inventory.has_dispatch(rto.order_id):
+            courier_label = "Delhivery" if delhivery else "NimbusPost"
             raise ConflictError(
                 "No OMS dispatch was ever recorded for this order, so there is nothing to "
-                "restock. Record the physical receipt of this NimbusPost return in IMS "
+                f"restock. Record the physical receipt of this {courier_label} return in IMS "
                 "Shipment Stock instead.",
                 details={"error_type": "rto_without_dispatch"},
             )
