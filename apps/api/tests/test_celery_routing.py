@@ -67,6 +67,14 @@ def test_celery_app_registers_the_router_and_default_queue() -> None:
     assert route_task in tuple(celery_app.conf.task_routes)
 
 
+def test_worker_recycles_child_processes_to_bound_memory_growth() -> None:
+    # Production OOM fix: each child is replaced after 50 tasks so gradual
+    # per-process memory growth never accumulates for the worker's entire
+    # lifetime. Paired with render.yaml's concurrency=2 (not asserted here
+    # — that's a deployment Start Command, not part of this app object).
+    assert celery_app.conf.worker_max_tasks_per_child == 50
+
+
 def test_sync_tasks_carry_a_hard_time_limit_so_a_hung_crawl_frees_its_worker() -> None:
     # App budget is 8 min; these are the hard kill for a genuinely stuck
     # task (scoped to the crawl tasks, not global, so long non-sync tasks

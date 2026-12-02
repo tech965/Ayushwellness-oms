@@ -161,6 +161,13 @@ celery_app.conf.update(
     enable_utc=True,
     task_acks_late=True,
     worker_prefetch_multiplier=1,
+    # Recycle each forked child after 50 tasks so gradual per-process memory
+    # growth (SQLAlchemy/httpx connection state, etc.) is reclaimed by a
+    # fresh process rather than accumulating for the worker's entire
+    # lifetime — found during a production OOM investigation (the worker's
+    # 512MB container was being exceeded; see render.yaml's concurrency
+    # comment for the matching change on the other side of this).
+    worker_max_tasks_per_child=50,
     task_default_retry_delay=60,
     task_default_max_retries=5,
     # Queue routing (see DEFAULT_QUEUE / SHIPROCKET_QUEUE above): isolates
