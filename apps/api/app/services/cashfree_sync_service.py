@@ -36,7 +36,7 @@ contract is confirmed.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, time, timedelta, timezone
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -68,6 +68,31 @@ logger = get_logger(__name__)
 # too large to finish in one call. Mirrors the bounded-crawl convention
 # every other pull-sync in this codebase already uses.
 _MAX_PAGES_PER_SYNC = 50
+
+# Cashfree settles against India's banking calendar, so a "settlement day"
+# window the business means is an IST calendar day, not a UTC one -- IST is a
+# fixed UTC+5:30 offset with no DST, so this never drifts across the year.
+_IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _ist_day_start_utc(moment: datetime) -> str:
+    """00:00:00 IST of `moment`'s own IST calendar date, converted to UTC
+    and formatted as the ISO 8601 UTC timestamp Cashfree's `/settlements`
+    reference documents (e.g. "2022-07-20T00:00:00Z") -- never a date-only
+    string, which Cashfree's own example never shows for this field.
+    """
+    ist_date = moment.astimezone(_IST).date()
+    start_ist = datetime.combine(ist_date, time.min, tzinfo=_IST)
+    return start_ist.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _ist_day_end_utc(moment: datetime) -> str:
+    """23:59:59 IST of `moment`'s own IST calendar date, converted to UTC
+    and formatted the same way as `_ist_day_start_utc` above.
+    """
+    ist_date = moment.astimezone(_IST).date()
+    end_ist = datetime.combine(ist_date, time(23, 59, 59), tzinfo=_IST)
+    return end_ist.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 class CashfreeSyncService:
@@ -166,8 +191,15 @@ class CashfreeSyncService:
         config = self._require_config()
         client = CashfreeClient(config)
         result = CashfreeSyncResult()
-        start = date_from.strftime("%Y-%m-%d")
-        end = date_to.strftime("%Y-%m-%d")
+        # Cashfree's documented example for this endpoint's `filters.start_date`/
+        # `end_date` is a full ISO 8601 UTC timestamp (e.g. "2022-07-20T00:00:00Z"),
+        # never a date-only string -- confirmed against the current API reference.
+        # `date_from`/`date_to` are the requested IST settlement-day boundaries;
+        # converted to their equivalent UTC instants so a "today" or "this month"
+        # request queries the IST day the business actually means, not whatever
+        # UTC day happens to overlap it.
+        start = _ist_day_start_utc(date_from)
+        end = _ist_day_end_utc(date_to)
         cursor: str | None = None
 
         try:
@@ -196,6 +228,7 @@ class CashfreeSyncService:
                         if kwargs is None:
                             result.skipped += 1
                             continue
+                        result.settlement_ids.append(kwargs["cf_settlement_id"])
                         _, created = await self.settlements.upsert_by_cf_settlement_id(**kwargs)
                         await self.session.commit()
                     except Exception as exc:  # noqa: BLE001 - one bad row must not kill the sync
@@ -217,6 +250,7 @@ class CashfreeSyncService:
                 if cursor is None or not rows:
                     break
 
+            result.settlement_ids = sorted(set(result.settlement_ids))
             logger.info(
                 "cashfree_sync_settlements_completed",
                 fetched=result.fetched,
