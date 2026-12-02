@@ -39,6 +39,24 @@ _RETRYABLE_ERROR_TYPES = {
 }
 
 
+def _as_settlement_id_int64s(cf_settlement_ids: list[str]) -> list[int]:
+    """`/pg/settlements` documents `cf_settlement_id` as a string, but
+    `/pg/settlement/recon`'s `filters.cf_settlement_ids` requires int64
+    values (confirmed by a production `should be int64` validation error)
+    -- convert here, at the one point a string settlement id is about to
+    cross that boundary, never at storage/normalization. Each id is
+    validated independently so one malformed value can't crash an
+    otherwise-valid chunk.
+    """
+    valid: list[int] = []
+    for raw_id in cf_settlement_ids:
+        try:
+            valid.append(int(raw_id))
+        except (TypeError, ValueError):
+            logger.warning("cashfree_settlement_id_not_int64", cf_settlement_id=raw_id)
+    return valid
+
+
 class CashfreeClient:
     def __init__(
         self,
@@ -220,7 +238,18 @@ class CashfreeClient:
         """
         filters: dict[str, Any] = {}
         if cf_settlement_ids:
-            filters["cf_settlement_ids"] = cf_settlement_ids
+            int64_ids = _as_settlement_id_int64s(cf_settlement_ids)
+            if not int64_ids:
+                # Every supplied id failed validation -- never fall through
+                # to an unrestricted settlement_utrs/date-range filter (that
+                # would silently widen the query to unrelated settlements).
+                raise CashfreeApiError(
+                    "No valid int64 settlement id in the supplied "
+                    "cf_settlement_ids; refusing to query without a "
+                    "settlement filter.",
+                    error_type="validation_error",
+                )
+            filters["cf_settlement_ids"] = int64_ids
         elif settlement_utrs:
             filters["settlement_utrs"] = settlement_utrs
         else:

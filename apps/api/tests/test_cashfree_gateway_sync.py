@@ -262,8 +262,54 @@ async def test_client_settlement_recon_by_settlement_id_uses_only_that_filter():
     client = CashfreeClient(
         _CONFIG, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
     )
-    await client.get_settlement_reconciliation(cf_settlement_ids=["S1"], start_date="x")
-    assert seen["body"]["filters"] == {"cf_settlement_ids": ["S1"]}
+    await client.get_settlement_reconciliation(cf_settlement_ids=["123456"], start_date="x")
+    assert seen["body"]["filters"] == {"cf_settlement_ids": [123456]}
+
+
+async def test_client_settlement_recon_sends_multiple_ids_as_int64():
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"data": [], "cursor": None})
+
+    client = CashfreeClient(
+        _CONFIG, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    await client.get_settlement_reconciliation(cf_settlement_ids=["111", "222", "333"])
+    assert seen["body"]["filters"]["cf_settlement_ids"] == [111, 222, 333]
+    assert all(isinstance(i, int) for i in seen["body"]["filters"]["cf_settlement_ids"])
+
+
+async def test_client_settlement_recon_drops_invalid_ids_but_keeps_valid_ones():
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"data": [], "cursor": None})
+
+    client = CashfreeClient(
+        _CONFIG, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    await client.get_settlement_reconciliation(cf_settlement_ids=["111", "not-a-number", "333"])
+    assert seen["body"]["filters"]["cf_settlement_ids"] == [111, 333]
+
+
+async def test_client_settlement_recon_all_invalid_ids_raises_without_calling_cashfree():
+    called = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        called["n"] += 1
+        return httpx.Response(200, json={"data": [], "cursor": None})
+
+    client = CashfreeClient(
+        _CONFIG, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    with pytest.raises(CashfreeApiError) as excinfo:
+        await client.get_settlement_reconciliation(cf_settlement_ids=["not-a-number", ""])
+    assert excinfo.value.error_type == "validation_error"
+    # Never falls through to an unrestricted call once every id is invalid.
+    assert called["n"] == 0
 
 
 async def test_client_retries_rate_limit_then_succeeds():
