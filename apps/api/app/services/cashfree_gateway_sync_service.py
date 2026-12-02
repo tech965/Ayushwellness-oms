@@ -239,7 +239,20 @@ class CashfreeGatewaySyncService:
                 GatewaySyncState.gateway == GATEWAY,
                 (GatewaySyncState.lock_until.is_(None)) | (GatewaySyncState.lock_until < now),
             )
-            .values(lock_until=now + LOCK_TTL)
+            # `last_status="running"` only on the row the lock is actually
+            # acquired on, in the same statement/transaction as the lock
+            # itself -- diagnostic only (see `status()`'s identical
+            # "running" DISPLAY, computed live from `lock_until` and never
+            # persisted before this). Without it, a process killed after
+            # acquiring the lock (OOM, hard time limit, deploy restart)
+            # leaves `last_status` at its stale pre-run value forever,
+            # indistinguishable from "never picked up by any worker" once
+            # the lock also expires -- both read back as the same generic
+            # QUEUE_EXPIRED_MESSAGE. Persisting "running" here doesn't fix
+            # that ambiguity by itself, but it is the prerequisite: a row
+            # that reads "running" with an expired `lock_until` now proves
+            # a worker did start, which "queued:<ts>" alone never could.
+            .values(lock_until=now + LOCK_TTL, last_status="running")
         )
         await self.session.commit()
         return bool(result.rowcount)
