@@ -1,0 +1,148 @@
+"""Delivered and RTO Products API (the report in use) and the earlier,
+paused Delivered & RTO report. Read-only; `ims.read`.
+
+Delivered Products come from Shopify only (`ims_shopify_delivered`); RTO
+Products from `ims_delivered_products`."""
+
+from __future__ import annotations
+
+from datetime import date
+
+from fastapi import APIRouter, Depends
+from fastapi.responses import Response
+from sqlalchemy import inspect
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.exceptions import ServiceUnavailableError
+from app.db.session import get_db
+from app.dependencies.auth import require_permission
+from app.models.auth import User
+from app.schemas.response import ApiResponse
+from app.services import ims_delivered_products, ims_shopify_delivered
+from app.services.ims_delivery_report import DeliveryReport, to_xlsx
+
+READ = "ims.read"
+
+# Tables added by migrations d7a1c3e5f9b2, e8b2d4f6a1c3 and f1a9c7d3b5e2.
+REPORT_TABLES = (
+    "commerce_order_snapshots", "commerce_variant_snapshots", "courier_fetch_runs",
+    "courier_shipment_snapshots", "ims_rto_receipt_lines", "ims_rto_receipts",
+    "ims_rto_reconciliations",
+)
+_schema_ready = False
+
+
+async def report_schema_ready(
+    session: AsyncSession = Depends(get_db),
+    _: User = Depends(require_permission(READ)),
+) -> None:
+    """A clear 503, not a 500, when the database has not been migrated for the
+    report (checked after authentication; remembered once it passes)."""
+    global _schema_ready
+    if _schema_ready:
+        return
+    have = await session.run_sync(lambda sync: set(inspect(sync.connection()).get_table_names()))
+    missing = [t for t in REPORT_TABLES if t not in have]
+    if missing:
+        raise ServiceUnavailableError(
+            "This database has not been migrated for the Delivered & RTO report. "
+            "Run the database migrations (up to f1a9c7d3b5e2) or use the report database.",
+            details={"missing_tables": missing},
+        )
+    _schema_ready = True
+
+
+router = APIRouter(dependencies=[Depends(report_schema_ready)])
+
+
+@router.get("", response_model=ApiResponse[dict])
+async def delivery_report(
+    date_from: date | None = None,
+    date_to: date | None = None,
+    session: AsyncSession = Depends(get_db),
+    _: User = Depends(require_permission(READ)),
+) -> ApiResponse[dict]:
+    """SKU-wise delivered and RTO quantities for warehouse 402 (default: the
+    current IST month)."""
+    data = await DeliveryReport(session).build(date_from=date_from, date_to=date_to)
+    return ApiResponse(data=data)
+
+
+@router.get("/export")
+async def export_delivery_report(
+    date_from: date | None = None,
+    date_to: date | None = None,
+    include_audit: bool = False,
+    session: AsyncSession = Depends(get_db),
+    _: User = Depends(require_permission(READ)),
+) -> Response:
+    data = await DeliveryReport(session).build(
+        date_from=date_from, date_to=date_to, include_audit=include_audit,
+        full_exceptions=True,
+    )
+    f = data["filters"]
+    name = f"delivered-rto-report_{f['date_from']}_to_{f['date_to']}.xlsx"
+    return Response(
+        content=to_xlsx(data),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{name}"'},
+    )
+
+
+@router.get("/delivered-products", response_model=ApiResponse[dict])
+async def delivered_products(
+    date_from: date | None = None,
+    date_to: date | None = None,
+    session: AsyncSession = Depends(get_db),
+    _: User = Depends(require_permission(READ)),
+) -> ApiResponse[dict]:
+    """Delivered products (from Shopify) and RTO products by IMS category and
+    product (default: the current IST month)."""
+    data = await ims_delivered_products.DeliveredProducts(session).build(
+        date_from=date_from, date_to=date_to
+    )
+    shopify = await ims_shopify_delivered.build(session, date_from=date_from, date_to=date_to)
+    data["delivered"] = {k: v for k, v in shopify.items() if k not in ("filters", "generated_at")}
+    return ApiResponse(data=data)
+
+
+async def _export(
+    kind: str, date_from: date | None, date_to: date | None, session: AsyncSession
+) -> Response:
+    if kind == "delivered":
+        data = await ims_shopify_delivered.build(
+            session, date_from=date_from, date_to=date_to, full=True
+        )
+        content = ims_shopify_delivered.to_xlsx(data)
+    else:
+        data = await ims_delivered_products.DeliveredProducts(session).build(
+            date_from=date_from, date_to=date_to, full=True
+        )
+        content = ims_delivered_products.rto_xlsx(data)
+    f = data["filters"]
+    name = f"{kind}-products_{f['date_from']}_to_{f['date_to']}.xlsx"
+    return Response(
+        content=content,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{name}"'},
+    )
+
+
+@router.get("/delivered-products/export")
+async def export_delivered_products(
+    date_from: date | None = None,
+    date_to: date | None = None,
+    session: AsyncSession = Depends(get_db),
+    _: User = Depends(require_permission(READ)),
+) -> Response:
+    return await _export("delivered", date_from, date_to, session)
+
+
+@router.get("/rto-products/export")
+async def export_rto_products(
+    date_from: date | None = None,
+    date_to: date | None = None,
+    session: AsyncSession = Depends(get_db),
+    _: User = Depends(require_permission(READ)),
+) -> Response:
+    return await _export("rto", date_from, date_to, session)

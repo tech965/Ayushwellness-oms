@@ -21,7 +21,9 @@ from app.models.shiprocket_wallet import (
 )
 from app.models.chat import ChatQueryLog
 from app.models.checkout_workflow import CheckoutWorkflow
+from app.models.commerce_snapshot import CommerceOrderSnapshot, CommerceVariantSnapshot
 from app.models.courier import Courier
+from app.models.courier_snapshot import CourierFetchRun, CourierShipmentSnapshot
 from app.models.customer import Customer, CustomerAddress
 from app.models.integration import Integration, SyncError, SyncJob, WebhookEvent
 from app.models.inventory import InventoryMovement
@@ -42,6 +44,14 @@ from app.models.ims import (
     ImsTransfer,
     ImsTransferLine,
     ImsUnitConversion,
+)
+from app.models.ims_rto import ImsRtoReceipt, ImsRtoReceiptLine, ImsRtoReconciliation
+from app.models.ims_shipment_stock import (
+    ImsShipmentAllocationLine,
+    ImsShipmentMovement,
+    ImsShipmentReturnLine,
+    ImsShipmentStock,
+    ImsSkuUnitRule,
 )
 from app.models.ndr import NDR
 from app.models.order import Order, OrderEvent, OrderItem
@@ -92,6 +102,10 @@ __all__ = [
     "User",
     "CashfreeSettlement",
     "Courier",
+    "CommerceOrderSnapshot",
+    "CommerceVariantSnapshot",
+    "CourierFetchRun",
+    "CourierShipmentSnapshot",
     "Customer",
     "CustomerAddress",
     "Integration",
@@ -110,6 +124,14 @@ __all__ = [
     "ImsTransfer",
     "ImsTransferLine",
     "ImsUnitConversion",
+    "ImsRtoReceipt",
+    "ImsRtoReceiptLine",
+    "ImsRtoReconciliation",
+    "ImsShipmentAllocationLine",
+    "ImsShipmentMovement",
+    "ImsShipmentReturnLine",
+    "ImsShipmentStock",
+    "ImsSkuUnitRule",
     "NDR",
     "Order",
     "OrderEvent",

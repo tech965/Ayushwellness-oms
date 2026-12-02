@@ -127,6 +127,44 @@ class NimbusPostTrackingWebhookNormalizer:
 
 NIMBUSPOST_TRACKING_WEBHOOK_NORMALIZER = NimbusPostTrackingWebhookNormalizer()
 
+# `ShipmentEvent.source` for scans PULLED from the tracking API (as opposed to
+# pushed by a webhook). Such events count in read-only reporting and never move
+# stock -- see `app.integrations.nimbuspost.sync`.
+NIMBUSPOST_SYNC_SOURCE = "nimbuspost_sync"
+
+
+def parse_api_datetime(value: Any) -> datetime | None:
+    """REST responses document date-times as ISO 8601 in UTC. Whole seconds,
+    so a pulled scan and the same scan from a webhook compare equal."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    parsed = parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC).replace(microsecond=0)
+
+
+def normalize_api_scan(scan: dict[str, Any]) -> dict[str, Any] | None:
+    """One `scans[]` entry of `GET /v2/tracking/{awb}`. `None` when it has no
+    time or no status: nothing is invented. Only `status_code` drives state
+    (same table as the webhooks); remarks are for display."""
+    when = parse_api_datetime(scan.get("timestamp"))
+    status_code = str(scan.get("status_code") or "").strip()
+    status = str(scan.get("status") or "").strip() or status_code
+    if when is None or not status:
+        return None
+    return {
+        "status": status[:100],
+        "status_code": status_code,
+        "mapped_status": normalize_tracking_status_code(status_code),
+        "location": (str(scan.get("location") or "").strip()[:255]) or None,
+        "event_timestamp": when,
+        "description": str(scan.get("remark") or "").strip() or status,
+        "raw_payload": scan,
+    }
+
 
 def extract_webhook_identifiers(payload: dict[str, Any]) -> dict[str, str | None]:
     """AWB / NimbusPost's own order id / your order number -- the three

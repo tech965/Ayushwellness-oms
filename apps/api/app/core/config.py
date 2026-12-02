@@ -152,6 +152,23 @@ class Settings(BaseSettings):
     # at or below this total quantity.
     IMS_DEFAULT_LOW_STOCK_THRESHOLD: int = 10
     IMS_CATALOG_CACHE_SECONDS: int = 300
+    # --- Automatic warehouse 402 stock from Shiprocket shipments ---
+    # OFF by default. Stock moves only when ALL of these are satisfied (and
+    # SHOPIFY_LIVE_MODE is off, and warehouse 402 is active); otherwise the
+    # tracking pipeline does not even query the new tables. Set the same
+    # values on the API and on the worker. See
+    # docs/inventory/warehouse-402-shipment-stock.md.
+    IMS_SHIPMENT_STOCK_ENABLED: bool = False
+    # ISO-8601 WITH a time zone, e.g. 2026-12-05T09:00:00+05:30 -- the moment
+    # of the physical warehouse 402 count. Blank or invalid keeps it off.
+    IMS_SHIPMENT_STOCK_START_AT: str = ""
+    # Reference of the approved physical stock count taken at the start time.
+    IMS_SHIPMENT_STOCK_COUNT_REFERENCE: str = ""
+    # Set true only after checking SHOPIFY_LIVE_MODE on the API AND the worker.
+    IMS_SHIPMENT_STOCK_TRACKING_MODE_VERIFIED: bool = False
+    # Courier alerts: an unfinished NimbusPost shipment with no update for this
+    # many days is listed for staff.
+    COURIER_STALE_UPDATE_DAYS: int = 7
     # GraphQL Admin API — REST is legacy as of April 2025; new integrations
     # must use GraphQL. Quarterly release, e.g. "2026-01". Verify against
     # https://shopify.dev/docs/api/admin-graphql before bumping.
@@ -177,6 +194,11 @@ class Settings(BaseSettings):
     SHIPROCKET_PASSWORD: str | None = None
     SHIPROCKET_API_URL: str = "https://apiv2.shiprocket.in/v1/external"
     SHIPROCKET_WEBHOOK_SECRET: str | None = None
+    # Tracking refresh works in small batches, resuming where the last batch
+    # stopped, so one run always finishes inside the worker's 11-minute limit.
+    SHIPROCKET_TRACKING_BATCH_SIZE: int = 100
+    SHIPROCKET_TRACKING_PAUSE_SECONDS: float = 0.5
+    SHIPROCKET_TRACKING_TIME_BUDGET_SECONDS: int = 420
     # Outbound `X-API-KEY` header, sent ONLY on the COD remittance and COD
     # settlement-report calls (Shiprocket Support: both take Bearer token +
     # X-API-KEY). No such key existed in this codebase before; blank = the
@@ -240,6 +262,12 @@ class Settings(BaseSettings):
     # `app.integrations.nimbuspost.webhooks.verify_webhook_signature`,
     # which never treats an absent secret as "skip verification").
     NIMBUSPOST_WEBHOOK_SECRET: str | None = None
+    # Shipment/tracking import (`app.integrations.nimbuspost.sync`). A manual
+    # sync from the Integrations page always works; this only lets the worker's
+    # 10-minute schedule run it. Read by the worker.
+    NIMBUSPOST_SYNC_ENABLED: bool = False
+    # Incremental syncs re-check orders created within this many days.
+    NIMBUSPOST_SYNC_LOOKBACK_DAYS: int = 60
 
     # --- Cashfree (optional — connected when credentials are present; the
     # API never fails to start without them). Payments API version

@@ -573,6 +573,7 @@ class InventoryService:
         rto_id: uuid.UUID,
         only_variant_id: uuid.UUID | None = None,
         max_boxes: int | None = None,
+        require_dispatch: bool = False,
     ) -> int:
         """Restocks a WAREHOUSE-VERIFIED RTO receipt -- never called
         directly off a courier status any more (Module 1 requirement 1):
@@ -655,6 +656,8 @@ class InventoryService:
             )
             if dispatch_movement is not None:
                 dispatched_boxes = abs(dispatch_movement.quantity_delta)
+            elif require_dispatch:
+                continue  # this line never left the books
             else:
                 dispatched_boxes = _ceil_div(
                     item.quantity * variant.pack_size, variant.packets_per_box
@@ -696,6 +699,18 @@ class InventoryService:
         # even on a no-op pass.
         await self.session.commit()
         return total_restocked
+
+    async def has_dispatch(self, order_id: uuid.UUID) -> bool:
+        """Whether any stock of this order was ever recorded as dispatched."""
+        found = await self.session.execute(
+            select(InventoryMovement.id)
+            .where(
+                InventoryMovement.order_id == order_id,
+                InventoryMovement.movement_type == InventoryMovementType.DISPATCH,
+            )
+            .limit(1)
+        )
+        return found.first() is not None
 
     # --- staff-initiated writes ------------------------------------------
 

@@ -26,7 +26,7 @@ from sqlalchemy import case, delete, func, or_, select
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import aliased, selectinload
 
 from app.core.config import settings
 from app.core.exceptions import (
@@ -38,7 +38,6 @@ from app.core.exceptions import (
 )
 from app.core.timezone import IST_OFFSET, ist_today
 from app.models.auth import User
-from app.models.inventory_architecture import Warehouse
 from app.models.ims import (
     KIND_FINISHED,
     KIND_PACKAGING,
@@ -55,6 +54,10 @@ from app.models.ims import (
     ImsTransferLine,
     ImsUnitConversion,
 )
+from app.models.ims_shipment_stock import ImsShipmentMovement
+from app.models.inventory_architecture import Warehouse
+from app.models.order import Order
+from app.models.shipment import Shipment, ShipmentEvent
 from app.services import ims_catalog
 from app.services.audit_service import AuditService
 
@@ -136,12 +139,48 @@ def representatives(items: Iterable[ImsItem]) -> dict[uuid.UUID, ImsItem]:
     return {i.id: first[group_key(i)] for i in items}
 
 
+# The two legs of a warehouse transfer: reported apart from Inward and Outward.
+TRANSFER_TYPES = ("transfer_in", "transfer_out")
+
+
 def item_search(q: str) -> Any:
     like = f"%{q.strip()}%"
     return or_(
         ImsItem.name.ilike(like),
         ImsItem.sku.ilike(like),
         ImsItem.sku.in_(ims_catalog.curated_skus_matching(q)),
+    )
+
+
+def ledger_reference_search(q: str, ledger: Any = ImsLedger) -> Any:
+    """Ledger rows whose own reference number, or whose Warehouse 402
+    shipment's order number, AWB or courier reference, contains `q`.
+    A read-only filter: it only narrows which ledger rows are listed."""
+    like = f"%{q.strip()}%"
+    shipment_moves = (
+        select(ImsShipmentMovement.id)
+        .join(Order, Order.id == ImsShipmentMovement.order_id)
+        .join(Shipment, Shipment.id == ImsShipmentMovement.shipment_id, isouter=True)
+        .where(
+            or_(
+                ImsShipmentMovement.awb.ilike(like),
+                Order.order_number.ilike(like),
+                Order.external_id.ilike(like),
+                Shipment.awb.ilike(like),
+                Shipment.shiprocket_shipment_id.ilike(like),
+                Shipment.external_id.ilike(like),
+            )
+        )
+    )
+    return or_(ledger.reference_no.ilike(like), ledger.shipment_movement_id.in_(shipment_moves))
+
+
+def ledger_search(q: str) -> Any:
+    """Inventory History search: product name or SKU, or any reference of
+    the movement (reference number, order number, AWB, courier reference)."""
+    return or_(
+        ImsLedger.item_id.in_(select(ImsItem.id).where(item_search(q))),
+        ledger_reference_search(q),
     )
 
 
@@ -305,6 +344,7 @@ class IMSService:
         transfer_id: uuid.UUID | None = None,
         return_id: uuid.UUID | None = None,
         adjustment_id: uuid.UUID | None = None,
+        shipment_movement_id: uuid.UUID | None = None,
     ) -> ImsLedger:
         before = int(bal.quantity)
         after = before + delta
@@ -330,6 +370,7 @@ class IMSService:
             transfer_id=transfer_id,
             return_id=return_id,
             adjustment_id=adjustment_id,
+            shipment_movement_id=shipment_movement_id,
             actor_user_id=self.actor.id if self.actor else None,
             occurred_at=occurred_at,
             notes=notes,
@@ -1595,7 +1636,7 @@ class IMSService:
         if reference_no:
             conds.append(ImsLedger.reference_no == reference_no)
         if q and q.strip():
-            conds.append(ImsLedger.item_id.in_(select(ImsItem.id).where(item_search(q))))
+            conds.append(ledger_search(q))
         if category:
             conds.append(ImsLedger.item_id.in_(select(ImsItem.id).where(ImsItem.category == category)))
         start, end = day_range_utc(date_from, date_to)
@@ -1605,9 +1646,92 @@ class IMSService:
             conds.append(ImsLedger.occurred_at < end)
         return conds
 
+    async def _shipment_details(self, ids: set[uuid.UUID]) -> dict[uuid.UUID, dict[str, Any]]:
+        """Order, AWB, courier status and source for ledger rows written by
+        Warehouse 402 shipment stock (`shipment_out` / `shipment_return_in`).
+        Read-only: it only looks the movement records up."""
+        if not ids:
+            return {}
+        moves = {
+            m.id: m
+            for m in (
+                await self.session.execute(
+                    select(ImsShipmentMovement).where(ImsShipmentMovement.id.in_(ids))
+                )
+            ).scalars()
+        }
+        originals = {m.original_movement_id for m in moves.values()} - {None} - set(moves)
+        if originals:
+            for m in (
+                await self.session.execute(
+                    select(ImsShipmentMovement).where(ImsShipmentMovement.id.in_(originals))
+                )
+            ).scalars():
+                moves[m.id] = m
+
+        def trigger(m: Any) -> uuid.UUID | None:
+            if m.trigger_event_id is None and m.original_movement_id in moves:
+                return moves[m.original_movement_id].trigger_event_id
+            return m.trigger_event_id
+
+        event_ids = {trigger(m) for m in moves.values()} - {None}
+        events = {
+            e.id: e
+            for e in (
+                await self.session.execute(
+                    select(ShipmentEvent).where(ShipmentEvent.id.in_(event_ids))
+                )
+            ).scalars()
+        } if event_ids else {}
+        order_ids = {m.order_id for m in moves.values()}
+        orders = dict(
+            (await self.session.execute(
+                select(Order.id, Order.order_number).where(Order.id.in_(order_ids))
+            )).all()
+        ) if order_ids else {}
+        shipment_ids = {m.shipment_id for m in moves.values()}
+        systems = dict(
+            (await self.session.execute(
+                select(Shipment.id, Shipment.source_system).where(Shipment.id.in_(shipment_ids))
+            )).all()
+        ) if shipment_ids else {}
+
+        def source_label(event: Any, shipment_id: uuid.UUID) -> str:
+            raw = (event.source if event is not None else None) or systems.get(shipment_id) or ""
+            if raw.startswith("shiprocket"):
+                return "Shiprocket"
+            if raw.startswith("nimbuspost"):
+                return "NimbusPost"
+            return raw.replace("_", " ").title() or "Courier"
+
+        out: dict[uuid.UUID, dict[str, Any]] = {}
+        for mid in ids:
+            m = moves.get(mid)
+            if m is None:
+                continue
+            event = events.get(trigger(m))
+            restoring = m.original_movement_id is not None
+            out[mid] = {
+                "shipment_id": str(m.shipment_id),
+                "order_id": str(m.order_id),
+                "order_number": orders.get(m.order_id),
+                "awb": m.awb,
+                "direction": "inward" if restoring else "outward",
+                "courier_status": (
+                    "RTO Delivered · physically received (sellable)"
+                    if restoring else "Out for Delivery"
+                ),
+                "courier_event_at": m.courier_event_at.isoformat() if m.courier_event_at else None,
+                "source": source_label(event, m.shipment_id),
+            }
+        return out
+
     async def _ledger_dicts(self, rows: list[ImsLedger]) -> list[dict[str, Any]]:
         whs = await self._wh_map()
         names = await self._names({r.actor_user_id for r in rows} - {None})
+        shipments = await self._shipment_details(
+            {r.shipment_movement_id for r in rows} - {None}
+        )
         return [
             {
                 "id": str(r.id),
@@ -1622,6 +1746,8 @@ class IMSService:
                 "actor": names.get(r.actor_user_id),
                 "occurred_at": r.occurred_at.isoformat(),
                 "notes": r.notes,
+                "shipment": shipments.get(r.shipment_movement_id)
+                if r.shipment_movement_id else None,
             }
             for r in rows
         ]
@@ -1659,10 +1785,15 @@ class IMSService:
     # ------------------------------------------------------------ historical
     async def stock_as_of(
         self, as_of: date | None = None, *, warehouse_id=None, kind=None,  # noqa: ANN001
-        category=None, q=None,
+        category=None, q=None, search_references: bool = False,
     ) -> list[dict[str, Any]]:
         """Quantity per (warehouse, item) at the END of `as_of` (IST), summed
-        from the ledger. `as_of=None` means 'now' (still ledger-derived)."""
+        from the ledger. `as_of=None` means 'now' (still ledger-derived).
+
+        `search_references` (Inventory History summaries only) also matches
+        the products of ledger rows whose reference, order number, AWB or
+        courier reference contains `q`; their balance is still the full,
+        true balance of those products."""
         stmt = (
             select(ImsLedger.warehouse_id, ImsLedger.item_id, func.sum(ImsLedger.quantity_delta))
             .join(ImsItem, ImsItem.id == ImsLedger.item_id)
@@ -1677,7 +1808,18 @@ class IMSService:
         if category:
             stmt = stmt.where(ImsItem.category == category)
         if q and q.strip():
-            stmt = stmt.where(item_search(q))
+            if search_references:
+                matched = aliased(ImsLedger)
+                stmt = stmt.where(
+                    or_(
+                        item_search(q),
+                        ImsItem.id.in_(
+                            select(matched.item_id).where(ledger_reference_search(q, matched))
+                        ),
+                    )
+                )
+            else:
+                stmt = stmt.where(item_search(q))
         sums = (await self.session.execute(stmt)).all()
         items = {
             i.id: i
@@ -1712,9 +1854,30 @@ class IMSService:
         type allowlist, so every existing and future movement type is
         covered without maintaining a second classification table.
         """
-        inward = func.sum(case((ImsLedger.quantity_delta > 0, ImsLedger.quantity_delta), else_=0))
-        outward = func.sum(case((ImsLedger.quantity_delta < 0, -ImsLedger.quantity_delta), else_=0))
+        # Transfer legs are reported on their own (`_transfer_exprs`): they move
+        # stock between warehouses and are not stock entering or leaving the
+        # business, so they must not inflate Inward and Outward.
+        not_transfer = ImsLedger.movement_type.notin_(TRANSFER_TYPES)
+        inward = func.sum(
+            case(((ImsLedger.quantity_delta > 0) & not_transfer, ImsLedger.quantity_delta), else_=0)
+        )
+        outward = func.sum(
+            case(
+                ((ImsLedger.quantity_delta < 0) & not_transfer, -ImsLedger.quantity_delta),
+                else_=0,
+            )
+        )
         return inward, outward
+
+    def _transfer_exprs(self) -> tuple[Any, Any]:
+        """Stock moved in and out by warehouse transfers (positive numbers)."""
+        moved_in = func.sum(
+            case((ImsLedger.movement_type == "transfer_in", ImsLedger.quantity_delta), else_=0)
+        )
+        moved_out = func.sum(
+            case((ImsLedger.movement_type == "transfer_out", -ImsLedger.quantity_delta), else_=0)
+        )
+        return moved_in, moved_out
 
     def _default_range(
         self, date_from: date | None, date_to: date | None
@@ -1752,7 +1915,7 @@ class IMSService:
         date_from, date_to = self._default_range(date_from, date_to)
 
         opening_rows = await self.stock_as_of(
-            date_from - timedelta(days=1), category=category, q=q
+            date_from - timedelta(days=1), category=category, q=q, search_references=True
         )
         opening_by_wh: dict[str, int] = defaultdict(int)
         for r in opening_rows:
@@ -1763,32 +1926,39 @@ class IMSService:
             category=category, reference_no=reference_no, date_from=date_from, date_to=date_to,
         )
         inward_expr, outward_expr = self._inward_outward_exprs()
+        tin_expr, tout_expr = self._transfer_exprs()
         rows = (
             await self.session.execute(
-                select(ImsLedger.warehouse_id, inward_expr, outward_expr)
+                select(ImsLedger.warehouse_id, inward_expr, outward_expr, tin_expr, tout_expr)
                 .where(*conds)
                 .group_by(ImsLedger.warehouse_id)
             )
         ).all()
         inward_by_wh = {str(r[0]): int(r[1] or 0) for r in rows}
         outward_by_wh = {str(r[0]): int(r[2] or 0) for r in rows}
+        tin_by_wh = {str(r[0]): int(r[3] or 0) for r in rows}
+        tout_by_wh = {str(r[0]): int(r[4] or 0) for r in rows}
 
         whs = await self.list_warehouses()
         out = []
-        all_opening = all_inward = all_outward = 0
+        all_opening = all_inward = all_outward = all_tin = all_tout = 0
         for w in whs:
             wid = w["id"]
             opening, inward, outward = (
                 opening_by_wh.get(wid, 0), inward_by_wh.get(wid, 0), outward_by_wh.get(wid, 0)
             )
+            t_in, t_out = tin_by_wh.get(wid, 0), tout_by_wh.get(wid, 0)
             all_opening += opening
             all_inward += inward
             all_outward += outward
+            all_tin += t_in
+            all_tout += t_out
             out.append(
                 {
                     "warehouse": {"id": w["id"], "name": w["name"], "code": w["code"]},
                     "opening": opening, "inward": inward, "outward": outward,
-                    "closing": opening + inward - outward,
+                    "transfer_in": t_in, "transfer_out": t_out,
+                    "closing": opening + inward + t_in - outward - t_out,
                 }
             )
         return {
@@ -1796,7 +1966,8 @@ class IMSService:
             "date_to": date_to.isoformat(),
             "all_warehouses": {
                 "opening": all_opening, "inward": all_inward, "outward": all_outward,
-                "closing": all_opening + all_inward - all_outward,
+                "transfer_in": all_tin, "transfer_out": all_tout,
+                "closing": all_opening + all_inward + all_tin - all_outward - all_tout,
             },
             "warehouses": out,
         }
@@ -1816,7 +1987,8 @@ class IMSService:
         date_from, date_to = self._default_range(date_from, date_to)
 
         opening_rows = await self.stock_as_of(
-            date_from - timedelta(days=1), warehouse_id=warehouse_id, category=category, q=q
+            date_from - timedelta(days=1), warehouse_id=warehouse_id, category=category, q=q,
+            search_references=True,
         )
         opening_by_item: dict[uuid.UUID, int] = defaultdict(int)
         for r in opening_rows:
@@ -1827,17 +1999,23 @@ class IMSService:
             category=category, reference_no=reference_no, date_from=date_from, date_to=date_to,
         )
         inward_expr, outward_expr = self._inward_outward_exprs()
+        tin_expr, tout_expr = self._transfer_exprs()
         rows = (
             await self.session.execute(
-                select(ImsLedger.item_id, inward_expr, outward_expr)
+                select(ImsLedger.item_id, inward_expr, outward_expr, tin_expr, tout_expr)
                 .where(*conds)
                 .group_by(ImsLedger.item_id)
             )
         ).all()
         inward_by_item = {r[0]: int(r[1] or 0) for r in rows}
         outward_by_item = {r[0]: int(r[2] or 0) for r in rows}
+        tin_by_item = {r[0]: int(r[3] or 0) for r in rows}
+        tout_by_item = {r[0]: int(r[4] or 0) for r in rows}
 
-        item_ids = set(opening_by_item) | set(inward_by_item) | set(outward_by_item)
+        item_ids = (
+            set(opening_by_item) | set(inward_by_item) | set(outward_by_item)
+            | set(tin_by_item) | set(tout_by_item)
+        )
         items = (
             {
                 i.id: i
@@ -1854,15 +2032,19 @@ class IMSService:
         for iid, item in items.items():
             row = by_product.setdefault(
                 group_key(item),
-                {"item": item_dict(reps[iid]), "opening": 0, "inward": 0, "outward": 0, "closing": 0},
+                {"item": item_dict(reps[iid]), "opening": 0, "inward": 0, "outward": 0,
+                 "transfer_in": 0, "transfer_out": 0, "closing": 0},
             )
             opening, inward, outward = (
                 opening_by_item.get(iid, 0), inward_by_item.get(iid, 0), outward_by_item.get(iid, 0)
             )
+            t_in, t_out = tin_by_item.get(iid, 0), tout_by_item.get(iid, 0)
             row["opening"] += opening
             row["inward"] += inward
             row["outward"] += outward
-            row["closing"] += opening + inward - outward
+            row["transfer_in"] += t_in
+            row["transfer_out"] += t_out
+            row["closing"] += opening + inward + t_in - outward - t_out
 
         zero_rows, catalog_available = await self._catalog_zero_summary_rows(
             listed_keys=set(by_product), category=category, q=q,
@@ -1911,7 +2093,8 @@ class IMSService:
                 "shopify_variant_id": choice["variant_id"], "is_active": True,
                 "low_stock_threshold": None, "effective_low_stock_threshold": None,
             }
-            rows.append({"item": item, "opening": 0, "inward": 0, "outward": 0, "closing": 0})
+            rows.append({"item": item, "opening": 0, "inward": 0, "outward": 0,
+                         "transfer_in": 0, "transfer_out": 0, "closing": 0})
         return rows, True
 
     # ------------------------------------------------------------- dashboard

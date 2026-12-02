@@ -723,7 +723,10 @@ async def test_ledger_warehouse_summary_opening_inward_outward(
     assert (row["opening"], row["inward"], row["outward"], row["closing"]) == (50, 20, 0, 70)
     other = next(w for w in summary["warehouses"] if w["warehouse"]["code"] == "310")
     assert (other["opening"], other["inward"], other["outward"], other["closing"]) == (0, 0, 0, 0)
-    assert summary["all_warehouses"] == {"opening": 50, "inward": 20, "outward": 0, "closing": 70}
+    assert summary["all_warehouses"] == {
+        "opening": 50, "inward": 20, "outward": 0, "transfer_in": 0, "transfer_out": 0,
+        "closing": 70,
+    }
 
 
 async def test_ledger_summary_transfer_does_not_double_count_in_all_warehouses(
@@ -750,14 +753,17 @@ async def test_ledger_summary_transfer_does_not_double_count_in_all_warehouses(
     ).json()["data"]
     src = next(w for w in summary["warehouses"] if w["warehouse"]["code"] == "251")
     dst = next(w for w in summary["warehouses"] if w["warehouse"]["code"] == "310")
-    assert (src["inward"], src["outward"], src["closing"]) == (100, 30, 70)
-    assert (dst["inward"], dst["outward"], dst["closing"]) == (30, 0, 30)
-    # Company-wide: the transfer's opposite legs (+30 in, -30 out) both
-    # still count toward their own inward/outward totals, but net to zero
-    # in `closing` -- the true test that nothing was double-counted.
-    assert summary["all_warehouses"]["inward"] == 130
-    assert summary["all_warehouses"]["outward"] == 30
-    assert summary["all_warehouses"]["closing"] == 100
+    # A transfer is reported on its own lines, never as Inward or Outward.
+    assert (src["inward"], src["outward"], src["transfer_in"], src["transfer_out"]) == (100, 0, 0, 30)
+    assert src["closing"] == 70
+    assert (dst["inward"], dst["outward"], dst["transfer_in"], dst["transfer_out"]) == (0, 0, 30, 0)
+    assert dst["closing"] == 30
+    # Company-wide: only the 100 received from outside is Inward; the two
+    # transfer legs are equal and opposite, so the closing stock is unchanged.
+    total = summary["all_warehouses"]
+    assert (total["inward"], total["outward"]) == (100, 0)
+    assert (total["transfer_in"], total["transfer_out"]) == (30, 30)
+    assert total["closing"] == 100
 
 
 async def test_ledger_item_summary_scoped_and_consolidated(db_session, make_authenticated_client):

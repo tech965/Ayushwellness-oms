@@ -13,18 +13,25 @@ which side owns the record list.
 
 from __future__ import annotations
 
+import asyncio
+import time
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
+from app.core.exceptions import IntegrationError
 from app.core.logging import get_logger
 from app.integrations.shiprocket.adapter import ShiprocketAdapter
 from app.integrations.shiprocket.normalizer import TRACKING_NORMALIZER, extract_tracking_events
 from app.models.enums import RTOStatus, ShipmentStatus
+from app.models.integration import Integration, SyncJob
+from app.models.mixins import SourceSystem
 from app.models.shipment import Shipment
 from app.repositories.courier import CourierRepository
+from app.services.ims_shipment_stock_service import run_shipment_stock_hook
 from app.services.inventory_service import InventoryService
 from app.services.rto_service import RTOService
 from app.services.shipment_service import ShipmentService
@@ -53,6 +60,13 @@ _TERMINAL_STATUSES = (
     ShipmentStatus.CANCELLED,
     ShipmentStatus.RTO_DELIVERED,
 )
+
+
+def _as_utc(value: datetime) -> datetime:
+    """Courier timestamps are parsed without a time zone; stored ones are
+    loaded with one. Comparing the two raises TypeError, which made a late or
+    repeated pickup scan fail. A missing zone is read as UTC, as when stored."""
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
 
 
 def milestone_timestamp_updates(
@@ -167,7 +181,7 @@ async def apply_tracking_event(
     event_ts = normalized["event_timestamp"]
     stamps: dict[str, datetime] = {}
     if mapped_status == ShipmentStatus.PICKED_UP and (
-        shipment.pickup_date is None or event_ts < shipment.pickup_date
+        shipment.pickup_date is None or _as_utc(event_ts) < _as_utc(shipment.pickup_date)
     ):
         stamps["pickup_date"] = event_ts
     if mapped_status == ShipmentStatus.DELIVERED and shipment.actual_delivery_date is None:
@@ -221,26 +235,133 @@ async def apply_tracking_event(
     return created
 
 
-async def refresh_tracking(
-    session: AsyncSession, sync_job_id: uuid.UUID, adapter: ShiprocketAdapter
+TRACKING_CURSOR_KEY = "tracking_refresh_cursor"
+# These mean every further request in this batch would fail the same way.
+_STOP_BATCH_ERROR_TYPES = frozenset({"authentication_error", "authorization_error"})
+
+
+async def next_tracking_batch(
+    session: AsyncSession, integration_id: uuid.UUID | None, batch_size: int
+) -> list[Shipment]:
+    """Up to `batch_size` unfinished shipments with an AWB, continuing after the
+    last one the previous batch reached and wrapping round to the start, so every
+    shipment is reached in turn however many there are."""
+    base = select(Shipment).where(
+        Shipment.awb.is_not(None),
+        Shipment.current_status.not_in(_TERMINAL_STATUSES),
+        # Another courier's AWB means nothing to Shiprocket.
+        or_(
+            Shipment.source_system.is_(None),
+            Shipment.source_system != SourceSystem.NIMBUSPOST,
+        ),
+    )
+    after = None
+    if integration_id is not None:
+        integration = await session.get(Integration, integration_id)
+        raw = ((integration.configuration or {}) if integration else {}).get(TRACKING_CURSOR_KEY)
+        try:
+            after = uuid.UUID(raw) if raw else None
+        except ValueError:
+            after = None
+    first = []
+    if after is not None:
+        first = list(
+            (
+                await session.execute(
+                    base.where(Shipment.id > after).order_by(Shipment.id).limit(batch_size)
+                )
+            ).scalars()
+        )
+    rest = []
+    if len(first) < batch_size:
+        taken = {s.id for s in first}
+        rest = [
+            s
+            for s in (
+                await session.execute(base.order_by(Shipment.id).limit(batch_size))
+            ).scalars()
+            if s.id not in taken
+        ][: batch_size - len(first)]
+    return first + rest
+
+
+async def _save_tracking_cursor(
+    session: AsyncSession, integration_id: uuid.UUID | None, last: uuid.UUID | None
 ) -> None:
+    if integration_id is None:
+        return
+    integration = await session.get(Integration, integration_id)
+    if integration is None:
+        return
+    config = dict(integration.configuration or {})
+    if last is None:
+        config.pop(TRACKING_CURSOR_KEY, None)
+    else:
+        config[TRACKING_CURSOR_KEY] = str(last)
+    integration.configuration = config
+    await session.commit()
+
+
+async def refresh_tracking(
+    session: AsyncSession,
+    sync_job_id: uuid.UUID,
+    adapter: ShiprocketAdapter,
+    *,
+    batch_size: int | None = None,
+    pause_seconds: float | None = None,
+    time_budget_seconds: float | None = None,
+) -> None:
+    """Refresh ONE batch of unfinished shipments (see `next_tracking_batch`).
+
+    A full pass over thousands of shipments cannot finish inside the worker's
+    time limit, so each run handles a small batch, paced between requests,
+    stops early when its time budget is used, and records where it stopped.
+    Login or permission failures stop the batch: they would fail every request.
+    """
     sync_service = SyncService(session)
     shipment_service = ShipmentService(session)
     rto_service = RTOService(session)
     inventory_service = InventoryService(session)
-
-    stmt = select(Shipment).where(
-        Shipment.awb.is_not(None), Shipment.current_status.not_in(_TERMINAL_STATUSES)
+    size = max(1, batch_size or settings.SHIPROCKET_TRACKING_BATCH_SIZE)
+    pause = (
+        settings.SHIPROCKET_TRACKING_PAUSE_SECONDS if pause_seconds is None else pause_seconds
     )
-    shipments = list((await session.execute(stmt)).scalars().all())
+    budget = (
+        settings.SHIPROCKET_TRACKING_TIME_BUDGET_SECONDS
+        if time_budget_seconds is None
+        else time_budget_seconds
+    )
+
+    job = await session.get(SyncJob, sync_job_id)
+    integration_id = job.integration_id if job is not None else None
+    shipments = await next_tracking_batch(session, integration_id, size)
+    targets = [(s, s.id, s.awb) for s in shipments]
+    rolled_back = False
 
     updated_count = 0
     failed_count = 0
+    processed = 0
+    last_done: uuid.UUID | None = None
+    started = time.monotonic()
 
-    for shipment in shipments:
+    for index, (loaded, shipment_id, awb) in enumerate(targets):
+        if time.monotonic() - started > budget:
+            logger.info("shiprocket_tracking_batch_time_budget_reached", processed=processed)
+            break
+        if index and pause > 0:
+            await asyncio.sleep(pause)
         try:
-            assert shipment.awb is not None  # guaranteed by the query filter above
-            raw_response = await adapter.get_tracking(shipment.awb)
+            assert awb is not None  # guaranteed by the query filter above
+            # A rollback after an earlier shipment's failure expires every loaded
+            # object, which then fails on access: re-read from then on.
+            shipment = (
+                await session.get(Shipment, shipment_id, populate_existing=True)
+                if rolled_back
+                else loaded
+            )
+            if shipment is None:
+                continue
+            raw_response = await adapter.get_tracking(awb)
             any_new_event = False
 
             for raw_event in extract_tracking_events(raw_response):
@@ -257,21 +378,50 @@ async def refresh_tracking(
 
             if any_new_event:
                 updated_count += 1
+            await run_shipment_stock_hook(session, shipment_id)
 
+        except IntegrationError as exc:
+            await session.rollback()
+            rolled_back = True
+            if exc.details.get("error_type") in _STOP_BATCH_ERROR_TYPES:
+                # Progress so far is kept; the caller records this as the failure.
+                await sync_service.record_progress(
+                    sync_job_id, received=processed, updated=updated_count, failed=failed_count
+                )
+                await _save_tracking_cursor(session, integration_id, last_done)
+                raise
+            failed_count += 1
+            await _record_tracking_error(sync_service, sync_job_id, awb, exc)
         except Exception as exc:  # noqa: BLE001 - one bad shipment must not kill the job
             await session.rollback()
+            rolled_back = True
             failed_count += 1
-            await sync_service.record_error(
-                sync_job_id,
-                entity_type="tracking",
-                external_id=shipment.awb,
-                error_type="validation_error",
-                error_message=str(exc),
-            )
+            await _record_tracking_error(sync_service, sync_job_id, awb, exc)
+        processed += 1
+        last_done = shipment_id
 
+    finished_pass = processed == len(targets) and len(targets) < size
+    await _save_tracking_cursor(session, integration_id, None if finished_pass else last_done)
     await sync_service.record_progress(
         sync_job_id,
-        received=len(shipments),
+        received=processed,
         updated=updated_count,
         failed=failed_count,
+    )
+
+
+async def _record_tracking_error(
+    sync_service: SyncService, sync_job_id: uuid.UUID, awb: str | None, exc: Exception
+) -> None:
+    error_type = (
+        exc.details.get("error_type", "integration_error")
+        if isinstance(exc, IntegrationError)
+        else "validation_error"
+    )
+    await sync_service.record_error(
+        sync_job_id,
+        entity_type="tracking",
+        external_id=awb,
+        error_type=error_type,
+        error_message=getattr(exc, "message", None) or str(exc),
     )

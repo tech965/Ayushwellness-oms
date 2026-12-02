@@ -24,6 +24,7 @@ from app.models.ims import PACKAGING_UNITS, ImsItem
 from app.schemas import ims as s
 from app.schemas.response import ApiResponse
 from app.services import ims_catalog, ims_delivered_service, ims_reports
+from app.services.ims_analytics_service import ImsAnalyticsService
 from app.services.ims_service import IMSService
 
 router = APIRouter()
@@ -192,6 +193,27 @@ async def catalog_variants(
     return ApiResponse(
         data={"items": items, "total": total, "offset": offset, "has_more": offset + len(items) < total}
     )
+
+
+@router.get("/analytics", response_model=ApiResponse[dict])
+async def analytics(
+    date_from: date | None = None,
+    date_to: date | None = None,
+    granularity: str = Query(default="day", pattern="^(day|week|month)$"),
+    warehouse_id: uuid.UUID | None = None,
+    category: str | None = None,
+    q: str | None = Query(default=None, max_length=120),
+    unit: str | None = Query(default=None, max_length=80),
+    session: AsyncSession = Depends(get_db),
+    _: User = Depends(require_permission(READ)),
+) -> ApiResponse[dict]:
+    """Dashboard charts (read-only). Quantities are never combined across
+    units; anything that cannot be known is null with a reason."""
+    data = await ImsAnalyticsService(session).analytics(
+        date_from=date_from, date_to=date_to, granularity=granularity,
+        warehouse_id=warehouse_id, category=category, q=q, unit=unit,
+    )
+    return ApiResponse(data=data)
 
 
 @router.get("/delivered", response_model=ApiResponse[dict])

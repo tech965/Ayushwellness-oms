@@ -28,6 +28,8 @@ from app.api.v1.endpoints import (
     dashboard,
     flipkart_sales,
     ims,
+    ims_delivery_report,
+    ims_shipment_stock,
     integrations,
     internal_whatsapp,
     inventory,
@@ -85,6 +87,12 @@ api_router.include_router(customers.router, prefix="/customers", tags=["customer
 api_router.include_router(products.router, prefix="/products", tags=["products"])
 api_router.include_router(inventory.router, prefix="/inventory", tags=["inventory"])
 api_router.include_router(ims.router, prefix="/ims", tags=["ims"])
+api_router.include_router(
+    ims_shipment_stock.router, prefix="/ims/shipment-stock", tags=["ims:shipment-stock"]
+)
+api_router.include_router(
+    ims_delivery_report.router, prefix="/ims/delivery-report", tags=["ims:delivery-report"]
+)
 api_router.include_router(
     cashfree_live.router, prefix="/payments/cashfree/live", tags=["payments:cashfree:live"]
 )

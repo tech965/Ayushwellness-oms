@@ -83,7 +83,7 @@ def _ims_bucket(product_id: str | None, shopify_product_type: str) -> str:
 # product, three flavours encoded in its variants) and a product for
 # Ayurvedic/Nutraceutical. Packaging text is preserved exactly as supplied
 # by the business, not reinterpreted from Shopify's own variant titles
-# (e.g. Beauty Gummies' second SKU is "2 Jars + 2 Jars" here even though
+# (e.g. Beauty Gummies' second SKU is "2 Jars" here even though
 # Shopify's variant title says "2 Jars+2 Free" -- same SKU, business's own
 # wording). Every SKU below was confirmed live against Shopify on
 # 2026-11-17: all 43 exist with these exact codes, nothing invented.
@@ -123,7 +123,7 @@ CURATED_CATALOG: dict[str, list[dict[str, Any]]] = {
         },
         {
             "name": "Beauty Gummies",
-            "skus": [("AW-BV-GM-30", "1 Jar"), ("AW-BV-GM-60", "2 Jars + 2 Jars")],
+            "skus": [("AW-BV-GM-30", "1 Jar"), ("AW-BV-GM-60", "2 Jars")],
         },
         {
             "name": "Lung Care Tablets",
