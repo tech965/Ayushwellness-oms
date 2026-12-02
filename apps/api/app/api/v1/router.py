@@ -71,6 +71,7 @@ from app.api.v1.endpoints import (
 )
 from app.api.v1.webhooks import cashfree as cashfree_webhooks
 from app.api.v1.webhooks import couriers as courier_webhooks
+from app.api.v1.webhooks import delhivery as delhivery_webhooks
 from app.api.v1.webhooks import shiprocket as shiprocket_webhooks
 from app.api.v1.webhooks import shopify as shopify_webhooks
 from app.api.v1.webhooks import whatsapp as whatsapp_webhooks
@@ -244,6 +245,9 @@ api_router.include_router(
 )
 api_router.include_router(
     courier_webhooks.router, prefix="/webhooks/couriers", tags=["webhooks:couriers"]
+)
+api_router.include_router(
+    delhivery_webhooks.router, prefix="/webhooks/couriers", tags=["webhooks:couriers"]
 )
 api_router.include_router(
     cashfree_webhooks.router, prefix="/webhooks/cashfree", tags=["webhooks:cashfree"]

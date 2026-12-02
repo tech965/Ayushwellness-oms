@@ -186,6 +186,35 @@ def normalize_webhook(payload: dict[str, Any]):
     return normalize_scan(ids["awb"], webhook_scan(payload), reference_no=ids["reference_no"])
 
 
+def sanitize_webhook_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """The body that is stored as `WebhookEvent.payload`: the scan fields only,
+    in the documented nested shape, so `normalize_webhook(stored)` yields the
+    same event key as the original. Consignee name, phone and address are never
+    persisted."""
+    ids = extract_webhook_identifiers(payload)
+    scan = webhook_scan(payload)
+    shipment = payload.get("Shipment") if isinstance(payload.get("Shipment"), dict) else payload
+    status: dict[str, Any] = {
+        key: _text(scan.get(key))
+        for key in (
+            "Status",
+            "StatusType",
+            "StatusDateTime",
+            "StatusLocation",
+            "Instructions",
+            "StatusCode",
+        )
+        if _text(scan.get(key))
+    }
+    body: dict[str, Any] = {
+        "AWB": ids["awb"],
+        "ReferenceNo": ids["reference_no"],
+        "NSLCode": _text(shipment.get("NSLCode")) or None,
+        "Status": status,
+    }
+    return {"Shipment": {k: v for k, v in body.items() if v not in (None, "")}}
+
+
 # --- Shipment Tracking API ---------------------------------------------------
 
 

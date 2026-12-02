@@ -81,6 +81,7 @@ from app.models.ims_shipment_stock import (
 from app.models.mixins import SourceSystem
 from app.models.order import Order
 from app.models.shipment import Shipment, ShipmentEvent
+from app.services.ims_delhivery_report import DelhiveryDeliveryReport
 from app.services.ims_delivery_sources import (
     BASIS_DEDUCTION,
     CourierSources,
@@ -820,6 +821,8 @@ class DeliveryReport:
                 sources, date_from, date_to, parcels, delivered_scans, rto_scans,
                 set(counted_delivered),
             ),
+            # Additive and separate: never part of any figure above or below.
+            "delhivery": await DelhiveryDeliveryReport(self.session).build(date_from, date_to),
             "warnings": {
                 "delivered_undated": await self._undated(ShipmentStatus.DELIVERED),
                 "rto_delivered_undated": await self._undated(ShipmentStatus.RTO_DELIVERED),
