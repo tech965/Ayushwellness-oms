@@ -13,6 +13,7 @@ import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
 
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import ConflictError, IntegrationError, NotFoundError
@@ -919,6 +920,19 @@ class OrderService:
                     entity_id=str(order.id),
                     metadata={"source_system": source_system, "details": exc.details},
                 )
+            except DBAPIError as exc:
+                # An infrastructure/schema failure (e.g. a reservation-table
+                # migration not yet applied in this environment) is never a
+                # genuine "insufficient stock" rejection -- re-raised as
+                # `IntegrationError` so `SyncService`'s per-record handler
+                # classifies it as retryable (`app.integrations.retry.
+                # is_retryable_error_type`) instead of the generic,
+                # non-retryable `"validation_error"` bucket a bare
+                # `DBAPIError` would otherwise fall into.
+                raise IntegrationError(
+                    "Reservation failed due to an infrastructure/schema error.",
+                    details={"error_type": "integration_error"},
+                ) from exc
 
         await self.payments.upsert_by_external_id(
             source_system=source_system,
