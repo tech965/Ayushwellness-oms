@@ -60,18 +60,11 @@ from app.models.integration import IntegrationCode
 from app.repositories.integration import IntegrationRepository
 from app.services.cashfree_gateway_sync_service import CashfreeGatewaySyncService
 from app.services.cashfree_payment_service import CashfreePaymentService
-from app.services.cashfree_webhook_diagnostics import register_cashfree_diagnostic_handlers
+from app.services.cashfree_webhook_diagnostics import log_cashfree_payload_shape
 from app.services.webhook_service import WebhookService
 
 router = APIRouter()
 logger = get_logger(__name__)
-
-# TEMPORARY -- see app.services.cashfree_webhook_diagnostics for scope and
-# removal condition. Registers a presence-only diagnostic handler for the
-# three recognized Cashfree payment webhook types; does not change this
-# endpoint's own signature verification, deduplication, or acknowledgement
-# behavior below.
-register_cashfree_diagnostic_handlers()
 
 
 @router.post("/payment", status_code=200)
@@ -148,6 +141,16 @@ async def receive_cashfree_payment_webhook(
     if event_type in RECOGNIZED_WEBHOOK_TYPES and cashfree_order_id is None:
         logger.warning("cashfree_webhook_malformed_payload", reason="missing_order_id")
         raise HTTPException(status_code=400, detail="Payload is missing data.order.order_id.")
+
+    # TEMPORARY -- see app.services.cashfree_webhook_diagnostics for scope and
+    # removal condition. Called directly here (not via the live-mode-only
+    # `process_live_webhook` dispatch) so it runs exactly once per delivery
+    # regardless of `SHOPIFY_LIVE_MODE` -- production evidence showed the
+    # live-mode-gated version never ran because this deployment's payment
+    # webhook took the non-live-mode path below. Never changes signature
+    # verification, deduplication, or acknowledgement behavior.
+    if event_type in RECOGNIZED_WEBHOOK_TYPES:
+        await log_cashfree_payload_shape(session, str(event_type), payload)
 
     if settings.SHOPIFY_LIVE_MODE:
         # API-first: signature already verified above. Payment state is read
