@@ -1,6 +1,6 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query"
 
-import { apiClient } from "@/lib/api-client"
+import { apiClient, REPORT_TIMEOUT_MS } from "@/lib/api-client"
 import type { ApiResponse } from "@/types/api"
 import type { CohortMonth, CohortQuery, OrderCohortReport } from "@/types/ims-order-cohort"
 
@@ -19,7 +19,7 @@ export function useCohortMonths() {
   return useQuery({
     queryKey: ["ims", "order-cohort", "months"],
     queryFn: async () => {
-      const res = await apiClient.get<ApiResponse<{ months: CohortMonth[] }>>(`${BASE}/months`)
+      const res = await apiClient.get<ApiResponse<{ months: CohortMonth[] }>>(`${BASE}/months`, { timeout: REPORT_TIMEOUT_MS })
       if (res.data.data === null) throw new Error("Empty response")
       return res.data.data.months
     },
@@ -32,7 +32,7 @@ export function useOrderCohort(query: CohortQuery, enabled = true) {
   return useQuery({
     queryKey: ["ims", "order-cohort", query],
     queryFn: async () => {
-      const res = await apiClient.get<ApiResponse<OrderCohortReport>>(BASE, { params: params(query) })
+      const res = await apiClient.get<ApiResponse<OrderCohortReport>>(BASE, { params: params(query), timeout: REPORT_TIMEOUT_MS })
       if (res.data.data === null) throw new Error("Empty response")
       return res.data.data
     },
@@ -48,7 +48,7 @@ export async function downloadOrderCohort(query: CohortQuery) {
   const { page, page_size, ...filters } = query
   void page
   void page_size
-  const res = await apiClient.get(`${BASE}/export`, { params: params(filters as CohortQuery), responseType: "blob" })
+  const res = await apiClient.get(`${BASE}/export`, { params: params(filters as CohortQuery), responseType: "blob", timeout: REPORT_TIMEOUT_MS })
   const url = URL.createObjectURL(res.data as Blob)
   const a = document.createElement("a")
   a.href = url
