@@ -7,6 +7,10 @@ import type { ApiErrorResponse, ApiResponse } from "@/types/api"
 const ACCESS_TOKEN_STORAGE_KEY = "oms_access_token"
 const REFRESH_TOKEN_STORAGE_KEY = "oms_refresh_token"
 
+/** The IMS reports read whole snapshot tables and can take far longer than the
+ * default request timeout. */
+export const REPORT_TIMEOUT_MS = 90_000
+
 /**
  * Central axios instance for all backend calls. Auth token attachment,
  * 401-triggered refresh, and error normalization are wired here so every
