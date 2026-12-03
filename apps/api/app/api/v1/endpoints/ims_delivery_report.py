@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from fastapi.responses import Response
 from sqlalchemy import inspect
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,15 +18,19 @@ from app.db.session import get_db
 from app.dependencies.auth import require_permission
 from app.models.auth import User
 from app.schemas.response import ApiResponse
-from app.services import ims_delivered_products, ims_shopify_delivered
+from app.services import ims_delivered_products, ims_order_cohort, ims_shopify_delivered
 from app.services.ims_delivery_report import DeliveryReport, to_xlsx
 
 READ = "ims.read"
 
 # Tables added by migrations d7a1c3e5f9b2, e8b2d4f6a1c3 and f1a9c7d3b5e2.
 REPORT_TABLES = (
-    "commerce_order_snapshots", "commerce_variant_snapshots", "courier_fetch_runs",
-    "courier_shipment_snapshots", "ims_rto_receipt_lines", "ims_rto_receipts",
+    "commerce_order_snapshots",
+    "commerce_variant_snapshots",
+    "courier_fetch_runs",
+    "courier_shipment_snapshots",
+    "ims_rto_receipt_lines",
+    "ims_rto_receipts",
     "ims_rto_reconciliations",
 )
 _schema_ready = False
@@ -77,7 +81,9 @@ async def export_delivery_report(
     _: User = Depends(require_permission(READ)),
 ) -> Response:
     data = await DeliveryReport(session).build(
-        date_from=date_from, date_to=date_to, include_audit=include_audit,
+        date_from=date_from,
+        date_to=date_to,
+        include_audit=include_audit,
         full_exceptions=True,
     )
     f = data["filters"]
@@ -146,3 +152,79 @@ async def export_rto_products(
     _: User = Depends(require_permission(READ)),
 ) -> Response:
     return await _export("rto", date_from, date_to, session)
+
+
+# ------------------------------------------------------------- monthly order cohort
+@router.get("/order-cohort/months", response_model=ApiResponse[dict])
+async def order_cohort_months(
+    session: AsyncSession = Depends(get_db),
+    _: User = Depends(require_permission(READ)),
+) -> ApiResponse[dict]:
+    """The IST months that have stored Shopify orders (newest first), for the month picker."""
+    return ApiResponse(data={"months": await ims_order_cohort.available_months(session)})
+
+
+@router.get("/order-cohort", response_model=ApiResponse[dict])
+async def order_cohort(
+    month: str | None = Query(default=None, description="IST month, e.g. 2026-11"),
+    q: str | None = Query(default=None, max_length=64, description="Order number contains"),
+    product: str | None = Query(default=None, max_length=120),
+    sku: str | None = Query(default=None, max_length=64),
+    status: str | None = Query(default=None, max_length=32),
+    order_date: date | None = Query(default=None, alias="date", description="IST order date"),
+    exception_q: str | None = Query(default=None, max_length=120),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    session: AsyncSession = Depends(get_db),
+    _: User = Depends(require_permission(READ)),
+) -> ApiResponse[dict]:
+    """Every order placed in an IST month (the cohort stays fixed by order creation time), with
+    its current delivery status and product-wise IMS quantities. Read only."""
+    return ApiResponse(
+        data=await ims_order_cohort.build(
+            session,
+            month,
+            q=q,
+            product=product,
+            sku=sku,
+            status=status,
+            day=order_date,
+            exception_q=exception_q,
+            page=page,
+            page_size=page_size,
+        )
+    )
+
+
+@router.get("/order-cohort/export")
+async def export_order_cohort(
+    month: str | None = None,
+    q: str | None = Query(default=None, max_length=64),
+    product: str | None = Query(default=None, max_length=120),
+    sku: str | None = Query(default=None, max_length=64),
+    status: str | None = Query(default=None, max_length=32),
+    order_date: date | None = Query(default=None, alias="date"),
+    exception_q: str | None = Query(default=None, max_length=120),
+    session: AsyncSession = Depends(get_db),
+    _: User = Depends(require_permission(READ)),
+) -> Response:
+    """The six-sheet Excel of the same report, with the same filters applied to the order and
+    exception sheets."""
+    data = await ims_order_cohort.build(
+        session,
+        month,
+        q=q,
+        product=product,
+        sku=sku,
+        status=status,
+        day=order_date,
+        exception_q=exception_q,
+        full=True,
+    )
+    return Response(
+        content=ims_order_cohort.to_xlsx(data),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="order-cohort_{data["month"]}.xlsx"'
+        },
+    )
