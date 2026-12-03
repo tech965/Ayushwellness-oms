@@ -2331,8 +2331,13 @@ class IMSService:
                     loc["id"]: sum(s["by_warehouse"][loc["id"]] for s in sku_rows)
                     for loc in locations
                 }
-                found = (sku_index[s["sku"]] for s in sku_rows if s["found_in_catalog"])
-                image_url = next((p["image_url"] for p, _ in found), None)
+                found = [sku_index[s["sku"]][0] for s in sku_rows if s["found_in_catalog"]]
+                # A pack size is often a draft or duplicate listing with no photo:
+                # use another pack's, else a same-titled listing's.
+                titles = {p["title"] for p in found}
+                same_title = (p for p in snap.products if p["title"] in titles)
+                listings = [*found, *same_title]
+                image_url = next((p["image_url"] for p in listings if p["image_url"]), None)
                 packaging_options = [
                     {
                         "sku": s["sku"],
