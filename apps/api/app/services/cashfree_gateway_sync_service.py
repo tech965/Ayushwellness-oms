@@ -239,7 +239,20 @@ class CashfreeGatewaySyncService:
                 GatewaySyncState.gateway == GATEWAY,
                 (GatewaySyncState.lock_until.is_(None)) | (GatewaySyncState.lock_until < now),
             )
-            .values(lock_until=now + LOCK_TTL)
+            # `last_status="running"` only on the row the lock is actually
+            # acquired on, in the same statement/transaction as the lock
+            # itself -- diagnostic only (see `status()`'s identical
+            # "running" DISPLAY, computed live from `lock_until` and never
+            # persisted before this). Without it, a process killed after
+            # acquiring the lock (OOM, hard time limit, deploy restart)
+            # leaves `last_status` at its stale pre-run value forever,
+            # indistinguishable from "never picked up by any worker" once
+            # the lock also expires -- both read back as the same generic
+            # QUEUE_EXPIRED_MESSAGE. Persisting "running" here doesn't fix
+            # that ambiguity by itself, but it is the prerequisite: a row
+            # that reads "running" with an expired `lock_until` now proves
+            # a worker did start, which "queued:<ts>" alone never could.
+            .values(lock_until=now + LOCK_TTL, last_status="running")
         )
         await self.session.commit()
         return bool(result.rowcount)
@@ -452,6 +465,7 @@ class CashfreeGatewaySyncService:
         total_steps = 3
         try:
             legacy = CashfreeSyncService(self.session)
+            settlement_ids: list[str] = []
             for name, runner in (
                 ("transactions", legacy.sync_transactions),
                 ("settlements", legacy.sync_settlements),
@@ -460,6 +474,8 @@ class CashfreeGatewaySyncService:
                     res = await runner(window_from, window_to)
                     steps[name] = res.model_dump()
                     ok_steps += 1
+                    if name == "settlements":
+                        settlement_ids = res.settlement_ids
                 except IntegrationError as exc:
                     await self.session.rollback()
                     kind = (exc.details or {}).get("error_type")
@@ -467,8 +483,14 @@ class CashfreeGatewaySyncService:
                     errors.append(f"{name}: {_safe_error(exc.message)}")
                     steps[name] = {"error": _safe_error(exc.message)}
             try:
+                # Chains straight off the settlements step's own
+                # `cf_settlement_id`s, per Cashfree's documented pattern
+                # (fetch settlements, then pull the transaction-level recon
+                # for exactly those ids) -- never re-derives a date range
+                # for `/settlement/recon` independently of what `/settlements`
+                # actually found this run.
                 steps["settlement_lines"] = await self._sync_lines(
-                    config, window_from, window_to, user_id
+                    config, settlement_ids, user_id
                 )
                 ok_steps += 1
             except CashfreeApiError as exc:
@@ -553,10 +575,18 @@ class CashfreeGatewaySyncService:
     async def _sync_lines(
         self,
         config: CashfreeConfig,
-        window_from: datetime,
-        window_to: datetime,
+        settlement_ids: list[str],
         user_id: Any,
     ) -> dict[str, Any]:
+        """Transaction-level `/settlement/recon` rows, chained off the
+        `cf_settlement_id`s the `settlements` step (`/settlements`) just
+        found this run -- per Cashfree's own documented reconciliation
+        pattern (fetch settlements, then pull each settlement's recon
+        breakdown), never an independent date-range query against this
+        endpoint. `settlement_ids` empty (no settlements this run, or that
+        step failed) means nothing to recon -- zero pages, not a guessed
+        date-range fallback.
+        """
         client = CashfreeClient(config)
         counts = {
             "fetched": 0,
@@ -568,88 +598,89 @@ class CashfreeGatewaySyncService:
             "bank_links": 0,
             "pages": 0,
         }
-        start = window_from.strftime("%Y-%m-%dT%H:%M:%SZ")
-        end = window_to.strftime("%Y-%m-%dT%H:%M:%SZ")
         lots = await self._lot_status_map()
         matcher = PrepaidRemittanceReconciliationService(self.session)
-        cursor: str | None = None
         now = _now()
         try:
-            for _ in range(MAX_PAGES_PER_RUN):
-                response = await client.get_settlement_reconciliation(
-                    start_date=start, end_date=end, cursor=cursor
-                )
-                counts["pages"] += 1
-                rows, cursor = extract_settlement_rows(response)
-                counts["fetched"] += len(rows)
+            for id_chunk in chunks(sorted(set(settlement_ids))):
+                cursor: str | None = None
+                for _ in range(MAX_PAGES_PER_RUN):
+                    response = await client.get_settlement_reconciliation(
+                        cf_settlement_ids=list(id_chunk), cursor=cursor
+                    )
+                    counts["pages"] += 1
+                    rows, cursor = extract_settlement_rows(response)
+                    counts["fetched"] += len(rows)
 
-                parsed: dict[str, dict[str, Any]] = {}
-                for raw in rows:
-                    line = normalize_settlement_recon_row(raw)
-                    if line is None:
-                        counts["skipped_incomplete"] += 1
-                        continue
-                    parsed[_line_key(line)] = line
+                    parsed: dict[str, dict[str, Any]] = {}
+                    for raw in rows:
+                        line = normalize_settlement_recon_row(raw)
+                        if line is None:
+                            counts["skipped_incomplete"] += 1
+                            continue
+                        parsed[_line_key(line)] = line
 
-                existing: dict[str, GatewaySettlementLine] = {}
-                for part in chunks(sorted(parsed)):
-                    for found in (
-                        (
-                            await self.session.execute(
-                                select(GatewaySettlementLine).where(
-                                    GatewaySettlementLine.dedupe_key.in_(list(part))
+                    existing: dict[str, GatewaySettlementLine] = {}
+                    for part in chunks(sorted(parsed)):
+                        for found in (
+                            (
+                                await self.session.execute(
+                                    select(GatewaySettlementLine).where(
+                                        GatewaySettlementLine.dedupe_key.in_(list(part))
+                                    )
                                 )
                             )
-                        )
-                        .scalars()
-                        .all()
-                    ):
-                        existing[found.dedupe_key] = found
+                            .scalars()
+                            .all()
+                        ):
+                            existing[found.dedupe_key] = found
 
-                added: list[GatewaySettlementLine] = []
-                for key, line in parsed.items():
-                    fields = {k: v for k, v in line.items() if k != "event_id"}
-                    fields["line_status"] = derive_line_status(
-                        line.get("line_status"),
-                        lots.get(line.get("cf_settlement_id") or ""),
-                        bool(line.get("settlement_reference")),
-                    )
-                    current = existing.get(key)
-                    if current is None:
-                        obj = GatewaySettlementLine(
-                            gateway=GATEWAY_LABEL,
-                            dedupe_key=key,
-                            source="api",
-                            synced_at=now,
-                            **fields,
+                    added: list[GatewaySettlementLine] = []
+                    for key, line in parsed.items():
+                        fields = {k: v for k, v in line.items() if k != "event_id"}
+                        fields["line_status"] = derive_line_status(
+                            line.get("line_status"),
+                            lots.get(line.get("cf_settlement_id") or ""),
+                            bool(line.get("settlement_reference")),
                         )
-                        self.session.add(obj)
-                        added.append(obj)
-                        counts["new"] += 1
-                        continue
-                    changed = any(getattr(current, k) != fields.get(k) for k in _COMPARE_FIELDS)
-                    # Never clobber a real value with "missing" on a re-sync.
-                    if changed:
-                        for k in _COMPARE_FIELDS:
-                            new_value = fields.get(k)
-                            if new_value is None and getattr(current, k) is not None:
-                                continue
-                            setattr(current, k, new_value)
-                        current.raw_row = fields.get("raw_row")
-                        counts["updated"] += 1
-                    else:
-                        counts["unchanged"] += 1
-                    current.synced_at = now
-                    if current.matched_order_id is None:
-                        added.append(current)
-                await self.session.flush()
-                if added:
-                    counts["auto_matched"] += await matcher.match_lines(added)
-                await self.session.commit()
-                if cursor is None or not rows:
-                    break
-            else:
-                logger.warning("cashfree_settlement_lines_page_cap_reached")
+                        current = existing.get(key)
+                        if current is None:
+                            obj = GatewaySettlementLine(
+                                gateway=GATEWAY_LABEL,
+                                dedupe_key=key,
+                                source="api",
+                                synced_at=now,
+                                **fields,
+                            )
+                            self.session.add(obj)
+                            added.append(obj)
+                            counts["new"] += 1
+                            continue
+                        changed = any(
+                            getattr(current, k) != fields.get(k) for k in _COMPARE_FIELDS
+                        )
+                        # Never clobber a real value with "missing" on a re-sync.
+                        if changed:
+                            for k in _COMPARE_FIELDS:
+                                new_value = fields.get(k)
+                                if new_value is None and getattr(current, k) is not None:
+                                    continue
+                                setattr(current, k, new_value)
+                            current.raw_row = fields.get("raw_row")
+                            counts["updated"] += 1
+                        else:
+                            counts["unchanged"] += 1
+                        current.synced_at = now
+                        if current.matched_order_id is None:
+                            added.append(current)
+                    await self.session.flush()
+                    if added:
+                        counts["auto_matched"] += await matcher.match_lines(added)
+                    await self.session.commit()
+                    if cursor is None or not rows:
+                        break
+                else:
+                    logger.warning("cashfree_settlement_lines_page_cap_reached")
         finally:
             await client.aclose()
 

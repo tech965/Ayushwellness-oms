@@ -1,0 +1,1377 @@
+﻿Rev: b6d8f0a2c4e6 (head)
+Parent: a3c5e7b9d1f2
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\b6d8f0a2c4e6_commerce_order_created_index.py
+
+    Index Shopify order snapshots by creation time, for the monthly order cohort report
+    
+    Revision ID: b6d8f0a2c4e6
+    Revises: a3c5e7b9d1f2
+    Create Date: 2026-12-02 18:00:00.000000
+    
+    Additive only: one non-unique btree index on `commerce_order_snapshots`
+    (`provider`, `order_created_at`). No table, column or row is changed, nothing is
+    back-filled and no stock is moved. The monthly cohort report selects every order
+    placed in an IST month with a range filter on `order_created_at`; without this
+    index that is a scan of the whole snapshot table.
+    
+    Downgrade drops only this index.
+
+Rev: a3c5e7b9d1f2
+Parent: f1a9c7d3b5e2
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\a3c5e7b9d1f2_ims_shipment_source_warehouse.py
+
+    Record which warehouse supplied each courier shipment
+    
+    Revision ID: a3c5e7b9d1f2
+    Revises: f1a9c7d3b5e2
+    Create Date: 2026-12-02 15:00:00.000000
+    
+    Additive only: one nullable column on `ims_shipment_stock`. No row is changed,
+    nothing is back-filled and no stock is moved. A shipment without a recorded
+    warehouse keeps the earlier behaviour (warehouse 402).
+    
+    Downgrade refuses to run once any shipment has a recorded warehouse.
+
+Rev: f1a9c7d3b5e2
+Parent: e8b2d4f6a1c3
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\f1a9c7d3b5e2_ims_rto_receipts.py
+
+    NimbusPost return receipts without a deduction, and their reconciliation
+    
+    Revision ID: f1a9c7d3b5e2
+    Revises: e8b2d4f6a1c3
+    Create Date: 2026-12-02 10:00:00.000000
+    
+    Additive only: three new tables. No existing table or row is changed, nothing
+    is back-filled and no stock is moved.
+    
+    Downgrade refuses to run once any receipt exists: it is the only record of what
+    physically came back.
+
+Rev: e8b2d4f6a1c3
+Parent: d7a1c3e5f9b2
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\e8b2d4f6a1c3_commerce_report_snapshots.py
+
+    sales-channel order and variant snapshots for the product reports
+    
+    Revision ID: e8b2d4f6a1c3
+    Revises: d7a1c3e5f9b2
+    Create Date: 2026-12-01 20:00:00.000000
+    
+    Additive only: two new reporting tables. No existing table or row is changed
+    and no stock is moved. Downgrade drops only these two tables, which can be
+    filled again from the sales channel.
+
+Rev: d7a1c3e5f9b2
+Parent: c5e9a2f7b4d1
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\d7a1c3e5f9b2_courier_report_snapshots.py
+
+    courier shipment snapshots for the Delivered & RTO Report
+    
+    Revision ID: d7a1c3e5f9b2
+    Revises: c5e9a2f7b4d1
+    Create Date: 2026-12-01 18:00:00.000000
+    
+    Additive only: two new reporting tables. No existing table or row is changed
+    and no stock is moved. Downgrade drops only these two tables, which can be
+    filled again from the courier.
+
+Rev: c5e9a2f7b4d1
+Parent: a8c4e6f0b2d9
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\c5e9a2f7b4d1_ims_shipment_stock.py
+
+    warehouse 402 shipment stock (Shiprocket)
+    
+    Revision ID: c5e9a2f7b4d1
+    Revises: a8c4e6f0b2d9
+    Create Date: 2026-11-30 18:00:00.000000
+    
+    Additive only: five new tables, one nullable column on `ims_ledger`, and two
+    more allowed `ims_ledger.movement_type` values. No existing row is changed and
+    no stock is moved. Applying it does NOT activate anything.
+    
+    Downgrade refuses to run once any shipment stock has moved: the ledger is
+    append-only and those rows could not be kept.
+
+Rev: a8c4e6f0b2d9 (mergepoint)
+Merges: 7f3a9c2e5d81, f2b8d4a6c0e1
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\a8c4e6f0b2d9_merge_rto_verification_and_shiprocket_finance.py
+
+    merge: RTO warehouse verification + payment reconciliation chain
+    
+    Revision ID: a8c4e6f0b2d9
+    Revises: 7f3a9c2e5d81, f2b8d4a6c0e1
+    Create Date: 2026-11-26 19:00:00.000000
+    
+    Joins the two branches that both start from `b4d8e2a6c1f7`:
+    
+    * `7f3a9c2e5d81` -- RTO warehouse verification / legacy order reservation
+    * `c9e1a5d3f7b2 -> d3b5f7a9c1e2 -> e7a1c3b5d9f4 -> f2b8d4a6c0e1` -- payment
+      reconciliation, Cashfree sync, manual bank verification, Shiprocket finance
+    
+    The two touch different tables, so this revision changes no schema. No
+    existing migration is edited.
+
+Rev: 7f3a9c2e5d81
+Parent: b4d8e2a6c1f7
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\7f3a9c2e5d81_rto_warehouse_verification_and_legacy_.py
+
+    RTO warehouse verification + legacy order reservation
+    
+    Revision ID: 7f3a9c2e5d81
+    Revises: b4d8e2a6c1f7
+    Create Date: 2026-11-24 00:00:00.000000
+    
+    Module 1 ù completes the remaining Module 1 requirements:
+    
+    1. `rtos`: adds warehouse-verification columns (`restock_status`,
+       `verified_at`, `verified_by_user_id`, `accepted_quantity`,
+       `rejected_quantity`). `restock_status` defaults `not_applicable` for
+       every existing row -- no historical RTO is retroactively flagged
+       AWAITING_VERIFICATION; only a FUTURE courier RECEIVED status (handled
+       by `RTOService._apply_status_change`, going forward) sets it.
+    2. `inventory_movements`: replaces the single 3-column unique constraint
+       `uq_inventory_movements_variant_order_type` with two PARTIAL unique
+       indexes -- DISPATCH idempotency unchanged (same columns, now scoped
+       to DISPATCH rows only), RTO_RESTOCK idempotency now keyed by `rto_id`
+       (receipt-level) instead of `order_id`, so a second shipment/RTO on
+       the same order+variant can restock its own receipt. See
+       `app.models.inventory.InventoryMovement`'s module docstring.
+    3. `order_inventory_reservations`: new table, FK'd directly to the
+       ACTIVE legacy `orders`/`product_variants` (never the dormant
+       `order_workflow`/API-first architecture) -- the legacy order-placement
+       "soft hold" reservation ledger. See `app.models.order_reservation`.
+    
+    Additive except for #2's constraint swap; no existing row in any table
+    is deleted or rewritten. Postgres is the only deployment target for the
+    partial-index DDL below (SQLite's equivalent partial index is created
+    automatically by SQLAlchemy's `Index(..., sqlite_where=...)` at
+    `Base.metadata.create_all()` time for the test suite -- this migration
+    only needs to express it for Postgres).
+
+Rev: f2b8d4a6c0e1
+Parent: e7a1c3b5d9f4
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\f2b8d4a6c0e1_shiprocket_finance.py
+
+    shiprocket shipment charges and COD payout summaries
+    
+    Revision ID: f2b8d4a6c0e1
+    Revises: e7a1c3b5d9f4
+    Create Date: 2026-11-26 18:00:00.000000
+    
+    Additive and reversible: two new tables. No existing table is touched.
+
+Rev: e7a1c3b5d9f4
+Parent: d3b5f7a9c1e2
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\e7a1c3b5d9f4_manual_bank_verification.py
+
+    manual bank verification evidence (Modules 6 & 7)
+    
+    Revision ID: e7a1c3b5d9f4
+    Revises: d3b5f7a9c1e2
+    Create Date: 2026-11-26 12:00:00.000000
+    
+    Additive and reversible. Two nullable columns: the bank reference an ADMIN
+    checked on a manual bank link, and the mandatory reason on a Shiprocket
+    remittance bank verification. Existing rows are left unchanged.
+
+Rev: d3b5f7a9c1e2
+Parent: c9e1a5d3f7b2
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\d3b5f7a9c1e2_gateway_api_sync.py
+
+    gateway API synchronisation (Module 7, Cashfree)
+    
+    Revision ID: d3b5f7a9c1e2
+    Revises: c9e1a5d3f7b2
+    Create Date: 2026-11-24 12:00:00.000000
+    
+    Additive and reversible. Adds four nullable/defaulted columns to
+    `gateway_settlement_lines` (source, cf_settlement_id, event_type,
+    synced_at) and one new table, `gateway_sync_states` (last sync / last
+    success / lock per gateway). Existing uploaded rows keep source='upload'.
+    No financial row is written.
+
+Rev: c9e1a5d3f7b2
+Parent: b4d8e2a6c1f7
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\c9e1a5d3f7b2_remittance_reconciliation.py
+
+    remittance reconciliation (Modules 6 & 7)
+    
+    Revision ID: c9e1a5d3f7b2
+    Revises: b4d8e2a6c1f7
+    Create Date: 2026-11-24 00:00:00.000000
+    
+    Additive and reversible. Six new tables (preserved uploaded files, bank
+    credits, COD remittance lines, gateway settlement lines, bank-credit links,
+    manual adjustments) and two new permissions (`reconciliation.upload`,
+    `reconciliation.adjust`) granted to ADMIN only (other roles need an
+    explicit, separate authorization). No existing table is altered and no
+    financial row is written.
+    
+    `downgrade()` drops only the six new tables. The two permission rows are
+    left in place on purpose (they may already be assigned to users; leaving an
+    unused permission is harmless).
+
+Rev: b4d8e2a6c1f7 (branchpoint)
+Parent: a3f9c1d7b2e4
+Branches into: 7f3a9c2e5d81, c9e1a5d3f7b2
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\b4d8e2a6c1f7_shiprocket_wallet.py
+
+    shiprocket wallet
+    
+    Revision ID: b4d8e2a6c1f7
+    Revises: a3f9c1d7b2e4
+    Create Date: 2026-11-19 00:00:00.000000
+    
+    Additive only: three new tables (balance snapshots, wallet transaction
+    ledger, pre-assignment wallet checks). No existing table is touched.
+
+Rev: a3f9c1d7b2e4
+Parent: c3d9f1a7e5b2
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\a3f9c1d7b2e4_cod_remittances.py
+
+    cod remittances
+    
+    Revision ID: a3f9c1d7b2e4
+    Revises: c3d9f1a7e5b2
+    Create Date: 2026-11-18 00:00:00.000000
+    
+    Additive only: one new table backing `CodRemittance`.
+
+Rev: c3d9f1a7e5b2
+Parent: b7e4c2a9d1f3
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\c3d9f1a7e5b2_seed_ims_permissions_and_roles.py
+
+    seed IMS permissions and roles
+    
+    Revision ID: c3d9f1a7e5b2
+    Revises: b7e4c2a9d1f3
+    Create Date: 2026-11-15 00:00:00.000000
+    
+    Why a migration: the IMS roles used to be created only by running
+    `scripts/seed.py` by hand, so any database that ran `alembic upgrade head`
+    but not the seed (the usual deploy path) had IMS tables but no IMS roles --
+    Administration -> Roles and the New User modal, which just render
+    `GET /roles`, never showed them.
+    
+    Idempotent and non-destructive: every row is inserted only if it does not
+    already exist (matched on `permissions.code`, `roles.name` and the
+    role/permission pair). Existing roles are never renamed, re-described or
+    stripped of permissions; nothing is deleted. `scripts/seed.py` defines the
+    same grants, so running both is safe.
+    
+    Grants:
+      IMS_USER           ims.read, ims.stock.write
+      INVENTORY_STAFF    ims.read, ims.stock.write
+      INVENTORY_MANAGER  ims.read, ims.stock.write, ims.manage
+      ADMIN (if present) ims.read, ims.stock.write, ims.manage
+
+Rev: b7e4c2a9d1f3 (mergepoint)
+Merges: a1b2c3d4e5f6, d8f3a1c6e9b4
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\b7e4c2a9d1f3_merge_ims_and_amazon_heads.py
+
+    merge IMS and Amazon heads
+    
+    Revision ID: b7e4c2a9d1f3
+    Revises: a1b2c3d4e5f6, d8f3a1c6e9b4
+    Create Date: 2026-11-15 00:00:00.000000
+    
+    No-op merge: the IMS migration (`a1b2c3d4e5f6`) and the Amazon integration
+    migration (`d8f3a1c6e9b4`) both descend from `f1b7d3a9c5e2` and diverged into
+    two heads once both branches reached `main`. This reconciles them into one
+    head so `alembic upgrade head` is unambiguous.
+
+Rev: a1b2c3d4e5f6
+Parent: f1b7d3a9c5e2
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\a1b2c3d4e5f6_inventory_management_system.py
+
+    inventory management system (IMS) tables
+    
+    Revision ID: a1b2c3d4e5f6
+    Revises: f1b7d3a9c5e2
+    Create Date: 2026-11-15 00:00:00.000000
+    
+    Additive only. Nothing existing is altered except four new, defaulted
+    columns on `warehouses` (address, description, sort_order, is_ims).
+    
+    * Four IMS warehouse slots are inserted (configuration, not stock):
+      Royal Palm 251, Royal Palm 310, Aayush Wellness Ltd. Office 402, and an
+      unconfigured, inactive "Warehouse 4" slot whose name/code staff set later.
+    * No inventory quantity is created. Opening balances are loaded through the
+      IMS opening-balance endpoint once verified.
+    * `ims_ledger` / `ims_adjustments` are append-only: a PostgreSQL trigger
+      rejects UPDATE and DELETE.
+
+Rev: d8f3a1c6e9b4
+Parent: f1b7d3a9c5e2
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\d8f3a1c6e9b4_whatsapp_automation.py
+
+    whatsapp_automation: contacts, groups, schedules, queue, windows
+    
+    Revision ID: d8f3a1c6e9b4
+    Revises: f1b7d3a9c5e2
+    Create Date: 2026-11-10 00:00:00.000000
+    
+    Additive only -- 7 new tables, nothing existing touched. Written by hand
+    (not autogenerated: the local dev DB was behind head and this session's
+    sandbox denied `alembic upgrade head` as a "modify shared resources"
+    action, so autogenerate's diff against a live DB wasn't available this
+    run) directly from `app.models.whatsapp_automation`'s column
+    definitions -- verify this migration's columns against that module if
+    the two ever need to be reconciled.
+
+Rev: f1b7d3a9c5e2 (branchpoint)
+Parent: e8a3c1f7b5d2
+Branches into: a1b2c3d4e5f6, d8f3a1c6e9b4
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\f1b7d3a9c5e2_inventory_architecture.py
+
+    inventory architecture: warehouses, provider variant mappings, reservations
+    
+    Revision ID: f1b7d3a9c5e2
+    Revises: e8a3c1f7b5d2
+    Create Date: 2026-11-09 00:00:00.000000
+    
+    Additive. No existing inventory row is changed or removed:
+    
+    * `warehouses`: one default warehouse (`MAIN`) is inserted.
+    * `provider_variant_mappings`: (provider, external_variant_id) -> internal
+      `product_variants.id`, backfilled for Shopify from the identifiers already
+      on `product_variants` / `products`. Identifiers only -- no catalogue data.
+      Unique on (provider, external_variant_id) and on (provider, variant_id).
+    * `inventory_reservations`: stock set aside per (variant, order); unique so
+      a duplicate reserve can never double-hold; quantity > 0; status checked.
+    * `inventory_movements.warehouse_id`: nullable FK, backfilled to the default
+      warehouse for every historical movement (history is otherwise untouched).
+    
+    Postgres is the only deployment target; CHECK constraints are portable.
+    Downgrade drops the new objects and the new column; historical movements
+    are unchanged by either direction.
+
+Rev: e8a3c1f7b5d2
+Parent: d6e2b9a4c7f1
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\e8a3c1f7b5d2_checkout_workflow.py
+
+    checkout_workflow: OMS-owned abandoned-checkout reference
+    
+    Revision ID: e8a3c1f7b5d2
+    Revises: d6e2b9a4c7f1
+    Create Date: 2026-11-08 00:00:00.000000
+    
+    Additive. Creates `checkout_workflow` (reference + OMS notes/conversion
+    bookkeeping, no customer or checkout data), backfills one row per existing
+    `abandoned_checkouts` row REUSING its id, then re-points
+    `checkout_assignments.checkout_id` and `checkout_call_attempts.checkout_id`
+    from `abandoned_checkouts.id` to `checkout_workflow.id`. Existing values are
+    unchanged, so every historical assignment and call attempt keeps matching.
+    Aborts (transactionally) if any checkout is left without its workflow row.
+    Nothing is deleted; `abandoned_checkouts` is untouched.
+    
+    Postgres-only. Downgrade restores the original FKs as NOT VALID and drops
+    `checkout_workflow`.
+
+Rev: d6e2b9a4c7f1
+Parent: c5a1d7e3f9b2
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\d6e2b9a4c7f1_shipment_refs.py
+
+    shipment_refs: identifier-only Shiprocket references
+    
+    Revision ID: d6e2b9a4c7f1
+    Revises: c5a1d7e3f9b2
+    Create Date: 2026-11-08 00:00:00.000000
+    
+    Additive. Creates `shipment_refs` (identifiers + OMS bookkeeping only, no
+    status/tracking/payload), backfills one row per existing `shipments` row
+    REUSING `shipments.id`, then re-points the inventory ledger's links
+    (`inventory_movements.order_id` -> `order_workflow.id`,
+    `inventory_movements.shipment_id` -> `shipment_refs.id`) so stock movements
+    work for live-only orders and keep matching every historical row (the ids
+    are unchanged). `inventory_movements.rto_id` keeps its FK to `rtos`
+    (historical only). No row is deleted or rewritten; the migration aborts if
+    any referenced row is missing its replacement.
+    
+    Postgres-only. Downgrade restores the original FKs as NOT VALID and drops
+    `shipment_refs`.
+
+Rev: c5a1d7e3f9b2
+Parent: b4f8a2c6d1e9
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\c5a1d7e3f9b2_webhook_deliveries.py
+
+    webhook_deliveries: minimal idempotency ledger (no payloads)
+    
+    Revision ID: c5a1d7e3f9b2
+    Revises: b4f8a2c6d1e9
+    Create Date: 2026-11-08 00:00:00.000000
+    
+    Additive. Stores only (provider, delivery_id, topic, received_at) so
+    duplicate webhook deliveries are detected across restarts and workers
+    without persisting any payload. Old `webhook_events` rows are untouched.
+
+Rev: b4f8a2c6d1e9
+Parent: a9d3e5b7c1f4
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\b4f8a2c6d1e9_workflow_fk_for_calls_and_events.py
+
+    point assignments, call attempts and order events at order_workflow
+    
+    Revision ID: b4f8a2c6d1e9
+    Revises: a9d3e5b7c1f4
+    Create Date: 2026-11-08 00:00:00.000000
+    
+    Completes the move of internal order workflow data onto `order_workflow`
+    (created by `a9d3e5b7c1f4`) so it works for orders that exist only in
+    Shopify. Additive and non-destructive -- no row is deleted or rewritten:
+    
+    1. Backfills an `order_workflow` row for EVERY remaining `orders` row
+       (including manual / non-Shopify ones, keyed `local:<uuid>`), reusing
+       `orders.id`, so each historical order has a workflow row with the same
+       uuid. Provider + external id keying (`source_system`,
+       `external_order_id`) also fits future marketplace orders.
+    2. Verifies that invariant; the migration ABORTS (transactional DDL) if
+       any order is still missing its workflow row, rather than leaving
+       dangling references.
+    3. Replaces the foreign keys `order_assignments.order_id`,
+       `call_attempts.order_id` and `order_events.order_id` -> `orders.id`
+       with foreign keys -> `order_workflow.id` (ON DELETE CASCADE), keeping
+       referential integrity enforced by the database. Adding a validated FK
+       scans each table once; if any existing row referenced a missing
+       workflow row the migration fails and nothing is applied.
+    
+    Postgres-only; never executed by the SQLite-based test suite.
+    
+    Downgrade restores the original FKs to `orders.id` as NOT VALID (so rows
+    that reference live-only orders do not block it) and leaves
+    `order_workflow` in place.
+
+Rev: a9d3e5b7c1f4
+Parent: f3a7c9e1b6d2
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\a9d3e5b7c1f4_order_workflow.py
+
+    order_workflow: OMS-owned order state keyed by external order id
+    
+    Revision ID: a9d3e5b7c1f4
+    Revises: f3a7c9e1b6d2
+    Create Date: 2026-11-08 00:00:00.000000
+    
+    API-first architecture groundwork (Shopify stays the source of truth for
+    order content). Additive and non-destructive:
+    
+    1. Creates `order_workflow` -- ONLY OMS-owned state (status, internal
+       notes, telecaller confirmation, confirmation-tag sync bookkeeping),
+       keyed by `external_order_id`. No Shopify field is copied.
+    2. Backfills one `order_workflow` row per existing Shopify `orders` row,
+       REUSING `orders.id` as `order_workflow.id`, so every existing
+       `order_assignments.order_id` (and any call-log/activity reference)
+       keeps pointing at the same uuid. Nothing in `orders` is modified or
+       deleted. Re-running the INSERT is safe (`ON CONFLICT DO NOTHING`).
+    3. Drops ONLY the foreign-key constraint from `order_assignments.order_id`
+       to `orders.id` (the column, its index and every row are untouched), so
+       an assignment can reference an order that exists only in Shopify.
+    
+    Postgres-only (the project's sole deployment target; the test suite builds
+    its schema from the model code on SQLite and never runs this file).
+    
+    Downgrade: drops `order_workflow` (this loses any workflow rows created
+    for live-only orders -- take a backup first) and re-adds the FK as
+    NOT VALID so it succeeds even if live-only assignments exist; those rows
+    are not deleted.
+
+Rev: f3a7c9e1b6d2
+Parent: d9a4b7c2e5f1
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\f3a7c9e1b6d2_simplify_telecalling_status.py
+
+    simplify telecalling_status enum
+    
+    Revision ID: f3a7c9e1b6d2
+    Revises: d9a4b7c2e5f1
+    Create Date: 2026-09-30 00:00:00.000000
+    
+    Review meeting, 2026-09-30 ("Simplify Telecaller Call Status"): trims
+    `TelecallingStatus` (`app/models/enums.py`) from 13 to 10 values, used by
+    `order_assignments.current_status`, `call_attempts.outcome`,
+    `checkout_assignments.current_status`, and `checkout_call_attempts.outcome`.
+    
+    Removed: call_attempted, connected, not_received, invalid_number,
+    call_back_requested, follow_up_required.
+    Added:   not_answering, call_back_later, other.
+    Kept unchanged: not_called, busy, switched_off, interested, not_interested,
+    confirmed, cancelled.
+    
+    Existing rows are remapped (never dropped) per `_VALUE_MAP` below:
+      call_attempted, not_received  -> not_answering  (closest real match)
+      call_back_requested,
+      follow_up_required            -> call_back_later (closest real match)
+      connected, invalid_number     -> other           (no direct successor --
+                                                          the original value is
+                                                          preserved in `notes`
+                                                          first, see below)
+    
+    Postgres-only (this project's only real deployment target -- see
+    `alembic/env.py`'s `_sync_database_url`); the test suite creates its
+    schema straight from the current model code (`Base.metadata.create_all`
+    on SQLite), so it never runs this migration at all.
+
+Rev: d9a4b7c2e5f1
+Parent: c7d2e8f4a1b6
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\d9a4b7c2e5f1_marketplace_variant_scope_and_reversals.py
+
+    marketplace movements: per-CatalogVariant scope + reversal/replacement links
+    
+    Revision ID: d9a4b7c2e5f1
+    Revises: c7d2e8f4a1b6
+    Create Date: 2026-09-21 12:00:00.000000
+    
+    Two additive changes to `product_marketplace_movements`:
+    
+    1. VARIANT SCOPE. The ledger was keyed `(product_id, platform)`, which
+       cannot tell Herbal Masala's Gold/Red/Blue apart. New nullable
+       `catalog_variant_id` (FK -> catalog_variants, ON DELETE CASCADE):
+       NULL = product-scoped balance (every product with fewer than two
+       CatalogVariants -- all existing rows), set = that OMS-visible
+       variant's own balance. The balance key becomes
+       `(product_id, catalog_variant_id, platform)`. It is NEVER an
+       underlying 60/120/180 SKU.
+    
+    2. EDIT / UNDO WITHOUT MUTATION. Rows are never updated or deleted.
+       New nullable self-referencing FKs (ON DELETE RESTRICT, so an original
+       can never be deleted out from under its correction):
+         * `reverses_movement_id` (UNIQUE): set on a REVERSAL row that
+           cancels an earlier Sale/RTO -- an original is reversed at most once.
+         * `replaces_movement_id` (UNIQUE): set on the replacement row an Edit
+           writes after its reversal -- an original is replaced at most once.
+       New enum value `reversal` for `product_marketplace_movement_type`.
+    
+    EXISTING DATA: every existing row keeps `catalog_variant_id`,
+    `reverses_movement_id` and `replaces_movement_id` NULL (columns are added
+    nullable, no default, no backfill), i.e. remains a product-scoped,
+    never-corrected original. No row is inserted, updated or deleted;
+    `product_variants`, `inventory_movements`, orders, shipments and the OMS
+    stock ledger are untouched.
+    
+    DOWNGRADE drops the three columns and their constraints/indexes. The
+    `reversal` enum value is left in place (Postgres cannot drop an enum
+    value), which is harmless; a downgrade after Edit/Undo has been used
+    discards the reversal/replacement LINKS, so only downgrade before use.
+
+Rev: c7d2e8f4a1b6
+Parent: b5e9c3a1d7f4
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\c7d2e8f4a1b6_marketplace_effect_on_oms_stock_ledger.py
+
+    let catalog_variant_stock_adjustments carry product-level rows
+    
+    Revision ID: c7d2e8f4a1b6
+    Revises: b5e9c3a1d7f4
+    Create Date: 2026-09-21 00:00:00.000000
+    
+    A marketplace Sale/RTO must change the product's OMS total stock without
+    choosing a SKU. The existing OMS-total ledger
+    (`catalog_variant_stock_adjustments`) is keyed by `catalog_variant_id`
+    (NOT NULL), which is only deterministic when a product has exactly ONE
+    OMS-visible variant. For a product with several CatalogVariants (Herbal
+    Masala: Gold/Red/Blue) or none (ungrouped products) any single
+    CatalogVariant would be an arbitrary allocation -- so this migration
+    extends the SAME ledger (one ledger, one sum, no second source of truth)
+    to allow a PRODUCT-scoped row:
+    
+      * `catalog_variant_id` becomes nullable.
+      * new nullable `product_id` FK -> products.id (ON DELETE CASCADE).
+      * new nullable `product_marketplace_movement_id` FK ->
+        product_marketplace_movements.id (ON DELETE CASCADE), UNIQUE: links a
+        marketplace-driven row to the marketplace event that caused it.
+      * CHECK: exactly one of (catalog_variant_id, product_id) is set.
+    
+    EXISTING DATA: every existing row has `catalog_variant_id` set and the two
+    new columns NULL (they are added nullable with no default), so every row
+    already satisfies the CHECK. No row is updated, inserted, or deleted.
+    `product_variants`, `inventory_movements`, orders, shipments, and
+    `product_marketplace_movements` rows are untouched (this only adds an FK
+    referencing the latter's primary key).
+
+Rev: b5e9c3a1d7f4
+Parent: 4fbb5db3fa34
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\b5e9c3a1d7f4_add_product_marketplace_movements.py
+
+    add product_marketplace_movements (product-level marketplace ledger)
+    
+    Revision ID: b5e9c3a1d7f4
+    Revises: 4fbb5db3fa34
+    Create Date: 2026-09-18 00:00:00.000000
+    
+    Adds `product_marketplace_movements`: an append-only, product-level
+    (never SKU-level) manual marketplace ledger backing "Record Sale" /
+    "Add Stock" / "RTO" on the Marketplace Stock table's ONE combined row
+    per platform -- see `app.models.platform_inventory.
+    ProductMarketplaceMovement` for the full design rationale.
+    
+    Why a THIRD table, instead of reusing `platform_stock_movements`
+    (added by `4fbb5db3fa34`, one migration prior) or `inventory_movements`:
+    both existing ledgers are scoped to `product_variant_id` (a single real
+    SKU) by construction -- their whole point is a decision about WHICH SKU
+    a movement belongs to. This feature's business requirement is the
+    opposite: a marketplace sale/RTO/stock-add is entered as one product-
+    level quantity with NO SKU attached, and there is no non-arbitrary way
+    to retrofit that onto one of several real `ProductVariant` rows (see
+    `PlatformInventoryService.record_product_movement`'s uniform pack_size/
+    packets_per_box check, which REJECTS the write outright rather than
+    guess, whenever a product's SKUs disagree on pack_size). So this table
+    is scoped by `(product_id, platform)` instead, and never references
+    `product_variant_id` at all.
+    
+    STRICTLY SCHEMA ONLY. Creates one new table, its enum type, and its
+    indexes -- zero rows are inserted, and no existing table
+    (`platform_stock_movements`, `inventory_movements`, `product_variants`,
+    `products`, `catalog_variants`, `catalog_variant_stock_adjustments`,
+    orders, shipments) is altered. `ProductVariant.available_quantity`,
+    `InventoryMovement`, `PlatformStockMovement`, and the existing
+    `CatalogVariantStockAdjustment` reconciliation ledger are all
+    completely untouched by this migration and by this feature's write
+    path -- this is a fourth, independent, additive-only ledger, not a
+    replacement for any of them.
+
+Rev: 4fbb5db3fa34
+Parent: d4f8a3c1e6b9
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\4fbb5db3fa34_add_platform_stock_movements.py
+
+    add platform_stock_movements (multi-platform manual inventory ledger)
+    
+    Revision ID: 4fbb5db3fa34
+    Revises: d4f8a3c1e6b9
+    Create Date: 2026-09-17 00:00:00.000000
+    
+    Adds `platform_stock_movements`: an append-only, date-wise manual
+    marketplace stock ledger (Amazon / Flipkart / Blinkit / Meesho / Manual-
+    Other) -- see `app.models.platform_inventory.PlatformStockMovement` for
+    the full design rationale.
+    
+    Why a NEW table instead of extending `inventory_movements`:
+    `inventory_movements` is Shopify/dispatch-shaped by construction (its
+    `order_id`/`shipment_id`/`rto_id` columns and its
+    `UniqueConstraint("product_variant_id", "order_id", "movement_type")`
+    exist specifically for Shiprocket-driven DISPATCH/RTO_RESTOCK
+    idempotency). It has no platform/channel column and no day-bucketing
+    concept, and Shopify inventory must remain fully automatic and untouched
+    by this feature -- so this migration adds an isolated, parallel table
+    instead of altering `inventory_movements`, `product_variants`, or any
+    other existing table at all.
+    
+    STRICTLY SCHEMA ONLY. Creates one new table, its enum type, and its
+    indexes -- zero rows are inserted, and no existing table is altered.
+
+Rev: d4f8a3c1e6b9
+Parent: 9c12c76f3342
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\d4f8a3c1e6b9_add_pack_size.py
+
+    add product_variants.pack_size
+    
+    Revision ID: d4f8a3c1e6b9
+    Revises: 9c12c76f3342
+    Create Date: 2026-09-11 00:00:00.000000
+    
+    Additive only. `pack_size` defaults to 1 for every existing row --
+    existing `product_variants.available_quantity` values, and every past
+    `InventoryMovement`, are left completely untouched (no reinterpretation,
+    no backfill by any assumed pack size). Combined with the existing
+    `packets_per_box`, `InventoryService` converts an order line to boxes as
+    `ceil(quantity * pack_size / packets_per_box)` going forward only -- see
+    `app.models.product.ProductVariant.pack_size`.
+
+Rev: 9c12c76f3342 (mergepoint)
+Merges: a7c4e9d2f156, e8eacf148c4f
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\9c12c76f3342_merge_address_validation_and_catalog_.py
+
+    merge address validation and catalog variant stock adjustments heads
+    
+    Revision ID: 9c12c76f3342
+    Revises: a7c4e9d2f156, e8eacf148c4f
+    Create Date: 2026-09-11 17:31:47.281583
+
+Rev: a7c4e9d2f156
+Parent: eae1a61e30b7
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\a7c4e9d2f156_add_catalog_variant_stock_adjustments.py
+
+    add catalog_variant_stock_adjustments (CatalogVariant total-stock ledger)
+    
+    Revision ID: a7c4e9d2f156
+    Revises: eae1a61e30b7
+    Create Date: 2026-09-11 00:00:00.000000
+    
+    Adds `catalog_variant_stock_adjustments`: a ledger for a manual "Total
+    Stock" edit made directly against an OMS-visible `CatalogVariant` (e.g.
+    Blue Packet) rather than against any single underlying `ProductVariant`
+    SKU (60/120/180).
+    
+    Why a separate table instead of reusing `inventory_movements`:
+    `inventory_movements` is documented and constrained as backing EXACTLY
+    ONE `ProductVariant`'s own balance, 1:1 (`product_variant_id` is
+    NOT NULL, and `quantity_after` is that one row's own running balance --
+    see `app.models.inventory.InventoryMovement`). A CatalogVariant-level
+    total edit is deliberately NOT attributed to any single underlying SKU
+    (there is no non-arbitrary way to decide which pack size a generic
+    total change belongs to), so it cannot be expressed as a row in that
+    table without violating its own invariant. This migration therefore
+    adds an isolated, parallel ledger instead of altering
+    `inventory_movements` at all.
+    
+    What this total means: `available_boxes` for a CatalogVariant becomes
+    `SUM(underlying ProductVariant.available_quantity) + SUM(this table's
+    quantity_delta for that catalog_variant_id)`. The extra amount is a
+    reconciliation total, not stock attached to a specific sellable SKU --
+    dispatch/RTO continue to read and write only real `ProductVariant` rows,
+    completely unaware of this table.
+    
+    STRICTLY SCHEMA ONLY. This migration creates the table and its index/FK
+    only -- zero rows are inserted, and no existing table (`catalog_variants`,
+    `product_variants`, `inventory_movements`, orders, shipments, rtos) is
+    altered.
+
+Rev: e8eacf148c4f
+Parent: eae1a61e30b7
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\e8eacf148c4f_order_shipping_address_validation.py
+
+    order shipping address validation
+    
+    Revision ID: e8eacf148c4f
+    Revises: eae1a61e30b7
+    Create Date: 2026-09-11 12:00:00.000000
+    
+    Adds a Shiprocket-style address-validation cluster to `orders` --
+    `app.services.address_validation_service.AddressValidationService`.
+    A DIFFERENT concept from the existing `shipping_address_sync_*` columns
+    (that cluster is the outbound OMS -> Shopify push state for the same
+    address; this one is "is the address itself any good," never pushed
+    anywhere).
+    
+    Additive and fully nullable: every existing order reads every new
+    column as `NULL` (shown as "Validation pending" in the UI) until it's
+    next created/updated/explicitly validated -- no backfill, no other
+    column touched, no data change to any existing row.
+
+Rev: eae1a61e30b7 (branchpoint)
+Parent: b1e6d4f9a2c8
+Branches into: e8eacf148c4f, a7c4e9d2f156
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\eae1a61e30b7_dashboard_analytics_date_column_indexes.py
+
+    dashboard analytics date column indexes
+    
+    Revision ID: eae1a61e30b7
+    Revises: b1e6d4f9a2c8
+    Create Date: 2026-09-11 11:16:43.676213
+    
+    Follow-up to `f3a91c7d5e02` (`orders.order_datetime`), which fixed exactly
+    one of the several date/timestamp columns the Dashboard's analytics
+    endpoints (`app/services/analytics_service.py`) filter or sort by.
+    Confirmed live (EXPLAIN ANALYZE against the dev database, 96k customers):
+    `customers.created_at` alone -- queried unindexed, twice per `/analytics/
+    summary` request (current period + previous period) -- cost a measured
+    ~100ms per scan. Every column below is read the same way: a plain
+    `WHERE <col> BETWEEN date_from AND date_to` or `ORDER BY <col> DESC LIMIT
+    N`, confirmed against the actual call sites in `analytics_service.py`
+    (`_summary_counts`, `get_breakdowns`, `get_returns_refunds_summary`,
+    `get_recent_activity`, `get_courier_performance`) -- not a blanket
+    "index every timestamp" pass. None of these columns had an index before
+    this migration (confirmed via `pg_indexes`).
+    
+    Additive only -- no data change, no column type change, no other index
+    touched. Each index is created and dropped independently so a partial
+    failure/rollback never leaves an inconsistent set.
+
+Rev: b1e6d4f9a2c8
+Parent: a8c3f1d5e7b2
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\b1e6d4f9a2c8_add_product_variant_image_url.py
+
+    add product_variants.image_url
+    
+    Revision ID: b1e6d4f9a2c8
+    Revises: a8c3f1d5e7b2
+    Create Date: 2026-09-10 10:00:00.000000
+    
+    Adds `product_variants.image_url` -- Shopify's per-variant image
+    (`ProductVariant.image.url` on the GraphQL Admin API), so the Inventory
+    UI can show a flavour/pack-specific photo (e.g. Aayush Wellness Herbal
+    Masala's Royal Tobacco / Ghutka / Paan Masala variants) when Shopify has
+    actually assigned one, instead of always falling back to the product's
+    single featured image (`products.image_url`, added by `f4a2c6e9b1d7`).
+    
+    Additive and nullable: every existing row reads NULL until the next
+    product sync populates it naturally -- `ShopifyProductNormalizer` only
+    emits this key for a variant Shopify has actually given a distinct image,
+    so a variant with none simply stays NULL and the read side falls back to
+    the product image. No backfill, no data touched, no other column
+    affected.
+
+Rev: a8c3f1d5e7b2
+Parent: f4a2c6e9b1d7
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\a8c3f1d5e7b2_order_shipping_address_shopify_sync.py
+
+    order shipping address shopify sync state
+    
+    Revision ID: a8c3f1d5e7b2
+    Revises: f4a2c6e9b1d7
+    Create Date: 2026-09-10 09:15:00.000000
+    
+    Adds three columns to `orders`, backing the outbound OMS -> Shopify push
+    for a Telecaller-edited `shipping_address` (`ShopifyFulfillmentService.
+    sync_shipping_address`). Reuses the `shopify_sync_status` enum type
+    already created by `f6b2c9a3d7e1` (`create_type=False` -- one shared
+    Postgres type per `app.models.enums.sa_enum`, not a second `CREATE TYPE`).
+    
+    `shipping_address_sync_status` is NOT NULL but backward compatible:
+    defaults to 'not_applicable' at both the Python/ORM layer and the
+    database layer (`server_default=`), so every existing row is backfilled
+    automatically at ALTER TABLE time -- no separate data migration, no
+    downtime.
+    
+    Additive and nullable/defaulted only. No existing column changes type or
+    is dropped, and nothing in application code reads these columns before
+    this migration is applied.
+
+Rev: f4a2c6e9b1d7
+Parent: e2f5b8a1c3d6
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\f4a2c6e9b1d7_add_product_image_url.py
+
+    add product image_url
+    
+    Revision ID: f4a2c6e9b1d7
+    Revises: e2f5b8a1c3d6
+    Create Date: 2026-09-10 09:00:00.000000
+    
+    Adds `products.image_url` -- Shopify's `featuredImage.url`, pulled by the
+    existing product pull-sync (`ShopifyProductNormalizer`) so order line
+    items can show a real product thumbnail (e.g. the Telecaller order detail
+    page) instead of just a SKU/name.
+    
+    Additive and nullable: every existing row reads NULL until the next
+    product sync backfills it naturally (no separate backfill step needed --
+    `upsert_synced_product` already overwrites this column on every sync, the
+    same way it already does `title`/`vendor`/`description`).
+
+Rev: e2f5b8a1c3d6 (mergepoint)
+Merges: b3e7a1c9f4d2, d3b8f1e2a5c7
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\e2f5b8a1c3d6_merge_confirmation_fulfillment_and_catalog_variants_heads.py
+
+    merge confirmation fulfillment and catalog variants heads
+    
+    Revision ID: e2f5b8a1c3d6
+    Revises: b3e7a1c9f4d2, d3b8f1e2a5c7
+    Create Date: 2026-09-09 16:00:00.000000
+
+Rev: b3e7a1c9f4d2
+Parent: c2a9f4e1b8d7
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\b3e7a1c9f4d2_order_confirmation_shopify_fulfillment.py
+
+    order confirmation shopify fulfillment sync state
+    
+    Revision ID: b3e7a1c9f4d2
+    Revises: c2a9f4e1b8d7
+    Create Date: 2026-09-09 14:00:00.000000
+    
+    Adds four columns to `orders`, backing the outbound OMS -> Shopify
+    fulfillment push for Telecaller confirmation (distinct from the existing
+    per-`Shipment` push added by `f6b2c9a3d7e1` for real shipping/AWB): a real
+    Shopify `Fulfillment` is created once an order is confirmed (no AWB, no
+    Shiprocket shipment), and `unconfirm_order` reverses exactly that
+    Fulfillment via its own id -- never a fulfillment created independently
+    outside the OMS.
+    
+    Reuses the `shopify_sync_status` enum type `f6b2c9a3d7e1` already created
+    (`create_type=False` -- one shared Postgres type per `app.models.enums.
+    sa_enum`, not a second `CREATE TYPE`). `shopify_confirmation_sync_status`
+    is NOT NULL but backward compatible: defaults to 'not_applicable' at both
+    the Python/ORM layer and the database layer (`server_default=`), so every
+    existing row is backfilled automatically at ALTER TABLE time -- no
+    separate data migration, no downtime.
+    
+    Additive and nullable/defaulted only. No existing column changes type or
+    is dropped, and nothing in application code reads these columns before
+    this migration is applied.
+
+Rev: d3b8f1e2a5c7
+Parent: c2a9f4e1b8d7
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\d3b8f1e2a5c7_add_catalog_variants.py
+
+    add catalog_variants (OMS-visible grouping layer)
+    
+    Revision ID: d3b8f1e2a5c7
+    Revises: c2a9f4e1b8d7
+    Create Date: 2026-09-09 14:00:00.000000
+    
+    Adds the OMS-visible catalog-variant grouping layer:
+    
+      * new table `catalog_variants` (one row per OMS-visible variant,
+        belongs to exactly one product), and
+      * `product_variants.catalog_variant_id` -- a nullable FK mapping each
+        underlying Shopify `ProductVariant` to at most one `CatalogVariant`.
+    
+    STRICTLY SCHEMA ONLY. This migration:
+      - creates NO catalog_variants rows,
+      - assigns NO `catalog_variant_id` values,
+      - does not touch `available_quantity`, `inventory_quantity`, orders,
+        order_items, inventory_movements, SKUs, or Shopify ids.
+    
+    Every existing `product_variant` row keeps `catalog_variant_id = NULL`,
+    which the read layer surfaces as an implicit single-member OMS variant --
+    i.e. behaviour is unchanged until an explicit, reviewed data-assignment
+    step populates the groupings.
+    
+    `ProductVariant.catalog_variant_id` is `ON DELETE SET NULL`: removing a
+    CatalogVariant only un-groups its members, it never deletes a
+    ProductVariant or cascades to `inventory_movements`.
+    
+    Shopify sync never writes `catalog_variant_id` (the normalizer doesn't
+    emit it), so a resync cannot clobber a grouping assignment.
+
+Rev: c2a9f4e1b8d7 (branchpoint)
+Parent: a2c8e4f19b06
+Branches into: d3b8f1e2a5c7, b3e7a1c9f4d2
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\c2a9f4e1b8d7_add_catalog_title_override.py
+
+    add catalog title override (manual display name)
+    
+    Revision ID: c2a9f4e1b8d7
+    Revises: a2c8e4f19b06
+    Create Date: 2026-09-09 12:00:00.000000
+    
+    Adds `products.title_override` and `product_variants.title_override` --
+    an optional, OMS-authoritative *display name* that shadows the
+    Shopify-synced `title` in the Inventory UI when set.
+    
+    `title` stays exactly as Shopify sends it (so reconciliation and every
+    existing search/report is unchanged); `title_override` is written only
+    by staff via the Inventory "Edit Name" action and is NEVER produced by
+    `ShopifyProductNormalizer`, so `ProductService.upsert_synced_product` /
+    `BaseRepository.upsert_by_external_id` never touch it on a resync -- the
+    same protection-by-omission pattern that already keeps
+    `available_quantity` / `packets_per_box` safe from Shopify.
+    
+    Additive and nullable: every existing row reads NULL ("no custom name --
+    show the Shopify title"), so there is no backfill and the downgrade is a
+    plain column drop.
+
+Rev: a2c8e4f19b06
+Parent: f6b2c9a3d7e1
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\a2c8e4f19b06_users_shipment_staff_id.py
+
+    users shipment_staff_id
+    
+    Revision ID: a2c8e4f19b06
+    Revises: f6b2c9a3d7e1
+    Create Date: 2026-09-11 00:00:00.000000
+    
+    Additive only -- one new nullable self-referential FK column on the
+    existing `users` table (`shipment_staff_id`), mirroring `team_leader_id`
+    exactly (same nullable/index/ondelete shape). Set on a Telecaller row:
+    which Shipment Staff user handles that Telecaller's confirmed orders.
+    Every existing user simply reads NULL ("not scoped to any Shipment
+    Staff yet") -- accurate for all current data, no backfill needed.
+    
+    Nothing in application code reads this column before this migration is
+    applied (see `app/services/shipment_staff_service.py`).
+
+Rev: f6b2c9a3d7e1
+Parent: d4e5f6a7b8c9
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\f6b2c9a3d7e1_shopify_fulfillment_sync_state.py
+
+    shopify fulfillment sync state
+    
+    Revision ID: f6b2c9a3d7e1
+    Revises: d4e5f6a7b8c9
+    Create Date: 2026-09-10 00:00:00.000000
+    
+    Additive only -- four new nullable/defaulted columns on the existing
+    `shipments` table, backing the OMS -> Shopify outbound fulfillment push
+    (Phase 6). `shopify_sync_status` is a new NOT NULL enum column but is
+    fully backward compatible: it defaults to 'not_applicable' both at the
+    Python/ORM layer (`default=`) and at the database layer
+    (`server_default=`), so every existing row is backfilled automatically by
+    Postgres at ALTER TABLE time -- no separate data migration/backfill step,
+    no downtime.
+    
+    No existing column changes type or is dropped. Nothing in application
+    code reads these columns before this migration is applied (see
+    `app/services/shopify_fulfillment_service.py`), matching the "don't
+    repeat the missing-migration 500" lesson from a prior incident.
+
+Rev: d4e5f6a7b8c9 (mergepoint)
+Merges: c1d4f8a63b57, c9f4a2e6b813
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\d4e5f6a7b8c9_merge_inventory_and_order_confirmation_heads.py
+
+    merge inventory and order confirmation heads
+    
+    Revision ID: d4e5f6a7b8c9
+    Revises: c1d4f8a63b57, c9f4a2e6b813
+    Create Date: 2026-09-09 00:00:00.000000
+
+Rev: c1d4f8a63b57
+Parent: b7c3e9f21a04
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\c1d4f8a63b57_order_confirmation_attribution.py
+
+    order confirmation telecaller attribution
+    
+    Revision ID: c1d4f8a63b57
+    Revises: b7c3e9f21a04
+    Create Date: 2026-09-09 00:00:00.000000
+    
+    Adds `orders.confirmed_by_telecaller_id` (nullable FK -> users.id) and
+    `orders.confirmed_at` (nullable timestamp) so the telecaller who moves an
+    order from PENDING to CONFIRMED (`OrderService.confirm_order`) stays
+    permanently attributed to it, independent of `OrderAssignment.assigned_to`
+    (which changes on reassignment). Both columns are nullable with no
+    backfill ù every existing order simply reads NULL ("not confirmed via
+    this workflow"), which is accurate for historical data.
+
+Rev: b7c3e9f21a04
+Parent: a4e9d3c7f158
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\b7c3e9f21a04_call_attempt_corrections.py
+
+    call attempt edit/delete via correction rows
+    
+    Revision ID: b7c3e9f21a04
+    Revises: a4e9d3c7f158
+    Create Date: 2026-09-08 00:00:00.000000
+    
+    Adds `call_attempts.corrects_attempt_id` (nullable self-FK) and
+    `call_attempts.is_void` (nullable-safe boolean, default false) so the
+    Telecaller order page's Edit/Delete actions can be implemented as new
+    correction rows rather than mutating or removing history ù `CallAttempt`
+    stays append-only (see its model docstring). Both columns are nullable/
+    defaulted, so every existing row is unaffected and reads back exactly as
+    before.
+
+Rev: c9f4a2e6b813
+Parent: b7d2e5a91c3f
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\c9f4a2e6b813_inventory_movement_race_constraint.py
+
+    add uniqueness constraint to inventory_movements (concurrency safety)
+    
+    Revision ID: c9f4a2e6b813
+    Revises: b7d2e5a91c3f
+    Create Date: 2026-09-08 00:00:00.000000
+    
+    Prevents two concurrent transactions from both recording a DISPATCH or
+    RTO_RESTOCK movement for the same (variant, order) -- the existing
+    `exists_for_order` check is only a snapshot-time read and is not by
+    itself safe against a race between, e.g., a webhook delivery and an
+    overlapping pull-sync re-scan for the same shipment. `order_id` is
+    always NULL for MANUAL_ADJUSTMENT/INITIAL_STOCK rows; NULL never
+    collides with itself in a SQL unique constraint, so this never restricts
+    those movement types (multiple manual adjustments for the same variant
+    remain unrestricted, as intended).
+    
+    ============================================================================
+    WHY THIS MIGRATION NEVER TOUCHES product_variants.available_quantity
+    ============================================================================
+    An earlier version of this migration attempted to auto-correct
+    `available_quantity` for a "true double deduction" duplicate group when
+    the variant's CURRENT quantity happened to exactly match the group's own
+    race-cascade terminal value. That was withdrawn after inspecting real
+    production data: `available_quantity` does NOT reconcile with
+    `sum(inventory_movements.quantity_delta)` for the affected variants, so
+    the ledger cannot be assumed to be a complete history of every quantity
+    change -- proving that comparing "current quantity" against "what this
+    duplicate group implies" is not a safe basis for ANY automatic write to
+    `available_quantity`, ever, regardless of how clean an individual
+    group's own numbers look in isolation.
+    
+    The root cause of that non-reconciliation is understood, not mysterious:
+    `a4e9d3c7f158` (the migration that introduced `available_quantity`)
+    seeded it with `UPDATE product_variants SET available_quantity =
+    inventory_quantity` -- a one-time bulk copy from the passive Shopify
+    mirror column, executed OUTSIDE the `InventoryMovement` ledger (no
+    `INITIAL_STOCK` row was ever written for it). Every variant's real
+    starting balance is therefore invisible to the ledger; `sum(quantity_
+    delta)` only ever reflects movements SINCE that seed point, never the
+    seed itself. A variant showing `available_quantity = 3379` and
+    `sum(quantity_delta) = -527` is not necessarily corrupted -- it most
+    likely means the variant was seeded at roughly 3379 - (-527) = 3906
+    boxes and has legitimately moved down since. This migration cannot tell
+    "expected, un-ledgered baseline" apart from "genuine corruption" from
+    `inventory_movements` alone, and does not try to.
+    
+    Consequently: this migration NEVER writes `product_variants.
+    available_quantity` under any condition. Its only two possible actions
+    per duplicate group are (1) delete non-canonical rows that are PROVABLY
+    redundant -- identical `quantity_after` across the entire group, meaning
+    they can only be repeated recordings of the exact same already-applied
+    change -- or (2) leave the group completely untouched and require a
+    human to resolve it out of band. See `_dedupe_inventory_movements()`
+    below for the full algorithm.
+    
+    ============================================================================
+    DEDUP ALGORITHM
+    ============================================================================
+    Per (product_variant_id, order_id, movement_type) group with more than
+    one row, ordered by (created_at, id):
+    
+      1. Canonical row = the earliest (first legitimate write). Always kept,
+         never touched, never deleted.
+      2. If EVERY row in the group shares the exact same `quantity_after`:
+         this is a "lost update" -- concurrent racers each read the same
+         pre-write `available_quantity` and wrote the same absolute value
+         (see `InventoryService.apply_dispatch`/`apply_rto_restock`, which
+         write an absolute -- not relative -- `available_quantity`). The
+         ledger has redundant duplicate rows but their recorded effect is
+         IDENTICAL to the canonical row's, so deleting the non-canonical
+         ones changes nothing about what the ledger records happened.
+         Provably safe: the non-canonical rows are deleted.
+      3. Any other group (quantity_after differs anywhere in the group) is
+         "true double deduction/restock or otherwise ambiguous". Nothing in
+         this group is deleted, modified, or otherwise touched. It is
+         printed as ACTION REQUIRED with full row detail (including, purely
+         for a human's reference, the variant's current `available_quantity`
+         -- never read for any decision this migration makes).
+    
+    If ANY group falls into case 3, this migration prints every such group
+    in full and then RAISES, aborting before `create_unique_constraint` is
+    ever called. Because `env.py` wraps the whole run in one transaction,
+    raising rolls back everything from this run, including any case-2
+    deletions already made -- so the outcome is always all-or-nothing: either
+    every duplicate group in the table is resolvable by the provably-safe
+    rule and the constraint gets created, or nothing at all changes and
+    `alembic_version` stays at `b7d2e5a91c3f` until the ACTION REQUIRED
+    groups are resolved by a human, out of band, and this migration is run
+    again. This migration is never the thing that decides what an ambiguous
+    group "should" have been -- only a human reviewing the printed detail
+    (or the read-only `scripts/diagnose_inventory_duplicates.py` report) can
+    do that.
+    
+    This never touches MANUAL_ADJUSTMENT/INITIAL_STOCK rows (`order_id IS
+    NULL`, excluded by the grouping query below) or any row for a variant/
+    order/type combination that isn't actually duplicated.
+    
+    Fully idempotent: a second run against an already-resolved database
+    finds zero duplicate groups, so `_dedupe_inventory_movements()` is a
+    no-op and only `create_unique_constraint` would run -- which by then
+    already exists, so in practice this migration is only ever re-attempted
+    after a rollback to `b7d2e5a91c3f`, never re-run on top of itself.
+
+Rev: b7d2e5a91c3f
+Parent: a4e9d3c7f158
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\b7d2e5a91c3f_add_packets_per_box.py
+
+    add product_variants.packets_per_box
+    
+    Revision ID: b7d2e5a91c3f
+    Revises: a4e9d3c7f158
+    Create Date: 2026-09-08 00:00:00.000000
+    
+    Additive only. `packets_per_box` defaults to 1 for every existing row --
+    existing `product_variants.available_quantity` values are left completely
+    untouched (no reinterpretation, no backfill by any assumed pack size).
+    `available_quantity` continues to represent boxes going forward (see
+    `app.models.product.ProductVariant`), exposed as `available_boxes` at the
+    API layer; the underlying column is deliberately not renamed to avoid an
+    unnecessary migration risk.
+
+Rev: a4e9d3c7f158 (branchpoint)
+Parent: 9c1f4b6a2d70
+Branches into: b7d2e5a91c3f, b7c3e9f21a04
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\a4e9d3c7f158_add_inventory_tracking.py
+
+    add inventory tracking (available_quantity + inventory_movements)
+    
+    Revision ID: a4e9d3c7f158
+    Revises: 9c1f4b6a2d70
+    Create Date: 2026-09-04 00:05:00.000000
+    
+    Adds `product_variants.available_quantity` -- the new OMS-authoritative
+    stock count, seeded from each variant's last-known `inventory_quantity`
+    (the passive Shopify mirror) and from then on only ever moved by
+    `InventoryService` (dispatch decrement, RTO restock, manual adjustment).
+    `inventory_movements` is the append-only ledger backing every such move.
+
+Rev: 9c1f4b6a2d70 (mergepoint)
+Merges: 7a1c9f2d5e4b, e7a1c9d4f2b6
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\9c1f4b6a2d70_merge_chat_and_abandoned_checkout_heads.py
+
+    merge chat_query_logs and abandoned_checkouts heads
+    
+    Revision ID: 9c1f4b6a2d70
+    Revises: 7a1c9f2d5e4b, e7a1c9d4f2b6
+    Create Date: 2026-09-04 00:00:00.000000
+    
+    No-op merge -- `7a1c9f2d5e4b` (abandoned checkouts/checkout telecalling,
+    from origin/main) and `e7a1c9d4f2b6` (chat_query_logs, from this branch)
+    both descend from `d8f2c5a91b4e` but diverged into two independent heads
+    once the branches were merged in git. Reconciles them into one head so
+    `alembic upgrade head` and any migration added after this one have a
+    single parent again.
+
+Rev: 7a1c9f2d5e4b
+Parent: 00deb0255b64
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\7a1c9f2d5e4b_abandoned_checkouts_and_checkout_.py
+
+    abandoned checkouts and checkout telecalling assignment
+    
+    Revision ID: 7a1c9f2d5e4b
+    Revises: 00deb0255b64
+    Create Date: 2026-09-03 00:00:00.000000
+
+Rev: 00deb0255b64
+Parent: 46369de746b1
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\00deb0255b64_shopify_shipment_status.py
+
+    shopify shipment status
+    
+    Revision ID: 00deb0255b64
+    Revises: 46369de746b1
+    Create Date: 2026-09-03 16:46:51.115682
+    
+    Additive only -- one new nullable column on the existing `orders` table.
+    Backs `Order.shopify_shipment_status` (app.models.order), populated by
+    `ShopifyOrderNormalizer` from `Fulfillment.displayStatus` (the actual
+    Shopify delivery/shipment-progress status) -- deliberately separate from
+    the pre-existing `orders.fulfillment_status` column, which stays mapped
+    to Shopify's much coarser `Order.displayFulfillmentStatus`
+    (unfulfilled/partially_fulfilled/fulfilled). The two must never be
+    conflated in the Orders UI.
+
+Rev: 46369de746b1
+Parent: f08f43c4985a
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\46369de746b1_shopify_order_tags_and_note.py
+
+    shopify order tags and note
+    
+    Revision ID: 46369de746b1
+    Revises: f08f43c4985a
+    Create Date: 2026-09-03 15:43:48.817625
+    
+    Additive only -- two new nullable columns on the existing `orders` table,
+    no other table touched. Backs `Order.shopify_tags`/`Order.shopify_order_note`
+    (app.models.order), populated by `ShopifyOrderNormalizer` from the
+    GraphQL `Order.tags`/`Order.note` fields -- deliberately separate from
+    the pre-existing `orders.notes` column, which is OMS-internal staff
+    free text and never touched by Shopify sync.
+
+Rev: f08f43c4985a
+Parent: f3a91c7d5e02
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\f08f43c4985a_cashfree_settlements.py
+
+    cashfree settlements
+    
+    Revision ID: f08f43c4985a
+    Revises: f3a91c7d5e02
+    Create Date: 2026-09-03 14:50:35.822053
+    
+    Additive only -- new table, no existing table/column touched. Backs
+    `CashfreeSettlement` (app.models.cashfree_settlement), populated only by
+    `CashfreeSyncService.sync_settlements` from `POST /pg/settlements` --
+    deliberately separate from `payments`/`payment_transactions` (spec: a
+    settlement is not a customer payment, never mix the two).
+
+Rev: f3a91c7d5e02
+Parent: e7f4a2c9d1b6
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\f3a91c7d5e02_orders_order_datetime_index.py
+
+    orders order_datetime index
+    
+    Revision ID: f3a91c7d5e02
+    Revises: e7f4a2c9d1b6
+    Create Date: 2026-09-03 00:00:00.000000
+    
+    Confirmed live (EXPLAIN ANALYZE against production, 48k orders): every
+    analytics/dashboard query filters `orders.order_datetime` (`resolve_range`
+    in app/services/analytics_service.py), and this column had no index --
+    forcing a sequential scan (~700ms per query, and the dashboard fires
+    roughly eight such queries per navigation) directly responsible for the
+    reported multi-second dashboard load delay. Additive only -- no data
+    change, no column type change, no other index touched.
+
+Rev: e7f4a2c9d1b6
+Parent: d8f2c5a91b4e
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\e7f4a2c9d1b6_app_settings.py
+
+    app settings
+    
+    Revision ID: e7f4a2c9d1b6
+    Revises: d8f2c5a91b4e
+    Create Date: 2026-09-02 00:00:00.000000
+
+Rev: e7a1c9d4f2b6
+Parent: d8f2c5a91b4e
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\e7a1c9d4f2b6_add_chat_query_logs.py
+
+    add chat_query_logs (OMS AI Assistant audit trail)
+    
+    Revision ID: e7a1c9d4f2b6
+    Revises: d8f2c5a91b4e
+    Create Date: 2026-09-02 00:00:00.000000
+
+Rev: d8f2c5a91b4e (branchpoint)
+Parent: c4e1a7f8b2d3
+Branches into: e7f4a2c9d1b6, e7a1c9d4f2b6
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\d8f2c5a91b4e_sync_jobs_one_active_per_entity_index.py
+
+    sync_jobs one active per entity partial unique index
+    
+    Revision ID: d8f2c5a91b4e
+    Revises: c4e1a7f8b2d3
+    Create Date: 2026-09-01 00:00:00.000000
+
+Rev: c4e1a7f8b2d3
+Parent: 3d3a46f414e3
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\c4e1a7f8b2d3_cashfree_payment_transaction_fields.py
+
+    cashfree payment transaction fields
+    
+    Revision ID: c4e1a7f8b2d3
+    Revises: 3d3a46f414e3
+    Create Date: 2026-08-30 00:00:00.000000
+
+Rev: 3d3a46f414e3
+Parent: 50337406e09a
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\3d3a46f414e3_phase_3_team_telecaller_assignment.py
+
+    phase 3 team telecaller assignment
+    
+    Revision ID: 3d3a46f414e3
+    Revises: 50337406e09a
+    Create Date: 2026-08-27 00:00:00.000000
+
+Rev: 50337406e09a
+Parent: 1b440c092593
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\50337406e09a_phase_2_4_reconciliation.py
+
+    phase 2.4 reconciliation
+    
+    Revision ID: 50337406e09a
+    Revises: 1b440c092593
+    Create Date: 2026-08-23 20:58:05.835632
+
+Rev: 1b440c092593
+Parent: 54ebf7a087e2
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\1b440c092593_phase_2_3_shiprocket_courier_sync_fields.py
+
+    phase 2.3 shiprocket courier sync fields
+    
+    Revision ID: 1b440c092593
+    Revises: 54ebf7a087e2
+    Create Date: 2026-08-23 20:09:26.594122
+
+Rev: 54ebf7a087e2
+Parent: 4d60488e0bdb
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\54ebf7a087e2_phase_2_2_shopify_sync_fields.py
+
+    phase 2.2 shopify sync fields
+    
+    Revision ID: 54ebf7a087e2
+    Revises: 4d60488e0bdb
+    Create Date: 2026-08-23 19:17:42.810300
+
+Rev: 4d60488e0bdb
+Parent: abbf8b3ee1d0
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\4d60488e0bdb_phase_2_1_integration_and_sync_.py
+
+    phase 2.1 integration and sync foundation
+    
+    Revision ID: 4d60488e0bdb
+    Revises: abbf8b3ee1d0
+    Create Date: 2026-08-23 18:26:28.273127
+
+Rev: abbf8b3ee1d0
+Parent: <base>
+Path: C:\Users\user\Documents\Ayushwellness-oms\apps\api\alembic\versions\abbf8b3ee1d0_phase_1_core_oms_schema.py
+
+    phase 1 core oms schema
+    
+    Revision ID: abbf8b3ee1d0
+    Revises:
+    Create Date: 2026-08-23 16:34:48.150524
+

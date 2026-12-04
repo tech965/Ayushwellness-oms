@@ -14,7 +14,7 @@ from app.integrations.registry import clear_adapters, register_adapter
 from app.integrations.shopify.adapter import ShopifyAdapter
 from app.models.customer import Customer
 from app.models.enums import IntegrationStatus, IntegrationType, SyncJobStatus, SyncType
-from app.models.integration import Integration, IntegrationCode
+from app.models.integration import Integration, IntegrationCode, SyncError
 from app.models.order import Order
 from app.models.product import Product
 from app.repositories.customer import CustomerRepository
@@ -23,8 +23,10 @@ from app.repositories.order import OrderRepository
 from app.repositories.payment import PaymentRepository
 from app.repositories.product import ProductRepository
 from app.repositories.sync_job import SyncJobRepository
+from app.services import order_reservation_service as order_reservation_service_module
 from app.services.sync_service import SyncService
 from sqlalchemy import func, select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 pytestmark = pytest.mark.asyncio
@@ -954,3 +956,193 @@ async def test_shopify_access_token_never_appears_in_api_response(
         response = await client.get(f"/api/v1/integrations/{integration.id}")
         body_text = response.text
         assert "shpat_super_secret_value" not in body_text
+
+
+# --- Reservation-table infrastructure failure / retry architecture ---------
+# Regression tests for the Nov 27 production incident: a missing
+# `order_inventory_reservations` table made every reservable order's sync
+# fail, silently and non-retryably, because the generic per-record
+# exception handler classified it as `"validation_error"` (never retried)
+# and incremental sync still advanced `since` past the failed window.
+
+
+def _orders_response_with_variant(
+    order_id: str, variant_id: str, *, sku: str = "ASH-60"
+) -> dict:
+    """Same shape as `_orders_response`, but with a real `variant` gid so
+    the order-item normalizer resolves a `product_variant_id` and
+    `OrderService.upsert_synced_order` attempts an inventory reservation --
+    `_orders_response`'s `"variant": None` deliberately never exercises
+    that path at all.
+    """
+    response = _orders_response(order_id, fulfillment_status="UNFULFILLED")
+    line_item = response["orders"]["edges"][0]["node"]["lineItems"]["edges"][0]["node"]
+    line_item["sku"] = sku
+    line_item["variant"] = {"id": f"gid://shopify/ProductVariant/{variant_id}"}
+    return response
+
+
+async def _sync_one_variant_product(db_session: AsyncSession, integration: Integration) -> None:
+    client = _StubClient([_products_response("900", "901", "ASH-60")])
+    register_adapter(ShopifyAdapter(client=client))
+    await SyncService(db_session).run_sync(
+        integration_id=integration.id, sync_type=SyncType.FULL, entity_type="products"
+    )
+
+
+async def test_reservation_infrastructure_failure_is_retryable_not_validation_error(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `DBAPIError` from the reservation lookup (e.g. the exact Nov 27
+    production shape: `UndefinedTableError` on `order_inventory_reservations`)
+    must be classified as a retryable `IntegrationError`, never the
+    generic non-retryable `"validation_error"` -- and must not partially
+    persist the order it was attempting to reserve stock for.
+    """
+    integration = await _make_shopify_integration(db_session)
+    await _sync_one_variant_product(db_session, integration)
+
+    async def _raise_missing_table(self, order_id, lines):  # noqa: ANN001, ARG001
+        raise DBAPIError(
+            "SELECT 1", {}, Exception('relation "order_inventory_reservations" does not exist')
+        )
+
+    monkeypatch.setattr(
+        order_reservation_service_module.LegacyOrderReservationService,
+        "reserve",
+        _raise_missing_table,
+    )
+
+    client = _StubClient([_orders_response_with_variant("700", "901")])
+    register_adapter(ShopifyAdapter(client=client))
+    job = await SyncService(db_session).run_sync(
+        integration_id=integration.id, sync_type=SyncType.FULL, entity_type="orders"
+    )
+
+    assert job.status == "partial"
+    assert job.records_failed == 1
+
+    errors = (
+        await db_session.execute(select(SyncError).where(SyncError.sync_job_id == job.id))
+    ).scalars().all()
+    assert len(errors) == 1
+    assert errors[0].error_type == "integration_error"
+    assert errors[0].error_type != "validation_error"
+
+    order = await OrderRepository(db_session).get_by_source_external_id(
+        source_system="shopify", external_id="700"
+    )
+    assert order is None  # full rollback -- no partial order persisted
+
+
+async def test_integration_error_classification_for_reservation_failures_is_retryable() -> None:
+    """Documents and locks in the exact classification choice the fix
+    above depends on -- `app.integrations.retry.is_retryable_error_type`
+    must treat `"integration_error"` as retryable so
+    `app.tasks.retry_processing.retry_failed_syncs_task` will actually
+    pick these up, unlike the non-retryable `"validation_error"` bucket
+    this failure used to fall into.
+    """
+    from app.integrations.retry import is_retryable_error_type
+
+    assert is_retryable_error_type("integration_error") is True
+    assert is_retryable_error_type("validation_error") is False
+
+
+async def test_incremental_since_does_not_advance_past_a_jobs_own_failures(
+    db_session: AsyncSession,
+) -> None:
+    """If the last completed/partial `orders` job had any `records_failed`,
+    the next incremental run must use that job's `started_at` as `since`,
+    not its `completed_at` -- otherwise every order that failed during
+    that run is permanently excluded from every future incremental window
+    (nothing else ever re-widens it; `sync.retry_failed` just re-runs
+    `run_sync`, which would recompute the same, already-too-late `since`).
+    """
+    client = _StubClient([_customers_response("950")])
+    register_adapter(ShopifyAdapter(client=client))
+    integration = await _make_shopify_integration(db_session)
+
+    await SyncJobRepository(db_session).create(
+        integration_id=integration.id,
+        sync_type=SyncType.INCREMENTAL,
+        entity_type="customers",
+        status=SyncJobStatus.PARTIAL,
+        started_at=datetime(2026, 1, 1, tzinfo=UTC),
+        completed_at=datetime(2026, 1, 5, tzinfo=UTC),
+        records_received=2,
+        records_failed=1,
+    )
+    await db_session.commit()
+
+    service = SyncService(db_session)
+    job = await service.start_sync(
+        integration_id=integration.id, sync_type=SyncType.INCREMENTAL, entity_type="customers"
+    )
+    await service.execute_sync(job.id)
+
+    assert client.calls[0]["query"] is not None
+    assert "2026-01-01" in client.calls[0]["query"]  # started_at, not completed_at
+    assert "2026-01-05" not in client.calls[0]["query"]
+
+
+async def test_partially_failed_order_sync_recovers_on_retry_without_duplicating(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end recovery, matching what `sync.retry_failed` actually
+    does (re-running `run_sync` for the same entity type): once the
+    infrastructure failure clears, re-syncing the same Shopify order
+    succeeds and creates it exactly once -- the existing external-ID
+    upsert key (`get_by_source_external_id`) makes this safe without any
+    new de-duplication logic.
+    """
+    integration = await _make_shopify_integration(db_session)
+    await _sync_one_variant_product(db_session, integration)
+
+    async def _raise_missing_table(self, order_id, lines):  # noqa: ANN001, ARG001
+        raise DBAPIError(
+            "SELECT 1", {}, Exception('relation "order_inventory_reservations" does not exist')
+        )
+
+    monkeypatch.setattr(
+        order_reservation_service_module.LegacyOrderReservationService,
+        "reserve",
+        _raise_missing_table,
+    )
+    client = _StubClient([_orders_response_with_variant("701", "901")])
+    register_adapter(ShopifyAdapter(client=client))
+    job1 = await SyncService(db_session).run_sync(
+        integration_id=integration.id, sync_type=SyncType.FULL, entity_type="orders"
+    )
+    assert job1.status == "partial"
+    assert (
+        await OrderRepository(db_session).get_by_source_external_id(
+            source_system="shopify", external_id="701"
+        )
+    ) is None
+
+    # The underlying infrastructure problem is fixed (table exists again /
+    # migration applied) -- retrying re-runs the same sync, same as
+    # `app.tasks.retry_processing.retry_failed_syncs_task` does.
+    monkeypatch.undo()
+    client2 = _StubClient([_orders_response_with_variant("701", "901")])
+    register_adapter(ShopifyAdapter(client=client2))
+    job2 = await SyncService(db_session).run_sync(
+        integration_id=integration.id, sync_type=SyncType.FULL, entity_type="orders"
+    )
+
+    assert job2.status == "completed"
+    assert job2.records_created == 1
+
+    total = await db_session.execute(
+        select(func.count())
+        .select_from(Order)
+        .where(Order.source_system == "shopify", Order.external_id == "701")
+    )
+    assert total.scalar_one() == 1  # exactly one -- no duplicate from the retry
+
+    order = await OrderRepository(db_session).get_by_source_external_id(
+        source_system="shopify", external_id="701"
+    )
+    assert order is not None
+    assert order.order_number == "#701"

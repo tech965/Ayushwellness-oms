@@ -39,12 +39,22 @@ export function useAnimate() {
   )
 }
 
-export function Unavailable({ reason, className }: { reason: string | null; className?: string }) {
+/** What a chart shows when it has nothing to draw. Never used for a failed
+ * request (the page shows a retryable error for that). `config` marks a missing
+ * setup, which is shown as a small notice rather than as missing data. */
+export function ChartNotice({ title, reason, config = false, className }: { title: string; reason?: string | null; config?: boolean; className?: string }) {
   return (
-    <div className={cn("flex flex-col items-center justify-center gap-2 rounded-md border border-dashed px-4 py-8 text-center", className)}>
+    <div
+      role="status"
+      className={cn(
+        "flex flex-col items-center justify-center gap-1.5 rounded-md border border-dashed px-4 py-8 text-center",
+        config && "border-amber-500/50 bg-amber-500/5",
+        className
+      )}
+    >
       <CircleSlash2 className="text-muted-foreground size-5" aria-hidden />
-      <p className="text-sm font-medium">Unavailable</p>
-      <p className="text-muted-foreground max-w-md text-xs">{reason ?? "This cannot be calculated reliably."}</p>
+      <p className="text-sm font-medium">{title}</p>
+      {reason && <p className="text-muted-foreground max-w-md text-xs">{reason}</p>}
     </div>
   )
 }

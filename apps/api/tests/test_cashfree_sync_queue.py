@@ -90,6 +90,25 @@ async def test_a_running_sync_is_not_queued_again(db_session, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_acquiring_the_lock_records_running_but_a_failed_acquire_does_not(
+    db_session, monkeypatch
+):
+    FakeCashfree(monkeypatch)
+    svc = CashfreeGatewaySyncService(db_session)
+
+    assert await svc._acquire_lock()
+    assert (await _state(db_session)).last_status == "running"
+
+    # Someone else already holds the lock -- last_status must stay
+    # whatever it already was, not be overwritten to "running".
+    state = await _state(db_session)
+    state.last_status = "queued:123"
+    await db_session.commit()
+    assert not await svc._acquire_lock()
+    assert (await _state(db_session)).last_status == "queued:123"
+
+
+@pytest.mark.asyncio
 async def test_without_upload_permission_nothing_is_queued(db_session, monkeypatch):
     published = _fake_queue(monkeypatch)
     for index, perms in enumerate((["reconciliation.read"], ["orders.read"])):

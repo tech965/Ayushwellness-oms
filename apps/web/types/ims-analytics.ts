@@ -1,5 +1,6 @@
 /** `null` always means "cannot be known" -- never zero. */
 export interface AnalyticsUnit {
+  approved: boolean
   key: string
   label: string
   kind: "finished" | "packaging"
@@ -68,6 +69,7 @@ export interface ImsAnalytics {
     rows: { id: string; code: string; name: string; quantity: number | null; highlight: boolean; selected: boolean | null }[]
   }
   top_stock: Section & { rows: { product: string; quantity: number }[] }
+  category_stock: Section & { rows: { category: string; quantity: number; products: number }[] }
   fastest_moving: Section & { rows: { product: string; quantity: number }[] }
   adjustments: Section & {
     rows: { key: string; label: string; added: number | null; removed: number | null; entries: number | null; reason: string | null }[]

@@ -683,6 +683,33 @@ async def test_categories_overview_product_level_aggregation(db_session, make_au
     assert options["VJR-SKT-90"]["variant_id"] == "v90"
 
 
+async def test_category_images_skip_listings_without_a_photo(db_session, make_authenticated_client):
+    from sqlalchemy import update
+
+    from app.models.product import Product
+
+    await _seed_catalog(db_session, [
+        _product("1001", "Herbal Masala", "Masala", [("a", "AW-HM-PN-60")]),
+        _product("1002", "Herbal Masala", "Masala", [("b", "AW-HM-PN-180")]),
+        _product("2001", "Arjuna Plus", "Tablets", [("c", "ARJ-PLS-30")]),
+        _product("2002", "Arjuna Plus", "Tablets", [("d", "OTHER-SKU")]),
+    ])
+    for product_id, url in (("1001", None), ("1002", "https://x/masala.webp"),
+                            ("2001", None), ("2002", "https://x/arjuna.webp")):
+        await db_session.execute(
+            update(Product).where(Product.shopify_product_id == product_id).values(image_url=url)
+        )
+    await db_session.commit()
+    ims_catalog.clear_cache()
+    mgr, _ = await _setup(db_session, make_authenticated_client)
+
+    data = (await mgr.get("/api/v1/ims/categories")).json()["data"]
+    images = {g["name"]: g["image_url"] for c in data["items"] for g in c["groups"]}
+    assert images["Paan Flavour"] == "https://x/masala.webp"  # another pack size
+    assert images["Arjuna Plus Tablets"] == "https://x/arjuna.webp"  # same-titled listing
+    assert images["Gutka Flavour"] is None  # nothing to show, nothing invented
+
+
 async def test_category_filter_options_survive_catalog_outage(db_session, make_authenticated_client, monkeypatch):
     from app.core.exceptions import IntegrationError
 

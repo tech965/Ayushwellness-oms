@@ -105,6 +105,7 @@ from app.services.ims_shipment_stock_service import (
 
 MIN_YEAR, MAX_YEAR = 2000, 2100
 EXCEPTION_PREVIEW = 200
+SCAN_BATCH = 500  # courier scan rows held in memory at a time
 _SHIPMENT_TYPES = ("shipment_out", "shipment_return_in")
 QUANTITY_FIELDS = (
     "delivered",
@@ -267,18 +268,22 @@ class DeliveryReport:
         """shipment -> its FIRST scan of `status` ever. Repeats never count."""
         first: dict[uuid.UUID, Scan] = {}
         for chunk in chunks(ids):
-            rows = await self.session.execute(
+            # Streamed: raw courier payloads can be large, and holding every
+            # matching one at once can exhaust the API server's memory.
+            rows = await self.session.stream(
                 select(
                     ShipmentEvent.shipment_id,
                     ShipmentEvent.source,
                     ShipmentEvent.event_timestamp,
                     ShipmentEvent.raw_payload,
-                ).where(
+                )
+                .where(
                     relevant_event_filter({status}, include_history=True),
                     ShipmentEvent.shipment_id.in_(chunk),
                 )
+                .execution_options(yield_per=SCAN_BATCH)
             )
-            for shipment_id, source, stored, raw in rows.all():
+            async for shipment_id, source, stored, raw in rows:
                 at, timed = courier_event_ist(source, stored, raw)
                 best = first.get(shipment_id)
                 # A courier-supplied time always beats an arrival time.

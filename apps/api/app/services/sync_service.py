@@ -501,7 +501,25 @@ class SyncService:
             if integration
             else None
         )
-        since = last_job_for_entity.completed_at if last_job_for_entity else None
+        # If the last completed/partial job left any per-record failures
+        # behind, its own `completed_at` is not a safe incremental floor --
+        # advancing `since` to it would permanently skip every record that
+        # failed during that run, since nothing else ever re-widens the
+        # window for them (existing `sync.retry_failed` re-runs this same
+        # `run_sync` with a freshly recomputed `since`, which would just
+        # reproduce the gap). Falling back to that job's own `started_at`
+        # instead re-covers its entire attempted window on the next
+        # incremental run -- bounded by one job's duration, not a full
+        # backlog crawl -- and upserts stay duplicate-safe by external_id
+        # either way, so re-fetching already-succeeded records in that
+        # window is harmless.
+        since = (
+            last_job_for_entity.started_at
+            if last_job_for_entity
+            and last_job_for_entity.records_failed > 0
+            and last_job_for_entity.started_at is not None
+            else (last_job_for_entity.completed_at if last_job_for_entity else None)
+        )
         resume_cursor = (
             (integration.configuration or {}).get("sync_cursors", {}).get(entity_type)
             if integration

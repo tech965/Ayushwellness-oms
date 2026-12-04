@@ -40,7 +40,7 @@ services:
     # is fine. If this service is ever scaled to >1 instance, move beat to
     # its own single-instance service instead and drop `-B` here.
     #
-    # `-Q celery,shiprocket` + `--concurrency=3`: Shopify order/customer/
+    # `-Q celery,shiprocket` + `--concurrency=2`: Shopify order/customer/
     # product syncs run on the `celery` queue, Shiprocket's long
     # `shipments`/`ndr` list crawls on the `shiprocket` queue (see
     # `queue_for_entity`/`route_task` in app/workers/celery_app.py). With
@@ -51,12 +51,22 @@ services:
     # reclaims a genuinely hung child; the stale-job reaper then fails its
     # SyncJob row.
     #
+    # Lowered from 3 to 2: each forked child loads a full independent copy
+    # of every integration adapter's HTTP client and its own SQLAlchemy
+    # connection pool, so concurrency is also the dominant multiplier on
+    # this service's memory footprint inside its 512MB container — found
+    # during a production OOM investigation. 2 is the minimum that still
+    # satisfies the queue-isolation guarantee above (one child per queue
+    # can never starve). Paired with `worker_max_tasks_per_child=50` in
+    # celery_app.py, which recycles each child periodically to reclaim any
+    # gradual per-process memory growth.
+    #
     # NOTE: a Start Command set in the Render dashboard OVERRIDES this
     # file and will not pick up this change on its own — update the
     # dashboard value to exactly:
-    #   celery -A app.workers.celery_app worker -B -Q celery,shiprocket --concurrency=3 --loglevel=info
+    #   celery -A app.workers.celery_app worker -B -Q celery,shiprocket --concurrency=2 --loglevel=info
     buildCommand: pip install --upgrade pip && pip install -r requirements-lock.txt
-    startCommand: celery -A app.workers.celery_app worker -B -Q celery,shiprocket --concurrency=3 --loglevel=info
+    startCommand: celery -A app.workers.celery_app worker -B -Q celery,shiprocket --concurrency=2 --loglevel=info
     envVars:
       # Overlaps with what the API needs (now set separately in its
       # Vercel project) — set independently here too, since env vars

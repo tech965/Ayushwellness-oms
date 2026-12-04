@@ -88,10 +88,7 @@ ADJUSTMENT_GROUPS = (
     ("automated", "Automated shipment movements"),
 )
 
-NO_UNIT = (
-    "No approved stock unit. Approve counting units under Shipment Stock → "
-    "SKU conversions; quantities are never combined without one."
-)
+NO_UNIT = "No inventory item matches these filters."
 NO_DISPATCHES = (
     "Customer dispatches are not recorded in the IMS: warehouse 402 shipment "
     "automation has not recorded any."
@@ -140,6 +137,7 @@ class _Unit:
     key: str
     label: str
     kind: str
+    approved: bool = True
 
 
 @dataclass
@@ -183,12 +181,16 @@ class ImsAnalyticsService:
         return {k: next(iter(v.values())) for k, v in found.items() if len(v) == 1}
 
     @staticmethod
-    def _unit_of(item: ImsItem, approved: dict[str, str]) -> _Unit | None:
+    def _unit_of(item: ImsItem, approved: dict[str, str], name: str) -> _Unit:
         if item.kind == KIND_PACKAGING:
             return _Unit(f"packaging:{item.unit}", f"Packaging · {item.unit}", KIND_PACKAGING)
         label = approved.get(group_key(item))
         if label is None:
-            return None
+            # No approved counting unit: the product is charted on its own, in the
+            # units it was recorded in. It is never added to any other product.
+            return _Unit(
+                f"product:{group_key(item)}", f"{name} (unit not approved)", KIND_FINISHED, False
+            )
         return _Unit(f"finished:{label.casefold()}", label, KIND_FINISHED)
 
     # ---------------------------------------------------------------- main
@@ -222,12 +224,20 @@ class ImsAnalyticsService:
         reps = representatives(items)
         product_of = {i.id: group_key(i) for i in items}
         names = {group_key(i): display_name(reps[i.id]) for i in items}
+        category_of = {
+            group_key(i): (
+                "Packaging"
+                if i.kind == KIND_PACKAGING
+                else reps[i.id].category or ims_catalog.UNCATEGORISED
+            )
+            for i in items
+        }
         approved = await self._approved_finished_units()
         unit_of_product: dict[str, _Unit] = {}
         for item in items:
-            found = self._unit_of(item, approved)
-            if found:
-                unit_of_product[group_key(item)] = found
+            unit_of_product[group_key(item)] = self._unit_of(
+                item, approved, names[group_key(item)]
+            )
 
         # Every ledger row up to the end of the range, for the scoped items.
         _, end = day_range_utc(None, date_to)
@@ -271,7 +281,7 @@ class ImsAnalyticsService:
             {
                 names[group_key(i)]
                 for i in items
-                if i.kind == KIND_FINISHED and group_key(i) not in unit_of_product
+                if i.kind == KIND_FINISHED and not unit_of_product[group_key(i)].approved
             }
         )
         return {
@@ -298,6 +308,9 @@ class ImsAnalyticsService:
                 unavailable_unit,
             ),
             "top_stock": self._top_stock(unit_rows, names, unavailable_unit),
+            "category_stock": self._category_stock(
+                unit_rows, category_of, names, unavailable_unit
+            ),
             "fastest_moving": self._fastest(
                 unit_rows, names, date_from, date_to, dispatch, unavailable_unit
             ),
@@ -335,14 +348,25 @@ class ImsAnalyticsService:
                     "key": found.key,
                     "label": found.label,
                     "kind": found.kind,
+                    "approved": found.approved,
                     "products": len(members),
                     # Stock at the end of the range; None when never recorded.
                     "quantity": sum(r.delta for r in recorded) if recorded else None,
                     "products_with_records": len({r.product for r in recorded}),
                 }
             )
-        # Finished goods first, then by coverage.
-        out.sort(key=lambda u: (u["kind"] != KIND_FINISHED, -u["products"], u["label"]))
+        # Approved units first (finished goods before packaging), then products
+        # charted on their own, those holding the most stock first, so the
+        # default chart opens on a product that has something to show.
+        out.sort(
+            key=lambda u: (
+                not u["approved"],
+                u["kind"] != KIND_FINISHED,
+                -u["products"],
+                -(u["quantity"] or 0),
+                u["label"],
+            )
+        )
         return out
 
     # ------------------------------------------------------------- health
@@ -539,6 +563,26 @@ class ImsAnalyticsService:
             "available": unavailable is None and bool(ranked),
             "reason": unavailable or (None if ranked else "No product has stock on hand."),
             "rows": [{"product": p, "quantity": n} for p, n in ranked],
+        }
+
+    @staticmethod
+    def _category_stock(
+        rows: list[_Row], category_of: dict, names: dict, unavailable: str | None
+    ) -> dict[str, Any]:
+        """Stock on hand per category, in the one selected unit only."""
+        totals: dict[str, int] = defaultdict(int)
+        products: dict[str, set[str]] = defaultdict(set)
+        for r in rows:
+            category = category_of[r.product]
+            totals[category] += r.delta
+            products[category].add(r.product)
+        ranked = sorted(totals.items(), key=lambda x: (-x[1], x[0]))
+        return {
+            "available": unavailable is None and bool(ranked),
+            "reason": unavailable or (None if ranked else "No stock has been recorded."),
+            "rows": [
+                {"category": c, "quantity": n, "products": len(products[c])} for c, n in ranked
+            ],
         }
 
     def _fastest(

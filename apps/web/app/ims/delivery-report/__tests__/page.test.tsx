@@ -100,7 +100,6 @@ describe("Delivered & RTO Products", () => {
     expect(delivered()).toHaveTextContent("0 Jar")
     expect(delivered()).not.toHaveTextContent("17")
     expect(delivered()).toHaveTextContent("From 8 delivered orders with a Delivered status in Shopify")
-    expect(delivered()).toHaveTextContent("Not counted: 1 order line, see data exceptions")
     expect(returned()).toHaveTextContent("9 Bottle")
     // Awaiting units are named as not received, never added to the received total.
     expect(returned()).toHaveTextContent("Awaiting receipt, not received: 2 Bottle")
@@ -110,7 +109,7 @@ describe("Delivered & RTO Products", () => {
     expect(screen.queryByRole("region", { name: "Herbal Masala" })).not.toBeInTheDocument()
   })
 
-  it("opens the delivered breakdown with every product, zeros included, and its exceptions", async () => {
+  it("opens the delivered breakdown with every product, zeros included, without disclaimers", async () => {
     const user = userEvent.setup()
     const { container } = renderWithProviders(<ImsDeliveredProductsPage />)
     await user.click(delivered())
@@ -125,16 +124,9 @@ describe("Delivered & RTO Products", () => {
     expect(masala).toHaveTextContent("Herbal Masala total12 Outer")
     expect(screen.getByRole("region", { name: "Nutraceutical Products" })).toHaveTextContent("Sleep Gummies0 Jar")
     expect(screen.getByRole("region", { name: "Ayurvedic Products" })).toHaveTextContent("Arjuna Plus Tablets5 Bottle")
-    const exceptions = screen.getByRole("region", { name: "Data exceptions" })
-    expect(exceptions).toHaveTextContent("1 order line are not in the quantities above")
-    expect(exceptions).toHaveTextContent("Bundle or kit: not an IMS product")
+    expect(screen.queryByRole("region", { name: "Data exceptions" })).not.toBeInTheDocument()
+    expect(container.textContent).not.toMatch(/Data exceptions|Delivered per Shopify|never added together/)
     expect(container.textContent).not.toMatch(/In Transit|Sellable|Awaiting receipt \(/)
-
-    await user.click(screen.getByRole("button", { name: "Show exception lines" }))
-    const table = screen.getByRole("table", { name: "Delivered data exceptions" })
-    expect(table).toHaveTextContent("AWL77")
-    expect(table).toHaveTextContent("SHJT-VJR-1")
-    expect(table).toHaveTextContent("Mardshakti Kit")
     expect(screen.queryByRole("button", { name: /Delivered orders/ })).not.toBeInTheDocument()
   })
 
@@ -184,22 +176,16 @@ describe("Delivered & RTO Products", () => {
     expect(state.download).toHaveBeenLastCalledWith("delivered", range)
     await user.click(screen.getByRole("button", { name: /rto excel/i }))
     expect(state.download).toHaveBeenLastCalledWith("rto", range)
-    expect(screen.getByLabelText("Last successful refresh")).toHaveTextContent(/Shiprocket orders .*5:05.*Shopify orders .*7:05/)
-    expect(screen.getByLabelText("Delivered data freshness")).toHaveTextContent(/fetched up to .*8:00/)
     await user.click(screen.getByRole("button", { name: /reload report/i }))
     expect(state.refetch).toHaveBeenCalled()
   })
 
-  it("says when Shopify deliveries have not been fetched for the dates", () => {
+  it("shows no fetch or coverage messages", () => {
     const data = report()
     data.delivered.coverage = { fetched: false, covered_from: null, covered_until: null, covers_start: false, covers_end: false }
     state.data = data
-    renderWithProviders(<ImsDeliveredProductsPage />)
-    expect(screen.getByText(/No Shopify delivery fetch has been run/)).toBeInTheDocument()
-
-    state.data = { ...data, delivered: { ...data.delivered, coverage: { ...data.delivered.coverage, fetched: true, covered_from: "2026-11-05", covers_start: false } } }
-    renderWithProviders(<ImsDeliveredProductsPage />)
-    expect(screen.getByText(/not fetched from the start of these dates \(they start 2026-11-05\)/)).toBeInTheDocument()
+    const { container } = renderWithProviders(<ImsDeliveredProductsPage />)
+    expect(container.textContent).not.toMatch(/fetched|Last refreshed|Shiprocket data does not/)
   })
 
   it("refuses a range that ends before it starts", async () => {

@@ -78,27 +78,38 @@ def _by_key(rows):
 
 
 # ----------------------------------------------------------------- units
-async def test_units_are_separate_and_unapproved_products_are_excluded(world: World):
+async def test_units_are_separate_and_unapproved_products_stand_alone(world: World):
     data = await _run(world.db)
-    assert [(u["key"], u["products"], u["quantity"]) for u in data["units"]] == [
+    approved = [u for u in data["units"] if u["approved"]]
+    assert [(u["key"], u["products"], u["quantity"]) for u in approved] == [
         ("finished:bottle", 2, 145), ("finished:jar", 1, 70)]
+    # The unapproved product is its own unit, listed after the approved ones.
+    alone = [u for u in data["units"] if not u["approved"]]
+    assert [(u["products"], u["quantity"]) for u in alone] == [(1, 999)]
+    assert data["units"][-1] is alone[0]
     assert data["unapproved"]["products"] == 1
     assert data["balance"]["totals"]["closing"] == 145  # no jars, no 999 unapproved
     jars = await _run(world.db, unit="finished:jar")
     assert jars["balance"]["totals"]["closing"] == 70
     assert all("999" not in str(r["quantity"]) for r in jars["top_stock"]["rows"])
+    mystery = await _run(world.db, unit=alone[0]["key"])
+    assert mystery["balance"]["totals"]["closing"] == 999
+    assert [r["quantity"] for r in mystery["top_stock"]["rows"]] == [999]
 
 
-async def test_without_any_approved_unit_quantities_are_unavailable_not_zero(db_session):
+async def test_without_any_approved_unit_each_product_is_charted_alone(db_session):
     w = await World(db_session).setup()
     await w.item("MYSTERY", stock=12)
+    await w.item("OTHER", stock=7)
     data = await ImsAnalyticsService(db_session).analytics()
-    assert data["units"] == [] and data["filters"]["unit"] is None
-    for section in ("balance", "warehouses", "top_stock", "fastest_moving", "adjustments"):
-        assert data[section]["available"] is False, section
-        assert "approved stock unit" in data[section]["reason"], section
-    assert data["balance"]["totals"] is None and data["warehouses"]["rows"] == []
-    assert data["health"]["healthy"] == 1  # counting products needs no unit
+    assert [u["approved"] for u in data["units"]] == [False, False]
+    assert sorted(u["quantity"] for u in data["units"]) == [7, 12]  # never added: not 19
+    chosen = data["filters"]["unit"]
+    assert chosen == data["units"][0]["key"]
+    for section in ("balance", "warehouses", "top_stock"):
+        assert data[section]["available"] is True, section
+    assert data["balance"]["totals"]["closing"] == data["units"][0]["quantity"]
+    assert data["health"]["healthy"] + data["health"]["low_stock"] == 2  # counted, not summed
 
 
 async def test_two_different_units_for_one_product_are_not_trusted(world: World):
@@ -109,8 +120,8 @@ async def test_two_different_units_for_one_product_are_not_trusted(world: World)
         approved_by=world.user_id, approved_at=datetime.now(UTC)))
     await world.db.commit()
     data = await _run(world.db)
-    assert [u["key"] for u in data["units"]] == ["finished:bottle"]
-    assert data["unapproved"]["products"] == 2
+    assert [u["key"] for u in data["units"] if u["approved"]] == ["finished:bottle"]
+    assert data["unapproved"]["products"] == 2  # each is charted alone, never as a Jar or Box
 
 
 # -------------------------------------------------------- reconciliation
@@ -327,3 +338,55 @@ async def test_api_requires_ims_read_and_writes_nothing(
     assert response.json()["data"]["filters"]["unit"] == "finished:jar"
     assert (await reader.get(f"{URL}?granularity=hour")).status_code == 422
     assert await counts() == before
+
+
+async def test_category_stock_stays_inside_one_unit(world: World):
+    bottles = await _run(world.db)
+    rows = bottles["category_stock"]["rows"]
+    assert bottles["category_stock"]["available"] is True
+    assert sum(r["quantity"] for r in rows) == 145  # bottles only: no jars, no 999
+    jars = await _run(world.db, unit="finished:jar")
+    assert sum(r["quantity"] for r in jars["category_stock"]["rows"]) == 70
+
+
+async def test_empty_inventory_gives_a_plain_reason_not_an_approval_demand(db_session):
+    await World(db_session).setup()  # warehouses only: no items, no ledger
+    data = await ImsAnalyticsService(db_session).analytics()
+    assert data["units"] == [] and data["filters"]["unit"] is None
+    for section in ("balance", "warehouses", "top_stock", "category_stock", "adjustments"):
+        assert data[section]["available"] is False, section
+        assert "approv" not in (data[section]["reason"] or "").lower(), section
+    assert data["health"]["healthy"] == data["health"]["low_stock"] == 0
+
+
+async def test_item_with_no_ledger_rows_is_empty_history_not_zero_stock(db_session):
+    w = await World(db_session).setup()
+    await w.item("NEVER-STOCKED")  # an item, but nothing recorded
+    data = await ImsAnalyticsService(db_session).analytics()
+    assert data["balance"]["available"] is False
+    assert "No stock has been recorded" in data["balance"]["reason"]
+    assert data["balance"]["totals"] is None  # not a made-up zero
+    assert data["health"]["no_history"] == 1
+
+
+async def test_mixed_units_across_warehouses_stay_separate(world: World):
+    bottles = await _run(world.db)
+    rows = {r["code"]: r["quantity"] for r in bottles["warehouses"]["rows"]}
+    assert rows == {"402": 105, "251": 40}  # bottles only, per warehouse
+    mystery = await _run(world.db, unit=next(
+        u["key"] for u in bottles["units"] if not u["approved"]))
+    rows = {r["code"]: r["quantity"] for r in mystery["warehouses"]["rows"]}
+    assert rows == {"402": 999, "251": None}  # never recorded there: no record, not 0
+    assert mystery["warehouses"]["available"] is True
+    only_251 = await _run(world.db, warehouse_id=world.w251)
+    assert only_251["balance"]["totals"]["closing"] == 40
+
+
+async def test_default_unit_is_the_unapproved_product_that_has_stock(db_session):
+    w = await World(db_session).setup()
+    await w.item("AAA-EMPTY")  # sorts first by name, holds nothing
+    await w.item("ZZZ-STOCKED", stock=25)
+    data = await ImsAnalyticsService(db_session).analytics()
+    assert data["units"][0]["quantity"] == 25
+    assert data["filters"]["unit"] == data["units"][0]["key"]
+    assert data["balance"]["totals"]["closing"] == 25

@@ -15,6 +15,7 @@ constraint, so a double-click / retry replays the original record.
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from collections import defaultdict
 from collections.abc import Iterable
@@ -1144,6 +1145,164 @@ class IMSService:
                                "quantity": qty, "reason": reason})
             await self.session.commit()
             return {**await self._adjustment_dict(adj), "replayed": False}
+
+        return await self._guard(run)
+
+    async def approved_units(self, item_ids: list[uuid.UUID]) -> dict[str, str | None]:
+        """item -> the counting unit stock is entered in; None when none is approved."""
+        from app.services.ims_analytics_service import ImsAnalyticsService
+
+        approved = await ImsAnalyticsService(self.session)._approved_finished_units()  # noqa: SLF001
+        items = (
+            (await self.session.execute(select(ImsItem).where(ImsItem.id.in_(item_ids))))
+            .scalars()
+            .all()
+        )
+        return {
+            str(i.id): i.unit if i.kind == KIND_PACKAGING else approved.get(group_key(i))
+            for i in items
+        }
+
+    @staticmethod
+    def _bulk_key(batch_key: str, index: int) -> str:
+        """One stable idempotency key per row, so a repeated batch is recognised."""
+        return hashlib.sha256(f"{batch_key}:{index}".encode()).hexdigest()
+
+    async def _bulk_result(self, keys: list[str], *, replayed: bool) -> dict[str, Any]:
+        rows = (
+            (
+                await self.session.execute(
+                    select(ImsAdjustment).where(ImsAdjustment.idempotency_key.in_(keys))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        order = {k: n for n, k in enumerate(keys)}
+        rows.sort(key=lambda a: order[a.idempotency_key])
+        return {
+            "replayed": replayed,
+            "count": len(rows),
+            "items": [await self._adjustment_dict(a) for a in rows],
+        }
+
+    async def bulk_stock_in(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Several stock receipts in ONE transaction: every row is recorded
+        through the normal ledger path (`_move`) or none is. Product, warehouse,
+        quantity and unit are all checked here, not just in the browser."""
+
+        async def run() -> dict[str, Any]:
+            from app.services.ims_analytics_service import ImsAnalyticsService
+
+            batch = data["idempotency_key"]
+            lines = data["lines"]
+            keys = [self._bulk_key(batch, n) for n in range(len(lines))]
+            if await self._find_replay(ImsAdjustment, keys[0]) is not None:
+                return await self._bulk_result(keys, replayed=True)
+            if not lines:
+                raise ValidationError("Add at least one stock row.")
+
+            problems: list[dict[str, Any]] = []
+
+            def fail(n: int, message: str) -> None:
+                problems.append({"row": n + 1, "message": message})
+
+            seen: set[tuple[Any, Any]] = set()
+            wanted_items: set[uuid.UUID] = set()
+            for n, line in enumerate(lines):
+                pair = (line["warehouse_id"], line["item_id"])
+                if pair in seen:
+                    fail(n, "This product and warehouse already appear in another row.")
+                seen.add(pair)
+                try:
+                    _check_qty(line["quantity"])
+                except ValidationError as exc:
+                    fail(n, exc.message)
+                wanted_items.add(line["item_id"])
+            items: dict[uuid.UUID, ImsItem] = {}
+            for item_id in wanted_items:
+                try:
+                    items.update(await self._items([item_id]))
+                except OMSError as exc:
+                    for n, line in enumerate(lines):
+                        if line["item_id"] == item_id:
+                            fail(n, exc.message)
+            warehouses: dict[uuid.UUID, Warehouse] = {}
+            for wid in {line["warehouse_id"] for line in lines}:
+                try:
+                    warehouses[wid] = await self._warehouse(wid)
+                except OMSError as exc:
+                    for n, line in enumerate(lines):
+                        if line["warehouse_id"] == wid:
+                            fail(n, exc.message)
+            approved = await ImsAnalyticsService(self.session)._approved_finished_units()  # noqa: SLF001
+            for n, line in enumerate(lines):
+                item, unit = items.get(line["item_id"]), (line.get("unit") or "").strip()
+                if item is None or not unit:
+                    continue
+                expected = item.unit if item.kind == KIND_PACKAGING else approved.get(group_key(item))
+                if expected is None:
+                    fail(n, f"{item.name} has no approved counting unit, so no unit can be given.")
+                elif expected.casefold() != unit.casefold():
+                    fail(n, f"{item.name} is counted in '{expected}', not '{unit}'.")
+            if problems:
+                problems.sort(key=lambda p: p["row"])
+                raise ValidationError(
+                    f"{len(problems)} row problem(s); nothing was saved.",
+                    details={"rows": problems},
+                )
+
+            reason = (data.get("reason") or "").strip() or "Stock received"
+            notes = _clean(data.get("notes"))
+            adjustments: list[tuple[ImsAdjustment, dict[str, Any]]] = []
+            for n, line in enumerate(lines):
+                adj = ImsAdjustment(
+                    reference_no=new_reference("INW"),
+                    idempotency_key=keys[n],
+                    warehouse_id=line["warehouse_id"],
+                    item_id=line["item_id"],
+                    adjustment_type="increase",
+                    direction="in",
+                    quantity=line["quantity"],
+                    reason=reason[:500],
+                    notes=notes,
+                    created_by=self.actor.id if self.actor else None,
+                )
+                self.session.add(adj)
+                adjustments.append((adj, line))
+            try:
+                await self.session.flush()
+            except IntegrityError:
+                await self.session.rollback()  # a concurrent identical batch won
+                if await self._find_replay(ImsAdjustment, keys[0]) is None:
+                    raise
+                return await self._bulk_result(keys, replayed=True)
+            locked = await self._lock_balances(
+                [(line["warehouse_id"], line["item_id"]) for _, line in adjustments]
+            )
+            now = datetime.now(UTC)
+            for adj, line in adjustments:
+                self._move(
+                    locked[(line["warehouse_id"], line["item_id"])], line["quantity"], "inward",
+                    item=items[line["item_id"]], reference_no=adj.reference_no, occurred_at=now,
+                    notes=" | ".join(filter(None, (reason, notes))) or None,
+                    adjustment_id=adj.id,
+                )
+            await self._audit(
+                "ims.stock_in_bulk", "ims_adjustment", keys[0],
+                {
+                    "rows": len(adjustments), "reason": reason,
+                    "references": [a.reference_no for a, _ in adjustments],
+                    "lines": [
+                        {"item": items[ln["item_id"]].name,
+                         "warehouse": warehouses[ln["warehouse_id"]].code,
+                         "quantity": ln["quantity"]}
+                        for _, ln in adjustments
+                    ],
+                },
+            )
+            await self.session.commit()
+            return await self._bulk_result(keys, replayed=False)
 
         return await self._guard(run)
 
@@ -2331,8 +2490,13 @@ class IMSService:
                     loc["id"]: sum(s["by_warehouse"][loc["id"]] for s in sku_rows)
                     for loc in locations
                 }
-                found = (sku_index[s["sku"]] for s in sku_rows if s["found_in_catalog"])
-                image_url = next((p["image_url"] for p, _ in found), None)
+                found = [sku_index[s["sku"]][0] for s in sku_rows if s["found_in_catalog"]]
+                # A pack size is often a draft or duplicate listing with no photo:
+                # use another pack's, else a same-titled listing's.
+                titles = {p["title"] for p in found}
+                same_title = (p for p in snap.products if p["title"] in titles)
+                listings = [*found, *same_title]
+                image_url = next((p["image_url"] for p in listings if p["image_url"]), None)
                 packaging_options = [
                     {
                         "sku": s["sku"],
