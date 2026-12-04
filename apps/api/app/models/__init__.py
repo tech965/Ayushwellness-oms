@@ -77,6 +77,7 @@ from app.models.rto import RTO
 from app.models.settings import AppSettings
 from app.models.shipment import Shipment, ShipmentEvent
 from app.models.shipment_ref import ShipmentRef
+from app.models.shopify_recovery import ShopifyRecoveryExecution, ShopifyRecoveryScan
 from app.models.telecalling import (
     CallAttempt,
     CheckoutAssignment,

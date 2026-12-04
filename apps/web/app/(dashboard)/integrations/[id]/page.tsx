@@ -5,6 +5,7 @@ import { useParams } from "next/navigation"
 import { toast } from "sonner"
 
 import { DataTable, type DataTableColumn } from "@/components/shared/data-table"
+import { HistoricalRecoveryTab } from "@/components/integrations/historical-recovery-tab"
 import { PageHeader } from "@/components/shared/page-header"
 import { PaginationBar } from "@/components/shared/pagination-bar"
 import { QueryStates } from "@/components/shared/query-states"
@@ -209,6 +210,9 @@ export default function IntegrationDetailPage() {
               <TabsList>
                 <TabsTrigger value="sync-history">Sync History</TabsTrigger>
                 <TabsTrigger value="webhook-events">Webhook Events</TabsTrigger>
+                {hasPermission("shopify_recovery.read") && (
+                  <TabsTrigger value="historical-recovery">Historical Order Recovery</TabsTrigger>
+                )}
               </TabsList>
 
               <TabsContent value="sync-history" className="flex flex-col gap-4">
@@ -264,6 +268,15 @@ export default function IntegrationDetailPage() {
                   )}
                 </QueryStates>
               </TabsContent>
+
+              {hasPermission("shopify_recovery.read") && (
+                <TabsContent value="historical-recovery" className="flex flex-col gap-4">
+                  <HistoricalRecoveryTab
+                    integrationId={integrationId}
+                    canExecute={hasPermission("shopify_recovery.execute")}
+                  />
+                </TabsContent>
+              )}
             </Tabs>
           </div>
         )}

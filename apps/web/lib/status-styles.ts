@@ -255,6 +255,34 @@ const PAYMENT_METHOD_TONES: Record<string, StatusTone> = {
   cardless_emi: "warning",
 }
 
+// `app.models.shopify_recovery.ShopifyRecoveryScanStatus`.
+const SHOPIFY_RECOVERY_SCAN_STATUS_TONES: Record<string, StatusTone> = {
+  queued: "neutral",
+  running: "info",
+  completed: "success",
+  failed: "danger",
+  scope_denied: "warning",
+}
+
+// `classify_missing_orders`'s three buckets (confirmed_safe/needs_review/
+// excluded) -- see `app/services/shopify_recovery_service.py`.
+const SHOPIFY_RECOVERY_CLASSIFICATION_TONES: Record<string, StatusTone> = {
+  confirmed_safe: "success",
+  needs_review: "warning",
+  excluded: "neutral",
+}
+
+// Per-row recovery outcome, computed client-side from the latest
+// `ShopifyRecoveryExecution` for the current scan (there is no
+// per-order status stored on the scan itself) -- see
+// `historical-recovery-tab.tsx`'s `recoveryStatusFor`.
+const SHOPIFY_RECOVERY_ROW_STATUS_TONES: Record<string, StatusTone> = {
+  not_attempted: "neutral",
+  recovered: "success",
+  already_present: "neutral",
+  failed: "danger",
+}
+
 export type StatusDomain =
   | "order"
   | "payment"
@@ -277,6 +305,9 @@ export type StatusDomain =
   | "payment_method"
   | "lead_priority"
   | "lead_category"
+  | "shopify_recovery_scan"
+  | "shopify_recovery_classification"
+  | "shopify_recovery_row"
 
 const TONE_MAPS: Record<StatusDomain, Record<string, StatusTone>> = {
   order: ORDER_STATUS_TONES,
@@ -300,6 +331,9 @@ const TONE_MAPS: Record<StatusDomain, Record<string, StatusTone>> = {
   payment_method: PAYMENT_METHOD_TONES,
   lead_priority: LEAD_PRIORITY_TONES,
   lead_category: LEAD_CATEGORY_TONES,
+  shopify_recovery_scan: SHOPIFY_RECOVERY_SCAN_STATUS_TONES,
+  shopify_recovery_classification: SHOPIFY_RECOVERY_CLASSIFICATION_TONES,
+  shopify_recovery_row: SHOPIFY_RECOVERY_ROW_STATUS_TONES,
 }
 
 export function getStatusTone(domain: StatusDomain, status: string): StatusTone {
