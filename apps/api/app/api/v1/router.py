@@ -56,6 +56,7 @@ from app.api.v1.endpoints import (
     shipments,
     shipments_live,
     shiprocket_diagnostics,
+    shopify_recovery,
     supply_intelligence,
     sync,
     sync_jobs,
@@ -175,6 +176,9 @@ api_router.include_router(integrations.router, prefix="/integrations", tags=["in
 api_router.include_router(marketplace.router, prefix="/marketplace", tags=["marketplace"])
 api_router.include_router(sync.router, prefix="/sync", tags=["sync"])
 api_router.include_router(sync_jobs.router, prefix="/sync-jobs", tags=["sync-jobs"])
+api_router.include_router(
+    shopify_recovery.router, prefix="/shopify-recovery", tags=["shopify-recovery"]
+)
 api_router.include_router(
     reconciliation.router,
     prefix="/reconciliation",
