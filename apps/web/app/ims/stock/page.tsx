@@ -15,6 +15,7 @@ import {
   WarehouseBadge,
   WarehouseSelect,
 } from "@/components/ims/common"
+import { BulkStockDialog } from "@/components/ims/bulk-stock-dialog"
 import { PageHeader } from "@/components/shared/page-header"
 import { QueryStates } from "@/components/shared/query-states"
 import { Button } from "@/components/ui/button"
@@ -185,6 +186,7 @@ export default function ImsStockPage() {
   const [includeInactive, setIncludeInactive] = React.useState(false)
   const [page, setPage] = React.useState(1)
   const [addOpen, setAddOpen] = React.useState(false)
+  const [bulkOpen, setBulkOpen] = React.useState(false)
   const dq = useDebounced(q)
   const reset = () => setPage(1)
   const query = useStock({ q: dq, warehouse_id: warehouse, kind, category, status, include_inactive: includeInactive, page, page_size: 25 })
@@ -195,9 +197,14 @@ export default function ImsStockPage() {
       <div className="flex flex-wrap items-start justify-between gap-3">
         <PageHeader title="Stock Overview" description="Current stock per item and warehouse." />
         {hasPermission("ims.stock.write") && (
-          <Button onClick={() => setAddOpen(true)}>
-            <Plus className="size-4" /> Add stock
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" onClick={() => setBulkOpen(true)}>
+              <Plus className="size-4" /> Bulk add stock
+            </Button>
+            <Button onClick={() => setAddOpen(true)}>
+              <Plus className="size-4" /> Add stock
+            </Button>
+          </div>
         )}
       </div>
       <div className="flex flex-wrap items-center gap-3">
@@ -281,6 +288,7 @@ export default function ImsStockPage() {
         )}
       </QueryStates>
       {addOpen && <AddStockDialog onClose={() => setAddOpen(false)} />}
+      {bulkOpen && <BulkStockDialog onClose={() => setBulkOpen(false)} />}
     </div>
   )
 }

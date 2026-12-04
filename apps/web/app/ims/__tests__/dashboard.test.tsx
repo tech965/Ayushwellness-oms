@@ -32,8 +32,8 @@ function analytics(over: Partial<ImsAnalytics> = {}): ImsAnalytics {
   return {
     filters: { date_from: "2026-11-01", date_to: "2026-11-30", granularity: "day", warehouse_id: null, category: null, q: null, unit: "finished:bottle" },
     units: [
-      { key: "finished:bottle", label: "Bottle", kind: "finished", products: 2, quantity: 145, products_with_records: 2 },
-      { key: "finished:jar", label: "Jar", kind: "finished", products: 1, quantity: null, products_with_records: 0 },
+      { approved: true, key: "finished:bottle", label: "Bottle", kind: "finished", products: 2, quantity: 145, products_with_records: 2 },
+      { approved: true, key: "finished:jar", label: "Jar", kind: "finished", products: 1, quantity: null, products_with_records: 0 },
     ],
     unapproved: { products: 1, names: ["Mystery Drops"] },
     dispatch_tracking: { tracked: false, active: false, since: null, until: null },
@@ -52,6 +52,7 @@ function analytics(over: Partial<ImsAnalytics> = {}): ImsAnalytics {
       { id: "w4", code: "402", name: "Office", quantity: 105, highlight: true, selected: null },
     ] },
     top_stock: { available: true, reason: null, rows: [{ product: "Arjuna Plus", quantity: 140 }] },
+    category_stock: { available: true, reason: null, rows: [{ category: "Ayurvedic Products", quantity: 145, products: 2 }] },
     fastest_moving: { available: false, reason: "Customer dispatches are not recorded in the IMS.", rows: [] },
     adjustments: { available: true, reason: null, rows: [
       { key: "manual", label: "Manual adjustments", added: 2, removed: 4, entries: 2, reason: null },
@@ -129,8 +130,8 @@ describe("IMS analytics dashboard", () => {
     const text = document.body.textContent ?? ""
     for (const mixed of ["987,654", "9,87,654", "424,242", "4,24,242", "777"]) expect(text).not.toContain(mixed)
     expect(screen.getByText("2 items")).toBeInTheDocument()
-    expect(text).toContain("excluded from all quantities")
-    expect(text).toContain("Mystery Drops")
+    expect(text).toContain("no approved counting unit")
+    expect(text).toContain("never added to another product")
   })
 
   it("uses product counts for stock health, with the unclassified ones named", () => {
@@ -140,15 +141,15 @@ describe("IMS analytics dashboard", () => {
     expect(document.body.textContent).not.toContain("99")
   })
 
-  it("shows unavailable states instead of zero, but keeps true zeros", () => {
+  it("marks unrecorded figures as not recorded instead of zero, but keeps true zeros", () => {
     renderWithProviders(<ImsDashboardPage />)
     expect(card("RTO delivered")).toHaveTextContent("0 shipments")
     for (const name of ["Awaiting verification (IMS 402)", "Sellable restored to 402", "Damaged received"]) {
-      expect(card(name)).toHaveTextContent("Unavailable")
+      expect(card(name)).toHaveTextContent("Not recorded")
       expect(card(name)).not.toHaveTextContent(/\b0\b/)
     }
     const automated = screen.getByRole("listitem", { name: "Automated shipment movements" })
-    expect(automated).toHaveTextContent("Unavailable")
+    expect(automated).toHaveTextContent("Not recorded")
     expect(automated).not.toHaveTextContent("Added")
     expect(screen.getByText("Customer dispatches are not recorded in the IMS.")).toBeInTheDocument()
     expect(screen.getByText(/Outward is not recorded for this range/)).toBeInTheDocument()
@@ -166,17 +167,77 @@ describe("IMS analytics dashboard", () => {
       ["No earlier record", "10", "Not recorded", "9"])
   })
 
-  it("shows quantity charts as unavailable when no unit is approved", () => {
-    const reason = "No approved stock unit."
-    const off = { available: false, reason, rows: [] }
+  it("explains each empty section specifically and never says Unavailable", () => {
+    const empty = (reason: string) => ({ available: false, reason, rows: [] })
     state.analytics = analytics({
       units: [],
-      balance: { available: false, reason, history_start: null, periods: [], totals: null, history: null },
-      warehouses: off, top_stock: off, fastest_moving: off, adjustments: off,
+      balance: { available: false, reason: "No stock has been recorded up to the end of this range.", history_start: null, periods: [], totals: null, history: null },
+      warehouses: empty("No warehouse has records for this unit."),
+      top_stock: empty("No product has stock on hand."),
+      category_stock: empty("No stock has been recorded."),
+      fastest_moving: empty("No stock has been recorded up to the end of this range."),
+      adjustments: empty("No stock has been recorded up to the end of this range."),
+    })
+    const { container } = renderWithProviders(<ImsDashboardPage />)
+    expect(container.textContent).not.toContain("Unavailable")
+    expect(screen.getAllByText("No historical data available").length).toBeGreaterThanOrEqual(2)
+    expect(screen.getByText("No stock recorded in any warehouse")).toBeInTheDocument()
+    expect(screen.getAllByText("No stock on hand")).toHaveLength(2)
+    expect(screen.getByText("No movements recorded")).toBeInTheDocument()
+    expect(screen.getByText("No inventory items yet")).toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: /Show data table/ })).not.toBeInTheDocument()
+  })
+
+  it("shows a setup notice, not missing data, when dispatches are not recorded", () => {
+    state.analytics = analytics({
+      fastest_moving: { available: false, reason: "Customer dispatches are not recorded in the IMS: warehouse 402 shipment automation has not recorded any.", rows: [] },
     })
     renderWithProviders(<ImsDashboardPage />)
-    expect(screen.getAllByText(reason).length).toBeGreaterThanOrEqual(6)
-    expect(screen.queryByRole("button", { name: /Show data table/ })).not.toBeInTheDocument()
+    expect(screen.getByText("Dispatches are not recorded yet")).toBeInTheDocument()
+    expect(screen.getByText(/shipment automation has not recorded any/)).toBeInTheDocument()
+  })
+
+  it("draws every chart for products with no approved unit, one at a time", () => {
+    state.analytics = analytics({
+      filters: { date_from: "2026-11-01", date_to: "2026-11-30", granularity: "day", warehouse_id: null, category: null, q: null, unit: "product:a" },
+      units: [
+        { approved: false, key: "product:a", label: "Mystery Drops (unit not approved)", kind: "finished", products: 1, quantity: 50, products_with_records: 1 },
+        { approved: false, key: "product:b", label: "Other Tonic (unit not approved)", kind: "finished", products: 1, quantity: 7, products_with_records: 1 },
+      ],
+      unapproved: { products: 2, names: ["Mystery Drops", "Other Tonic"] },
+      warehouses: { available: true, reason: null, rows: [
+        { id: "w1", code: "402", name: "Office", quantity: 30, highlight: true, selected: null },
+        { id: "w2", code: "251", name: "Palm", quantity: 20, highlight: false, selected: null },
+      ] },
+      top_stock: { available: true, reason: null, rows: [{ product: "Mystery Drops", quantity: 50 }] },
+      category_stock: { available: true, reason: null, rows: [{ category: "Nutraceutical Products", quantity: 50, products: 1 }] },
+    })
+    const { container } = renderWithProviders(<ImsDashboardPage />)
+    expect(container.textContent).not.toContain("Unavailable")
+    expect(screen.getAllByText(/Mystery Drops \(unit not approved\)/).length).toBeGreaterThan(0)
+    expect(screen.getByText("Office")).toBeInTheDocument()
+    expect(screen.getByText("Palm")).toBeInTheDocument()
+    expect(container.textContent).not.toContain("57") // 50 + 7 is never shown
+  })
+
+  it("shows stock health counts as numbers, including true zeros", () => {
+    state.analytics = analytics({
+      health: { available: false, reason: "No product under these filters has recorded stock to classify.", healthy: 0, low_stock: 0, out_of_stock: 0, no_history: 3, no_threshold: 0, categories: [] },
+    })
+    renderWithProviders(<ImsDashboardPage />)
+    for (const label of ["Healthy Products", "Low Stock Products", "Out of Stock Products"]) {
+      expect(screen.getByText(label).closest("a")).toHaveTextContent("0")
+    }
+  })
+
+  it("keeps a real API failure a retryable error, not an empty or zero state", () => {
+    state.analytics = null
+    state.analyticsError = new Error("server exploded")
+    const { container } = renderWithProviders(<ImsDashboardPage />)
+    expect(screen.getByRole("alert")).toHaveTextContent("Charts could not be loaded")
+    expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument()
+    expect(container.textContent).not.toContain("No historical data")
+    expect(container.textContent).not.toContain("No stock on hand")
   })
 
   it("keeps the operational sections when charts fail to load", () => {

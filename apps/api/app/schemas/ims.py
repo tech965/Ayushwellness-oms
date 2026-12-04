@@ -85,6 +85,21 @@ class StockInRequest(BaseModel):
     notes: str | None = Field(default=None, max_length=2000)
 
 
+class BulkStockLine(BaseModel):
+    warehouse_id: uuid.UUID
+    item_id: uuid.UUID
+    quantity: int = Qty
+    # Optional: when given it must be the product's approved counting unit.
+    unit: str | None = Field(default=None, max_length=40)
+
+
+class BulkStockInRequest(BaseModel):
+    idempotency_key: str = Key
+    lines: list[BulkStockLine] = Field(min_length=1, max_length=100)
+    reason: str = Field(default="", max_length=500)
+    notes: str | None = Field(default=None, max_length=2000)
+
+
 class AdjustmentRequest(BaseModel):
     idempotency_key: str = Key
     warehouse_id: uuid.UUID

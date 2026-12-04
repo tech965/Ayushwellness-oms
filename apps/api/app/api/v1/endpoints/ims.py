@@ -16,7 +16,7 @@ from fastapi.responses import Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import IntegrationError, NotFoundError
+from app.core.exceptions import IntegrationError, NotFoundError, ValidationError
 from app.db.session import get_db
 from app.dependencies.auth import require_permission
 from app.models.auth import User
@@ -545,6 +545,30 @@ async def stock_inward(
     user: User = Depends(require_permission(WRITE)),
 ) -> ApiResponse[dict]:
     return ApiResponse(data=await _svc(session, user).stock_in(payload.model_dump()))
+
+
+@router.get("/stock/approved-units", response_model=ApiResponse[dict])
+async def stock_approved_units(
+    item_ids: str = Query(default="", max_length=8000, description="Comma-separated item ids"),
+    session: AsyncSession = Depends(get_db),
+    user: User = Depends(require_permission(READ)),
+) -> ApiResponse[dict]:
+    """The counting unit each item's stock is entered in (None: not approved)."""
+    try:
+        ids = [uuid.UUID(part) for part in item_ids.split(",") if part.strip()][:200]
+    except ValueError:
+        raise ValidationError("item_ids must be a comma-separated list of ids.") from None
+    return ApiResponse(data={"units": await _svc(session, user).approved_units(ids)})
+
+
+@router.post("/stock/inward/bulk", response_model=ApiResponse[dict], status_code=201)
+async def stock_inward_bulk(
+    payload: s.BulkStockInRequest,
+    session: AsyncSession = Depends(get_db),
+    user: User = Depends(require_permission(WRITE)),
+) -> ApiResponse[dict]:
+    """Several stock receipts at once: all are recorded or none."""
+    return ApiResponse(data=await _svc(session, user).bulk_stock_in(payload.model_dump()))
 
 
 @router.post("/stock/adjustments", response_model=ApiResponse[dict], status_code=201)
