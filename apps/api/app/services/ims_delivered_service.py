@@ -37,6 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.exceptions import NotFoundError, ValidationError
+from app.integrations.delhivery.normalizer import normalize_status as normalize_delhivery_status
 from app.integrations.nimbuspost.normalizer import normalize_tracking_status_code
 from app.integrations.shiprocket.normalizer import normalize_shipment_status
 from app.models.courier import Courier
@@ -119,7 +120,11 @@ def _conditions(
 
 def _event_status(event: ShipmentEvent) -> ShipmentStatus | None:
     """Each courier's own mapping. NimbusPost events are read by their status
-    code, never by Shiprocket's status words."""
+    code, never by Shiprocket's status words. Delhivery events are read by their
+    own StatusType + Status table."""
+    if event.source.startswith("delhivery"):
+        raw = event.raw_payload if isinstance(event.raw_payload, dict) else {}
+        return normalize_delhivery_status(event.status or "", str(raw.get("StatusType") or ""))
     if event.source.startswith("nimbuspost"):
         raw = event.raw_payload if isinstance(event.raw_payload, dict) else {}
         mapped = normalize_tracking_status_code(str(raw.get("status_code") or "").strip())

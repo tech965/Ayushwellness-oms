@@ -269,6 +269,27 @@ class Settings(BaseSettings):
     # Incremental syncs re-check orders created within this many days.
     NIMBUSPOST_SYNC_LOOKBACK_DAYS: int = 60
 
+    # --- Delhivery (optional — connected when DELHIVERY_API_TOKEN is present;
+    # the API never fails to start without it). Tracking only: Fetch Waybill and
+    # Shipment Creation are not implemented. Auth is `Authorization: Token <token>`.
+    # Everything that runs automatically is off by default. ---
+    DELHIVERY_API_TOKEN: str | None = None
+    DELHIVERY_BASE_URL: str = "https://track.delhivery.com"
+    # Scan Push webhook authentication. Delhivery's supported mechanism is to be
+    # confirmed; until DELHIVERY_WEBHOOK_SECRET is set the receiver (added in a
+    # later phase) rejects every delivery. The secret is read from the request
+    # header named here (a custom authorization header).
+    DELHIVERY_WEBHOOK_SECRET: str | None = None
+    DELHIVERY_WEBHOOK_AUTH_HEADER: str = "X-Delhivery-Webhook-Secret"
+    # Master switch for processing received Scan Push webhooks.
+    DELHIVERY_WEBHOOK_ENABLED: bool = False
+    # Scheduled tracking poll (worker). Off by default.
+    DELHIVERY_SYNC_ENABLED: bool = False
+    # AWBs per tracking call (conservative until the documented limit is confirmed).
+    DELHIVERY_TRACKING_BATCH_SIZE: int = 25
+    # Incremental polls re-check shipments created within this many days.
+    DELHIVERY_SYNC_LOOKBACK_DAYS: int = 60
+
     # --- Cashfree (optional — connected when credentials are present; the
     # API never fails to start without them). Payments API version
     # 2025-01-01; base URL defaults to sandbox so a missing/unset value
