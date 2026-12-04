@@ -1,11 +1,10 @@
 "use client"
 
 import * as React from "react"
-import { Plus } from "lucide-react"
+import { Plus, X } from "lucide-react"
 import { toast } from "sonner"
 
 import {
-  ErrorNote,
   fmt,
   ItemPickerDialog,
   Pager,
@@ -16,6 +15,7 @@ import {
   WarehouseBadge,
   WarehouseSelect,
 } from "@/components/ims/common"
+import { BulkStockDialog } from "@/components/ims/bulk-stock-dialog"
 import { PageHeader } from "@/components/shared/page-header"
 import { QueryStates } from "@/components/shared/query-states"
 import { Button } from "@/components/ui/button"
@@ -24,46 +24,129 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Textarea } from "@/components/ui/textarea"
+import { getApiErrorMessage } from "@/lib/api-client"
 import { useAuth } from "@/lib/auth-context"
 import { newIdempotencyKey, useCategoryOptions, useStock, useStockInward } from "@/services/ims"
 import type { ImsItem } from "@/types/ims"
 
-/** Add stock for ANY product in the catalogue -- picking an item resolves
- * (and, if needed, creates) its IMS identity row before the stock-in call,
- * so a product that has never been touched by the IMS is still eligible. */
+interface StockRow {
+  key: string // idempotency key: retrying a row can never record it twice
+  item: ImsItem
+  quantity: string
+  error?: string
+}
+
+const wholeNumber = (v: string) => (/^\d+$/.test(v) ? Number(v) : 0)
+
+/** Add stock for one or many products in the catalogue at once -- picking an
+ * item resolves (and, if needed, creates) its IMS identity row before the
+ * stock-in call, so a product that has never been touched by the IMS is still
+ * eligible. Each row is saved as its own stock receipt; saved rows leave the
+ * list and failed ones stay for a retry. */
 function AddStockDialog({ onClose }: { onClose: () => void }) {
   const inward = useStockInward()
-  const [item, setItem] = React.useState<ImsItem | null>(null)
+  const [rows, setRows] = React.useState<StockRow[]>([])
   const [pick, setPick] = React.useState(false)
   const [wh, setWh] = React.useState<string>()
-  const [qty, setQty] = React.useState("")
   const [reference, setReference] = React.useState("")
   const [notes, setNotes] = React.useState("")
-  const [key] = React.useState(newIdempotencyKey)
-  const n = /^\d+$/.test(qty) ? Number(qty) : 0
-  const invalid = !item || !wh || n <= 0 || inward.isPending
+  const [saving, setSaving] = React.useState(false)
+  const [attempted, setAttempted] = React.useState(false)
+  const invalid = !wh || !rows.length || rows.some((r) => wholeNumber(r.quantity) <= 0) || saving
+
+  function addItem(item: ImsItem) {
+    if (rows.some((r) => r.item.id === item.id)) {
+      toast.error(`${item.name} is already in the list.`)
+      return
+    }
+    setRows((all) => [...all, { key: newIdempotencyKey(), item, quantity: "" }])
+  }
+
+  const change = (key: string, quantity: string) => setRows((all) => all.map((r) => (r.key === key ? { ...r, quantity } : r)))
+
+  async function save() {
+    setSaving(true)
+    setAttempted(true)
+    const combinedNotes = [reference.trim() ? `Ref: ${reference.trim()}` : null, notes.trim() || null].filter(Boolean).join(" — ")
+    const failed: StockRow[] = []
+    const saved: string[] = []
+    // One at a time, so a failure is tied to its row.
+    for (const row of rows) {
+      try {
+        const a = await inward.mutateAsync({
+          idempotency_key: row.key,
+          warehouse_id: wh,
+          item_id: row.item.id,
+          quantity: wholeNumber(row.quantity),
+          reason: "Stock received",
+          notes: combinedNotes || null,
+        })
+        saved.push(a.reference_no)
+      } catch (e) {
+        failed.push({ ...row, error: getApiErrorMessage(e) })
+      }
+    }
+    setSaving(false)
+    setRows(failed)
+    if (saved.length) {
+      toast.success(saved.length === 1 ? `Stock added (${saved[0]}).` : `Stock added for ${saved.length} products.`)
+    }
+    if (failed.length) toast.error(`${failed.length} of ${rows.length} could not be saved.`)
+    else onClose()
+  }
 
   return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent>
+    <Dialog open onOpenChange={(o) => !o && !saving && onClose()}>
+      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>Add stock</DialogTitle>
-          <DialogDescription>Record a stock receipt for any product in the catalogue. Every addition is kept in the inventory movement history.</DialogDescription>
+          <DialogDescription>Record stock receipts for one or many products. Every addition is kept in the inventory movement history.</DialogDescription>
         </DialogHeader>
         <div className="space-y-3">
           <div className="space-y-1">
-            <Label>Product / SKU</Label>
-            <Button type="button" variant="outline" className="w-full justify-start" onClick={() => setPick(true)}>
-              {item ? `${item.name}${item.sku ? ` (${item.sku})` : ""}` : "Search product or SKU…"}
-            </Button>
-          </div>
-          <div className="space-y-1">
             <Label>Warehouse / location</Label>
-            <WarehouseSelect activeOnly value={wh} onChange={setWh} />
+            {/* Fixed after a save attempt: a retry repeats the same receipt. */}
+            {attempted ? (
+              <p className="text-muted-foreground text-sm">Same warehouse as the first attempt.</p>
+            ) : (
+              <WarehouseSelect activeOnly value={wh} onChange={setWh} />
+            )}
           </div>
-          <div className="space-y-1">
-            <Label htmlFor="add-stock-qty">Quantity</Label>
-            <Input id="add-stock-qty" type="number" min={1} step={1} value={qty} onChange={(e) => setQty(e.target.value)} />
+          <div className="space-y-2">
+            <Label>Products</Label>
+            {rows.map((r) => (
+              <div key={r.key} className="space-y-1 rounded-md border p-2">
+                <div className="flex items-center gap-2">
+                  <span className="min-w-0 flex-1 text-sm font-medium">
+                    {r.item.name}
+                    {r.item.sku ? ` (${r.item.sku})` : ""}
+                  </span>
+                  <Input
+                    type="number"
+                    min={1}
+                    step={1}
+                    inputMode="numeric"
+                    className="w-28"
+                    placeholder="Quantity"
+                    aria-label={`Quantity for ${r.item.name}`}
+                    value={r.quantity}
+                    disabled={saving || Boolean(r.error)}
+                    onChange={(e) => change(r.key, e.target.value)}
+                  />
+                  <Button type="button" variant="ghost" size="icon" aria-label={`Remove ${r.item.name}`} disabled={saving} onClick={() => setRows((all) => all.filter((x) => x.key !== r.key))}>
+                    <X className="size-4" />
+                  </Button>
+                </div>
+                {r.error && (
+                  <p role="alert" className="text-destructive text-xs">
+                    {r.error} Save again to retry. Before removing and re-adding it, check Inventory History.
+                  </p>
+                )}
+              </div>
+            ))}
+            <Button type="button" variant="outline" className="w-full justify-start" disabled={saving} onClick={() => setPick(true)}>
+              <Plus className="size-4" /> {rows.length ? "Add another product" : "Search product or SKU…"}
+            </Button>
           </div>
           <div className="space-y-1">
             <Label htmlFor="add-stock-ref">Reference number (optional)</Label>
@@ -73,37 +156,13 @@ function AddStockDialog({ onClose }: { onClose: () => void }) {
             <Label htmlFor="add-stock-notes">Notes (optional)</Label>
             <Textarea id="add-stock-notes" value={notes} onChange={(e) => setNotes(e.target.value)} />
           </div>
-          <ErrorNote error={inward.error} />
         </div>
         <DialogFooter>
-          <Button
-            disabled={invalid}
-            onClick={() => {
-              const combinedNotes = [reference.trim() ? `Ref: ${reference.trim()}` : null, notes.trim() || null]
-                .filter(Boolean)
-                .join(" — ")
-              inward.mutate(
-                {
-                  idempotency_key: key,
-                  warehouse_id: wh,
-                  item_id: item?.id,
-                  quantity: n,
-                  reason: "Stock received",
-                  notes: combinedNotes || null,
-                },
-                {
-                  onSuccess: (a: { reference_no: string }) => {
-                    toast.success(`Stock added (${a.reference_no}).`)
-                    onClose()
-                  },
-                }
-              )
-            }}
-          >
-            Save stock entry
+          <Button disabled={invalid} onClick={save}>
+            {saving ? "Saving…" : rows.length > 1 ? `Save ${rows.length} stock entries` : "Save stock entry"}
           </Button>
         </DialogFooter>
-        <ItemPickerDialog open={pick} onOpenChange={setPick} onPick={setItem} warehouseId={wh} kinds={["finished"]} />
+        <ItemPickerDialog open={pick} onOpenChange={setPick} onPick={addItem} warehouseId={wh} kinds={["finished"]} />
       </DialogContent>
     </Dialog>
   )
@@ -127,6 +186,7 @@ export default function ImsStockPage() {
   const [includeInactive, setIncludeInactive] = React.useState(false)
   const [page, setPage] = React.useState(1)
   const [addOpen, setAddOpen] = React.useState(false)
+  const [bulkOpen, setBulkOpen] = React.useState(false)
   const dq = useDebounced(q)
   const reset = () => setPage(1)
   const query = useStock({ q: dq, warehouse_id: warehouse, kind, category, status, include_inactive: includeInactive, page, page_size: 25 })
@@ -135,11 +195,16 @@ export default function ImsStockPage() {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <PageHeader title="Stock Overview" description="Current stock per item and warehouse. Finished goods (units) and packaging (own unit) are never added together." />
+        <PageHeader title="Stock Overview" description="Current stock per item and warehouse." />
         {hasPermission("ims.stock.write") && (
-          <Button onClick={() => setAddOpen(true)}>
-            <Plus className="size-4" /> Add stock
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" onClick={() => setBulkOpen(true)}>
+              <Plus className="size-4" /> Bulk add stock
+            </Button>
+            <Button onClick={() => setAddOpen(true)}>
+              <Plus className="size-4" /> Add stock
+            </Button>
+          </div>
         )}
       </div>
       <div className="flex flex-wrap items-center gap-3">
@@ -223,6 +288,7 @@ export default function ImsStockPage() {
         )}
       </QueryStates>
       {addOpen && <AddStockDialog onClose={() => setAddOpen(false)} />}
+      {bulkOpen && <BulkStockDialog onClose={() => setBulkOpen(false)} />}
     </div>
   )
 }

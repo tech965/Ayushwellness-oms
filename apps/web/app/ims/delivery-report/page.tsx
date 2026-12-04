@@ -1,13 +1,12 @@
 "use client"
 
 import * as React from "react"
-import { AlertTriangle, ChevronDown, ChevronRight, Download, Package, PackageCheck, RefreshCw, Undo2 } from "lucide-react"
+import { ChevronDown, ChevronRight, Download, Package, PackageCheck, RefreshCw, Undo2 } from "lucide-react"
 import { toast } from "sonner"
 
 import { fmt } from "@/components/ims/common"
 import { PageHeader } from "@/components/shared/page-header"
 import { QueryStates } from "@/components/shared/query-states"
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -17,7 +16,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { getApiErrorMessage } from "@/lib/api-client"
 import { istDateKey } from "@/lib/ist-date"
 import { downloadProductReport, useDeliveredProducts, type DeliveredRange, type ReportKind } from "@/services/ims-delivered-products"
-import type { ConvertedSku, DeliveredProductsReport, ExceptionReason, SkuPacks, UnitQuantity } from "@/types/ims-delivered-products"
+import type { ConvertedSku, DeliveredProductsReport, SkuPacks, UnitQuantity } from "@/types/ims-delivered-products"
 
 import { MonthlyCohortReport } from "./cohort"
 
@@ -172,10 +171,6 @@ type Delivered = DeliveredProductsReport["delivered"]
 function DeliveredBreakdown({ data }: { data: Delivered }) {
   return (
     <div className="space-y-3">
-      <p className="text-muted-foreground text-xs">
-        Delivered per Shopify: fulfilments whose status is Delivered, dated by Shopify&apos;s delivery time. Each product is
-        the packs delivered times the units in one pack of that SKU. Outer, Bottle and Jar are never added together.
-      </p>
       {data.categories.map((c) => (
         <CategorySection key={c.category} name={c.category} products={c.products.length} summary={unitText(c.units)}>
           <ul>
@@ -212,61 +207,6 @@ function DeliveredBreakdown({ data }: { data: Delivered }) {
 }
 
 /** Delivered per Shopify, but not counted: unmapped items and unclear deliveries. */
-function DeliveredExceptions({ data }: { data: Delivered }) {
-  const [open, setOpen] = React.useState(false)
-  const x = data.exceptions
-  if (!x.total) return null
-  return (
-    <section aria-label="Data exceptions" className="space-y-3">
-      <Alert className="border-amber-500/40 bg-amber-500/5">
-        <AlertTriangle className="size-4" />
-        <AlertTitle>Data exceptions: {count(x.total, "order line")} are not in the quantities above</AlertTitle>
-        <AlertDescription className="space-y-2">
-          <ul className="list-disc pl-5">
-            {x.reasons.map((r) => (
-              <li key={r.reason}>
-                <strong className="tabular-nums">{count(r.rows, "line")}</strong> ({fmt(r.quantity)} items): {r.reason}
-              </li>
-            ))}
-          </ul>
-          <Button variant="outline" size="sm" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
-            {open ? "Hide exception lines" : "Show exception lines"}
-          </Button>
-        </AlertDescription>
-      </Alert>
-      {open && (
-        <>
-          <p className="text-muted-foreground text-xs" role="note">
-            Showing {fmt(x.rows.length)} of {fmt(x.total)}. The Excel download lists all of them.
-          </p>
-          <div className="bg-card max-h-96 overflow-auto rounded-md border">
-            <Table aria-label="Delivered data exceptions">
-              <TableHeader>
-                <TableRow>
-                  {["Shopify order", "SKU", "Product name", "Quantity", "Reason"].map((h) => (
-                    <TableHead key={h} className={h === "Quantity" ? "text-right" : undefined}>{h}</TableHead>
-                  ))}
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {x.rows.map((row, n) => (
-                  <TableRow key={`${row.order_number}-${row.sku}-${n}`}>
-                    <TableCell className="text-xs">{row.order_number}</TableCell>
-                    <TableCell className="font-mono text-xs">{row.sku || "—"}</TableCell>
-                    <TableCell className="text-xs whitespace-normal">{row.product_name || "—"}</TableCell>
-                    <TableCell className="text-right text-xs tabular-nums">{fmt(row.quantity)}</TableCell>
-                    <TableCell className="text-xs whitespace-normal">{row.reason}</TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
-        </>
-      )}
-    </section>
-  )
-}
-
 const RTO_COLUMNS = [
   { key: "sellable", label: "Sellable" },
   { key: "damaged", label: "Damaged / unusable" },
@@ -293,11 +233,6 @@ function RtoBreakdown({ data }: { data: DeliveredProductsReport }) {
           </div>
         ))}
       </dl>
-      <p className="text-muted-foreground text-xs">
-        Sellable, damaged and missing come only from staff receipts confirmed in Shipment Stock. &quot;Awaiting receipt&quot; is
-        what the courier says it delivered back; it is not received stock. &quot;Not reconciled&quot; is already included in
-        sellable, damaged and missing: those receipts have not changed any stock yet.
-      </p>
       {data.rto.categories.map((c) => {
         const received = sumUnits(c.products.flatMap((p) => p.units.map((u) => ({ unit: u.unit, quantity: u.sellable + u.damaged }))))
           .filter((u) => u.quantity)
@@ -355,64 +290,6 @@ function RtoBreakdown({ data }: { data: DeliveredProductsReport }) {
   )
 }
 
-function Exceptions({ reasons, total, noun, unknown }: {
-  reasons: ExceptionReason[]
-  total: number
-  noun: string
-  unknown: DeliveredProductsReport["unknown_skus"]
-}) {
-  const [open, setOpen] = React.useState(false)
-  const parcels = reasons.reduce((n, r) => n + r.parcels, 0)
-  if (!parcels && !unknown.length) return null
-  return (
-    <section aria-label="Data exceptions" className="space-y-3">
-      <Alert className="border-amber-500/40 bg-amber-500/5">
-        <AlertTriangle className="size-4" />
-        <AlertTitle>
-          Data exceptions: {fmt(parcels)} of {count(total, `${noun} parcel`)} have contents that are not established
-        </AlertTitle>
-        <AlertDescription className="space-y-2">
-          <ul className="list-disc pl-5">
-            {reasons.map((r) => (
-              <li key={r.code}><strong className="tabular-nums">{fmt(r.parcels)}</strong>: {r.reason}</li>
-            ))}
-            {unknown.length > 0 && (
-              <li><strong className="tabular-nums">{fmt(unknown.length)}</strong> SKUs are not in the IMS product master (kits, bundles or unknown)</li>
-            )}
-          </ul>
-          {unknown.length > 0 && (
-            <Button variant="outline" size="sm" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
-              {open ? "Hide unmapped SKUs" : "Show unmapped SKUs"}
-            </Button>
-          )}
-        </AlertDescription>
-      </Alert>
-      {open && (
-        <div className="bg-card max-h-80 overflow-auto rounded-md border">
-          <Table aria-label="Unmapped SKUs">
-            <TableHeader>
-              <TableRow>
-                <TableHead>SKU</TableHead>
-                <TableHead>Courier name</TableHead>
-                <TableHead className="text-right">Awaiting return</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {unknown.map((u) => (
-                <TableRow key={u.sku}>
-                  <TableCell className="font-mono text-xs">{u.sku}</TableCell>
-                  <TableCell className="whitespace-normal">{u.name ?? "—"}</TableCell>
-                  <TableCell className="text-right tabular-nums">{fmt(u.rto_quantity)}</TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        </div>
-      )}
-    </section>
-  )
-}
-
 function Orders({ title, shown, total, head, rows }: {
   title: string
   shown: number
@@ -458,50 +335,11 @@ function Orders({ title, shown, total, head, rows }: {
   )
 }
 
-const stamp = (iso: string | null) =>
-  iso ? new Date(iso).toLocaleString("en-IN", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", timeZone: "Asia/Kolkata" }) : "never"
-
-function Freshness({ data, onReload, loading }: { data: DeliveredProductsReport; onReload: () => void; loading: boolean }) {
-  const r = data.refresh
-  const c = data.coverage
-  const shop = data.delivered.coverage
+function Reload({ onReload, loading }: { onReload: () => void; loading: boolean }) {
   return (
-    <div className="text-muted-foreground flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
-      <span aria-label="Delivered data freshness">
-        Delivered products: Shopify orders fetched up to {stamp(shop.covered_until)} (IST)
-      </span>
-      <span aria-label="Last successful refresh">
-        Last refreshed (IST): Shiprocket orders {stamp(r.shiprocket_orders)} · tracking {stamp(r.shiprocket_tracking)} · Shopify
-        orders {stamp(r.shopify_orders)} · products {stamp(r.shopify_products)}
-      </span>
-      <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={onReload} disabled={loading} title="Re-reads the stored data. Shopify and Shiprocket are refreshed by the fetch scripts.">
-        <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} /> Reload report
-      </Button>
-      {!shop.fetched && (
-        <span className="w-full text-amber-700 dark:text-amber-400">
-          No Shopify delivery fetch has been run for this database, so no deliveries can be shown.
-        </span>
-      )}
-      {shop.fetched && !shop.covers_start && (
-        <span className="w-full text-amber-700 dark:text-amber-400">
-          Shopify orders were not fetched from the start of these dates (they start {shop.covered_from}), so deliveries may be
-          missing.
-        </span>
-      )}
-      {shop.fetched && shop.covers_start && !shop.covers_end && (
-        <span className="w-full">
-          Deliveries after the last fetch are not shown until the Shopify fetch is run again.
-        </span>
-      )}
-      {(!c.fetched || !c.covers_range) && (
-        <span className="w-full text-amber-700 dark:text-amber-400">
-          Shiprocket data does not fully cover these dates, so RTO parcels may be missing.
-        </span>
-      )}
-      {!r.shopify_orders_stored && (
-        <span className="w-full text-amber-700 dark:text-amber-400">No Shopify orders have been fetched into this database.</span>
-      )}
-    </div>
+    <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={onReload} disabled={loading} title="Re-reads the stored data. Shopify and Shiprocket are refreshed by the fetch scripts.">
+      <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} /> Reload report
+    </Button>
   )
 }
 
@@ -580,7 +418,6 @@ function DateRangeReport({ switcher }: { switcher: React.ReactNode }) {
                     tone="bg-primary/10 text-primary"
                     lines={[
                       `From ${count(d.orders.delivered, "delivered order")} with a Delivered status in Shopify`,
-                      ...(d.exceptions.total ? [`Not counted: ${count(d.exceptions.total, "order line")}, see data exceptions`] : []),
                     ]}
                   />
                   <SummaryCard
@@ -601,17 +438,15 @@ function DateRangeReport({ switcher }: { switcher: React.ReactNode }) {
                     ]}
                   />
                 </div>
-                <Freshness data={data} onReload={() => query.refetch()} loading={query.isFetching ?? false} />
+                <Reload onReload={() => query.refetch()} loading={query.isFetching ?? false} />
 
                 {view === "delivered" && (
                   <div className="space-y-3">
-                    <DeliveredExceptions data={d} />
                     <DeliveredBreakdown data={d} />
                   </div>
                 )}
                 {view === "rto" && (
                   <div className="space-y-3">
-                    <Exceptions reasons={r.exception_reasons} total={r.shipments.awaiting_receipt} noun="awaiting-receipt" unknown={data.unknown_skus.filter((u) => u.rto_quantity)} />
                     <RtoBreakdown data={data} />
                     <Orders
                       title="RTO orders"

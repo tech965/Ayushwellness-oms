@@ -23,11 +23,14 @@ import { Badge } from "@/components/ui/badge"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import type { BalancePeriod, ImsAnalytics, Metric } from "@/types/ims-analytics"
 
-import { BarList, ChartCard, ChartTooltip, Legend, periodLabel, shortDate, show, Unavailable, useAnimate } from "./shared"
+import { BarList, ChartCard, ChartNotice, ChartTooltip, Legend, periodLabel, shortDate, show, useAnimate } from "./shared"
 
 const axis = { tick: { fontSize: 11, fill: "var(--muted-foreground)" }, tickLine: false, axisLine: false } as const
 
 type Column = { key: keyof BalancePeriod; label: string }
+
+/** Y-axis title: what the numbers are counted in. */
+const yTitle = (unit: string) => ({ value: unit || "Quantity", angle: -90, position: "insideLeft", offset: 12, fontSize: 11, fill: "var(--muted-foreground)" }) as const
 
 function PeriodTable({ periods, columns }: { periods: BalancePeriod[]; columns: Column[] }) {
   return (
@@ -75,7 +78,7 @@ export function MovementChart({ data, unit }: { data: ImsAnalytics; unit: string
         <BarChart data={rows} barGap={2} margin={{ top: 4, right: 4, left: -8, bottom: 0 }}>
           <CartesianGrid stroke="var(--viz-grid)" vertical={false} />
           <XAxis dataKey="tick" minTickGap={16} {...axis} />
-          <YAxis allowDecimals={false} {...axis} />
+          <YAxis allowDecimals={false} {...axis} label={yTitle(unit)} />
           <Tooltip cursor={{ fill: "var(--muted)", opacity: 0.4 }} content={<ChartTooltip unit={unit} />} labelFormatter={(_, p) => p?.[0]?.payload?.label} />
           {[a, b].map((s) => (
             <Bar key={s.key} dataKey={s.key} name={s.name} fill={s.color} radius={[4, 4, 0, 0]} maxBarSize={22} isAnimationActive={animate} animationDuration={450} />
@@ -106,7 +109,7 @@ export function MovementChart({ data, unit }: { data: ImsAnalytics; unit: string
       }
     >
       {!balance.available ? (
-        <Unavailable reason={balance.reason} />
+        <ChartNotice title="No historical data available" reason={balance.reason} />
       ) : (
         <>
           <Legend items={[{ label: "Inward", color: "var(--viz-inward)" }, { label: "Outward", color: "var(--viz-outward)" }]} />
@@ -160,7 +163,7 @@ export function BalanceTrend({ data, unit }: { data: ImsAnalytics; unit: string 
       }
     >
       {!balance.available || !t ? (
-        <Unavailable reason={balance.reason} />
+        <ChartNotice title="No historical data available" reason={balance.reason} />
       ) : (
         <>
           <dl className="grid grid-cols-2 gap-3 sm:grid-cols-4" aria-label="Range totals">
@@ -193,7 +196,7 @@ export function BalanceTrend({ data, unit }: { data: ImsAnalytics; unit: string 
               <ComposedChart data={chartData(balance.periods)} barGap={2} margin={{ top: 8, right: 8, left: -8, bottom: 0 }}>
                 <CartesianGrid stroke="var(--viz-grid)" vertical={false} />
                 <XAxis dataKey="tick" minTickGap={16} {...axis} />
-                <YAxis allowDecimals={false} {...axis} />
+                <YAxis allowDecimals={false} {...axis} label={yTitle(unit)} />
                 <Tooltip content={<ChartTooltip unit={unit} />} labelFormatter={(_, p) => p?.[0]?.payload?.label} />
                 <Bar dataKey="inward" name="Inward" fill="var(--viz-inward)" radius={[4, 4, 0, 0]} maxBarSize={18} isAnimationActive={animate} />
                 <Bar dataKey="outward" name="Outward" fill="var(--viz-outward)" radius={[4, 4, 0, 0]} maxBarSize={18} isAnimationActive={animate} />
@@ -228,7 +231,7 @@ export function StockHealthDonut({ data }: { data: ImsAnalytics }) {
   return (
     <ChartCard title="Stock health" description="Number of products (not quantities), as of now. The date range does not apply.">
       {!health.available ? (
-        <Unavailable reason={health.reason} />
+        <ChartNotice title="No products with recorded stock to classify" reason={health.reason} />
       ) : (
         <div className="flex flex-col items-center gap-4 sm:flex-row">
           <div className="relative h-48 w-48 shrink-0" role="img" aria-label={`Stock health: ${health.healthy} healthy, ${health.low_stock} low stock, ${health.out_of_stock} out of stock`}>
@@ -280,7 +283,7 @@ export function WarehouseComparison({ data, unit }: { data: ImsAnalytics; unit: 
       description={`Available stock at the end of ${shortDate(filters.date_to)}, one unit only. Warehouse 402 is highlighted.`}
     >
       {!warehouses.available ? (
-        <Unavailable reason={warehouses.reason} />
+        <ChartNotice title="No stock recorded in any warehouse" reason={warehouses.reason} />
       ) : (
         <BarList
           unit={unit}
@@ -303,19 +306,51 @@ export function WarehouseComparison({ data, unit }: { data: ImsAnalytics; unit: 
   )
 }
 
+export function CategoryStock({ data, unit }: { data: ImsAnalytics; unit: string }) {
+  const { category_stock: c } = data
+  return (
+    <ChartCard
+      title="Stock by category"
+      description={`Stock on hand per category${unit ? `, counted in ${unit}` : ""}. Other units are never added in.`}
+    >
+      {!c.available ? (
+        <ChartNotice title="No stock on hand" reason={c.reason} />
+      ) : (
+        <BarList
+          unit={unit}
+          rows={c.rows.map((r) => ({
+            key: r.category,
+            value: r.quantity,
+            label: (
+              <span className="inline-flex items-center gap-2">
+                <span className="truncate">{r.category}</span>
+                <span className="text-muted-foreground text-xs">{r.products} product{r.products === 1 ? "" : "s"}</span>
+              </span>
+            ),
+          }))}
+        />
+      )}
+    </ChartCard>
+  )
+}
+
 export function TopProducts({ data, unit }: { data: ImsAnalytics; unit: string }) {
   return (
     <div className="grid gap-4 lg:grid-cols-2">
       <ChartCard title="Top 10 by available stock" description="Stock quantity on hand at the end of the range. This is not sales volume.">
         {!data.top_stock.available ? (
-          <Unavailable reason={data.top_stock.reason} />
+          <ChartNotice title="No stock on hand" reason={data.top_stock.reason} />
         ) : (
           <BarList unit={unit} rows={data.top_stock.rows.map((r) => ({ key: r.product, label: r.product, value: r.quantity }))} />
         )}
       </ChartCard>
       <ChartCard title="Top 10 fastest moving" description="Stock units dispatched in the range, from recorded ledger dispatches. Not order or sales volume.">
         {!data.fastest_moving.available ? (
-          <Unavailable reason={data.fastest_moving.reason} />
+          <ChartNotice
+            config={/not recorded in the IMS/.test(data.fastest_moving.reason ?? "")}
+            title={/not recorded in the IMS/.test(data.fastest_moving.reason ?? "") ? "Dispatches are not recorded yet" : "No dispatches recorded"}
+            reason={data.fastest_moving.reason}
+          />
         ) : data.fastest_moving.rows.length === 0 ? (
           <p className="text-muted-foreground py-6 text-center text-sm">No dispatches were recorded in this range.</p>
         ) : (
@@ -332,7 +367,7 @@ function MetricTile({ label, hint, metric, unit }: { label: string; hint: string
       <p className="text-muted-foreground text-xs font-medium">{label}</p>
       {metric.value === null ? (
         <>
-          <p className="text-muted-foreground mt-1 text-base font-medium">Unavailable</p>
+          <p className="text-muted-foreground mt-1 text-base font-medium">Not recorded</p>
           <p className="text-muted-foreground mt-1 text-xs">{metric.reason}</p>
         </>
       ) : (
@@ -382,14 +417,14 @@ export function AdjustmentAnalytics({ data, unit }: { data: ImsAnalytics; unit: 
   return (
     <ChartCard title="Stock adjustment analytics" description={`Manual entries, stock-count corrections, discrepancies and automated shipment movements in the range${unit ? `, in ${unit}` : ""}.`}>
       {!adjustments.available ? (
-        <Unavailable reason={adjustments.reason} />
+        <ChartNotice title="No movements recorded" reason={adjustments.reason} />
       ) : (
         <ul className="grid gap-4 md:grid-cols-2">
           {adjustments.rows.map((row) => (
             <li key={row.key} aria-label={row.label} className="space-y-2 rounded-lg border p-3">
               <div className="flex items-baseline justify-between gap-2">
                 <span className="text-sm font-medium">{row.label}</span>
-                <span className="text-muted-foreground text-xs">{row.entries === null ? "Unavailable" : `${fmt(row.entries)} ledger entries`}</span>
+                <span className="text-muted-foreground text-xs">{row.entries === null ? "Not recorded" : `${fmt(row.entries)} ledger entries`}</span>
               </div>
               {row.reason ? (
                 <p className="text-muted-foreground text-xs">{row.reason}</p>

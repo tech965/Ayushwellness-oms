@@ -222,6 +222,26 @@ export const convertUnits = (b: { packaging_product_id: string; from_unit: strin
 
 export const useStockInward = () =>
   useImsMutation((b: Record<string, unknown>) => send<Adjustment>("post", "/stock/inward", b))
+export interface BulkStockLine {
+  warehouse_id: string
+  item_id: string
+  quantity: number
+  unit?: string | null
+}
+export const useBulkStockInward = () =>
+  useImsMutation((b: { idempotency_key: string; lines: BulkStockLine[]; reason?: string; notes?: string | null }) =>
+    send<{ replayed: boolean; count: number; items: Adjustment[] }>("post", "/stock/inward/bulk", b)
+  )
+/** The counting unit each item is entered in; null when none is approved. */
+export function useApprovedUnits(itemIds: string[]) {
+  const ids = [...new Set(itemIds)].sort()
+  return useQuery({
+    queryKey: ["ims", "approved-units", ids],
+    queryFn: async () => (await get<{ units: Record<string, string | null> }>("/stock/approved-units", { item_ids: ids.join(",") })).units,
+    enabled: ids.length > 0,
+    staleTime: 60_000,
+  })
+}
 export const useAdjust = () =>
   useImsMutation((b: Record<string, unknown>) => send<Adjustment>("post", "/stock/adjustments", b))
 export const useOpeningBalances = () =>

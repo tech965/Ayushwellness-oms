@@ -20,13 +20,14 @@ import {
 import {
   AdjustmentAnalytics,
   BalanceTrend,
+  CategoryStock,
   MovementChart,
   RtoAnalytics,
   StockHealthDonut,
   TopProducts,
   WarehouseComparison,
 } from "@/components/ims/analytics/charts"
-import { BarList, ChartCard, Unavailable } from "@/components/ims/analytics/shared"
+import { BarList, ChartCard, ChartNotice } from "@/components/ims/analytics/shared"
 import { fmt, SimpleSelect, StockBadge, useDebounced, WarehouseBadge, WarehouseSelect } from "@/components/ims/common"
 import { PageHeader } from "@/components/shared/page-header"
 import { QueryStates } from "@/components/shared/query-states"
@@ -133,7 +134,7 @@ export default function ImsDashboardPage() {
                 value={a?.filters.unit ?? unit}
                 onChange={setUnit}
                 placeholder="No approved unit"
-                options={(a?.units ?? []).map((u) => ({ label: `${u.label} (${u.products})`, value: u.key }))}
+                options={(a?.units ?? []).map((u) => ({ label: u.approved ? `${u.label} (${u.products})` : u.label, value: u.key }))}
               />
             </Field>
           </div>
@@ -182,9 +183,9 @@ export default function ImsDashboardPage() {
                 subtext={d.catalog && d.catalog.missing_sku_variants > 0 ? `${d.catalog.missing_sku_variants} variants missing SKU` : undefined}
                 href="/ims/skus"
               />
-              <StatTile label="Healthy Products" value={a?.health.available ? fmt(a.health.healthy) : "—"} icon={CheckCircle2} accent="emerald" href="/ims/stock" />
-              <StatTile label="Low Stock Products" value={a?.health.available ? fmt(a.health.low_stock) : "—"} icon={AlertTriangle} accent="amber" href="/ims/stock" />
-              <StatTile label="Out of Stock Products" value={a?.health.available ? fmt(a.health.out_of_stock) : "—"} icon={PackageX} accent="orange" href="/ims/stock" />
+              <StatTile label="Healthy Products" value={a ? fmt(a.health.healthy) : "—"} icon={CheckCircle2} accent="emerald" href="/ims/stock" />
+              <StatTile label="Low Stock Products" value={a ? fmt(a.health.low_stock) : "—"} icon={AlertTriangle} accent="amber" href="/ims/stock" />
+              <StatTile label="Out of Stock Products" value={a ? fmt(a.health.out_of_stock) : "—"} icon={PackageX} accent="orange" href="/ims/stock" />
               <StatTile label="Recent Stock Movements" value={fmt(d.cards.recent_stock_movements)} icon={Activity} accent="violet" subtext={`${d.filters.date_from} → ${d.filters.date_to}`} href="/ims/history" />
               <StatTile label="Total Warehouses" value={fmt(d.cards.total_warehouses)} icon={Warehouse} accent="blue" subtext={`${d.cards.active_warehouses} active`} href="/ims/warehouses" />
             </div>
@@ -211,10 +212,10 @@ export default function ImsDashboardPage() {
                   </Alert>
                 )}
 
-                <section aria-label="Stock by approved unit" className="space-y-2">
-                  <h2 className="text-sm font-semibold">Stock by approved unit</h2>
+                <section aria-label="Stock by unit" className="space-y-2">
+                  <h2 className="text-sm font-semibold">Stock by unit</h2>
                   {a.units.length === 0 ? (
-                    <Unavailable reason={a.balance.reason} className="py-4" />
+                    <ChartNotice title="No inventory items yet" reason="No inventory item matches these filters." className="py-4" />
                   ) : (
                     <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-6">
                       {a.units.map((u) => (
@@ -234,8 +235,8 @@ export default function ImsDashboardPage() {
                   )}
                   {a.unapproved.products > 0 && (
                     <p className="text-muted-foreground text-xs">
-                      <strong>{fmt(a.unapproved.products)}</strong> finished product{a.unapproved.products === 1 ? " is" : "s are"} excluded from all quantities because no counting unit is approved
-                      {a.unapproved.names.length > 0 && ` (${a.unapproved.names.slice(0, 5).join(", ")}${a.unapproved.products > 5 ? ", …" : ""})`}.{" "}
+                      <strong>{fmt(a.unapproved.products)}</strong> product{a.unapproved.products === 1 ? " has" : "s have"} no approved counting unit, so
+                      {a.unapproved.products === 1 ? " it is" : " each is"} shown on its own in the units it was recorded in and is never added to another product.{" "}
                       <Link href="/ims/shipment-stock" className="text-primary underline-offset-2 hover:underline">Approve units</Link>
                     </p>
                   )}
@@ -249,6 +250,7 @@ export default function ImsDashboardPage() {
                   <StockHealthDonut data={a} />
                   <WarehouseComparison data={a} unit={unitLabel} />
                 </div>
+                <CategoryStock data={a} unit={unitLabel} />
                 <TopProducts data={a} unit={unitLabel} />
                 <RtoAnalytics data={a} unit={unitLabel} />
                 <AdjustmentAnalytics data={a} unit={unitLabel} />

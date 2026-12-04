@@ -6,6 +6,9 @@ Products from `ims_delivered_products`."""
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import date
 
 from fastapi import APIRouter, Depends, Query
@@ -58,6 +61,17 @@ async def report_schema_ready(
 
 router = APIRouter(dependencies=[Depends(report_schema_ready)])
 
+_heavy_report = asyncio.Lock()
+
+
+@asynccontextmanager
+async def one_at_a_time(session: AsyncSession) -> AsyncIterator[None]:
+    """The product reports read large tables. Several at once (each date change
+    asks again) can exhaust the server's memory, so they queue."""
+    await session.commit()  # hold no database connection while waiting
+    async with _heavy_report:
+        yield
+
 
 @router.get("", response_model=ApiResponse[dict])
 async def delivery_report(
@@ -104,10 +118,11 @@ async def delivered_products(
 ) -> ApiResponse[dict]:
     """Delivered products (from Shopify) and RTO products by IMS category and
     product (default: the current IST month)."""
-    data = await ims_delivered_products.DeliveredProducts(session).build(
-        date_from=date_from, date_to=date_to
-    )
-    shopify = await ims_shopify_delivered.build(session, date_from=date_from, date_to=date_to)
+    async with one_at_a_time(session):
+        data = await ims_delivered_products.DeliveredProducts(session).build(
+            date_from=date_from, date_to=date_to
+        )
+        shopify = await ims_shopify_delivered.build(session, date_from=date_from, date_to=date_to)
     data["delivered"] = {k: v for k, v in shopify.items() if k not in ("filters", "generated_at")}
     return ApiResponse(data=data)
 
@@ -115,16 +130,17 @@ async def delivered_products(
 async def _export(
     kind: str, date_from: date | None, date_to: date | None, session: AsyncSession
 ) -> Response:
-    if kind == "delivered":
-        data = await ims_shopify_delivered.build(
-            session, date_from=date_from, date_to=date_to, full=True
-        )
-        content = ims_shopify_delivered.to_xlsx(data)
-    else:
-        data = await ims_delivered_products.DeliveredProducts(session).build(
-            date_from=date_from, date_to=date_to, full=True
-        )
-        content = ims_delivered_products.rto_xlsx(data)
+    async with one_at_a_time(session):
+        if kind == "delivered":
+            data = await ims_shopify_delivered.build(
+                session, date_from=date_from, date_to=date_to, full=True
+            )
+            content = ims_shopify_delivered.to_xlsx(data)
+        else:
+            data = await ims_delivered_products.DeliveredProducts(session).build(
+                date_from=date_from, date_to=date_to, full=True
+            )
+            content = ims_delivered_products.rto_xlsx(data)
     f = data["filters"]
     name = f"{kind}-products_{f['date_from']}_to_{f['date_to']}.xlsx"
     return Response(
