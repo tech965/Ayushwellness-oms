@@ -85,6 +85,11 @@ celery_app = Celery(
         "app.tasks.shiprocket_wallet_sync",
         "app.tasks.whatsapp_tasks",
         "app.tasks.ims_shipment_stock",
+        # Historical Order Recovery (scan + gated execution) -- always
+        # user-initiated via the /shopify-recovery endpoints, never added
+        # to `beat_schedule` below or to `_SCHEDULED_SYNC_ENTITIES` in
+        # app.tasks.sync_tasks.
+        "app.tasks.shopify_recovery_tasks",
         # Provider-specific task modules are added here as needed, e.g.:
         # "app.tasks.delay_detection",
     ],

@@ -31,6 +31,13 @@ export interface DataTableSelection {
    * explicit "Select all N" affordance the caller can add separately).
    */
   onToggleAll: (ids: string[]) => void
+  /** Restricts which rows may be checked at all (e.g. only
+   * `confirmed_safe` rows in the Historical Order Recovery tab) — an
+   * unselectable row's checkbox renders disabled, never hidden, so its
+   * classification stays visible in context. Omit to make every row
+   * selectable (every existing caller omits this and is unaffected).
+   */
+  isRowSelectable?: (id: string) => boolean
 }
 
 interface DataTableProps<TRow> {
@@ -67,9 +74,13 @@ export function DataTable<TRow>({
   selection,
 }: DataTableProps<TRow>) {
   const rowIds = data.map(rowKey)
+  const selectableRowIds = selection
+    ? rowIds.filter((id) => selection.isRowSelectable?.(id) ?? true)
+    : rowIds
   const allSelected =
-    rowIds.length > 0 && rowIds.every((id) => selection?.selectedIds.has(id))
-  const someSelected = !allSelected && rowIds.some((id) => selection?.selectedIds.has(id))
+    selectableRowIds.length > 0 &&
+    selectableRowIds.every((id) => selection?.selectedIds.has(id))
+  const someSelected = !allSelected && selectableRowIds.some((id) => selection?.selectedIds.has(id))
 
   return (
     <div className="overflow-x-auto rounded-lg border">
@@ -80,7 +91,8 @@ export function DataTable<TRow>({
               <TableHead className="w-10">
                 <Checkbox
                   checked={allSelected ? true : someSelected ? "indeterminate" : false}
-                  onCheckedChange={() => selection.onToggleAll(rowIds)}
+                  onCheckedChange={() => selection.onToggleAll(selectableRowIds)}
+                  disabled={selectableRowIds.length === 0}
                   aria-label="Select all rows on this page"
                 />
               </TableHead>
@@ -140,6 +152,7 @@ export function DataTable<TRow>({
                   <Checkbox
                     checked={selection.selectedIds.has(rowKey(row))}
                     onCheckedChange={() => selection.onToggle(rowKey(row))}
+                    disabled={!(selection.isRowSelectable?.(rowKey(row)) ?? true)}
                     aria-label="Select row"
                   />
                 </TableCell>
