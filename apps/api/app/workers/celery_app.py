@@ -85,6 +85,8 @@ celery_app = Celery(
         "app.tasks.shiprocket_wallet_sync",
         "app.tasks.whatsapp_tasks",
         "app.tasks.ims_shipment_stock",
+        "app.tasks.delhivery_webhook",
+        "app.tasks.delhivery_sync",
         # Historical Order Recovery (scan + gated execution) -- always
         # user-initiated via the /shopify-recovery endpoints, never added
         # to `beat_schedule` below or to `_SCHEDULED_SYNC_ENTITIES` in
@@ -246,6 +248,12 @@ celery_app.conf.update(
         # database access) unless the automation is activated.
         "reconcile-ims-shipment-stock": {
             "task": "ims.reconcile_shipment_stock",
+            "schedule": 600.0,
+        },
+        # Delhivery tracking poll. Returns at once (no database access, no
+        # network) unless DELHIVERY_SYNC_ENABLED is on and a token is set.
+        "poll-delhivery-tracking": {
+            "task": "delhivery.poll_tracking",
             "schedule": 600.0,
         },
         "reap-stale-sync-jobs": {

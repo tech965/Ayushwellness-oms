@@ -47,6 +47,7 @@ class SourceSystem:
     SHOPIFY = "shopify"
     SHIPROCKET = "shiprocket"
     NIMBUSPOST = "nimbuspost"
+    DELHIVERY = "delhivery"
     BLUE_DART = "blue_dart"
     CASHFREE = "cashfree"
     MANUAL = "manual"
