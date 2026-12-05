@@ -50,6 +50,7 @@ from app.integrations.cashfree.normalizer import (
     extract_settlement_rows,
     normalize_recon_row,
     normalize_settlement_row,
+    recon_skip_reason,
 )
 from app.repositories.cashfree_settlement import CashfreeSettlementRepository
 from app.schemas.cashfree import (
@@ -93,6 +94,36 @@ def _ist_day_end_utc(moment: datetime) -> str:
     ist_date = moment.astimezone(_IST).date()
     end_ist = datetime.combine(ist_date, time(23, 59, 59), tzinfo=_IST)
     return end_ist.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def skip_reason_key(reason: str | None) -> str:
+    """Stable label for an `apply_payment_event` outcome that was not applied.
+    Labels only (never ids/amounts) so they are safe to store and print:
+
+      unknown_cashfree_order      -> log `cashfree_payment_event_unmatched`
+      unrecognized_payment_status -> log `cashfree_payment_event_unrecognized_status`
+      amount_missing_in_row       -> log `cashfree_amount_mismatch` (received=None)
+      amount_mismatch             -> log `cashfree_amount_mismatch`
+      currency_mismatch           -> log `cashfree_currency_mismatch`
+      payment_already_paid        -> log `cashfree_event_ignored_after_paid` (info)
+    """
+    text = reason or "unspecified"
+    if text.startswith("amount_mismatch") and text.endswith(":received=None"):
+        return "amount_missing_in_row"
+    head = text.split(":", 1)[0]
+    known = {
+        "unknown_cashfree_order",
+        "unrecognized_payment_status",
+        "amount_mismatch",
+        "currency_mismatch",
+        "payment_already_paid",
+    }
+    return head if head in known else "other"
+
+
+def _count_skip(result: CashfreeSyncResult, key: str) -> None:
+    result.skipped += 1
+    result.skip_reasons[key] = result.skip_reasons.get(key, 0) + 1
 
 
 class CashfreeSyncService:
@@ -147,7 +178,7 @@ class CashfreeSyncService:
                     try:
                         kwargs = normalize_recon_row(raw)
                         if kwargs is None:
-                            result.skipped += 1
+                            _count_skip(result, recon_skip_reason(raw))
                             continue
                         event_result = await self.payment_service.apply_payment_event(**kwargs)
                     except Exception as exc:  # noqa: BLE001 - one bad row must not kill the sync
@@ -165,7 +196,7 @@ class CashfreeSyncService:
                     elif event_result.reason == "duplicate_transaction":
                         result.duplicates += 1
                     else:
-                        result.skipped += 1
+                        _count_skip(result, skip_reason_key(event_result.reason))
 
                 if cursor is None or not rows:
                     break
@@ -177,6 +208,7 @@ class CashfreeSyncService:
                 applied=result.applied,
                 duplicates=result.duplicates,
                 skipped=result.skipped,
+                skip_reasons=result.skip_reasons,
                 failures=result.failures,
             )
             return result

@@ -15,6 +15,7 @@ locally stored data, so unavailable in live-data mode like Modules 2-4.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import uuid
 from datetime import UTC, datetime
@@ -23,6 +24,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from fastapi.responses import Response
 from sqlalchemy import func, select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -81,6 +83,42 @@ prepaid = APIRouter(
     prefix="/prepaid", tags=["remittance-reconciliation:prepaid"], dependencies=_GUARD
 )
 common = APIRouter(tags=["remittance-reconciliation"], dependencies=_GUARD)
+
+
+_SCHEMA_SQLSTATES = {"42P01", "42703"}  # undefined_table, undefined_column
+_SCHEMA_SQLITE_MARKERS = ("no such table", "no such column")
+
+
+def _is_schema_drift(exc: DBAPIError) -> bool:
+    """True when the database rejected a query because a table/column the
+    code expects does not exist -- i.e. migrations are behind the deployed code."""
+    orig = exc.orig
+    for candidate in (orig, getattr(orig, "__cause__", None)):
+        if getattr(candidate, "sqlstate", None) in _SCHEMA_SQLSTATES:
+            return True
+    return any(marker in str(orig).lower() for marker in _SCHEMA_SQLITE_MARKERS)
+
+
+def explicit_schema_errors(func):
+    """Turn "the database schema is behind the code" into an explicit 503
+    instead of an opaque 500. Nothing is substituted: no empty/zero payload is
+    returned, and any other failure still propagates unchanged."""
+
+    @functools.wraps(func)
+    async def wrapper(*args, **kwargs):
+        try:
+            return await func(*args, **kwargs)
+        except DBAPIError as exc:
+            if not _is_schema_drift(exc):
+                raise
+            logger.error("remittance_schema_out_of_date", endpoint=func.__name__, exc_info=True)
+            raise ServiceUnavailableError(
+                "Remittance reconciliation data is unavailable: the database schema is "
+                "behind the application. Apply the pending database migrations.",
+                details={"reason": "schema_out_of_date"},
+            ) from exc
+
+    return wrapper
 
 
 async def _read_upload(file: UploadFile) -> bytes:
@@ -185,6 +223,7 @@ def _page(rows: list, total: int, page_params: PageParams, model):  # noqa: ANN0
 
 
 @cod.get("/summary", response_model=ApiResponse[SummaryResponse])
+@explicit_schema_errors
 async def cod_summary(
     f: cod_mod.Filters = Depends(_cod_filters),
     session: AsyncSession = Depends(get_db),
@@ -270,6 +309,7 @@ async def cod_order_detail(
 
 
 @cod.get("/reports/partners", response_model=ApiResponse[list[dict]])
+@explicit_schema_errors
 async def cod_report_partners(
     f: cod_mod.Filters = Depends(_cod_filters),
     session: AsyncSession = Depends(get_db),
@@ -888,6 +928,7 @@ async def download_original_file(
 
 
 @common.get("/sources", response_model=ApiResponse[SourcesResponse])
+@explicit_schema_errors
 async def integration_sources(
     session: AsyncSession = Depends(get_db),
     _: User = Depends(require_permission("reconciliation.read")),

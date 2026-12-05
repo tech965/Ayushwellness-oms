@@ -6,6 +6,7 @@ Synthetic data only."""
 from __future__ import annotations
 
 import io
+import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -16,6 +17,7 @@ from app.models.audit_log import AuditLog
 from app.models.enums import PaymentStatus, PaymentType, RefundStatus
 from app.models.payment import Payment
 from app.models.refund import Refund
+from app.models.remittance_reconciliation import GatewaySettlementLine
 from openpyxl import load_workbook
 from sqlalchemy import select
 
@@ -50,6 +52,8 @@ async def _order(
     days_ago=5,
     payment_type=PaymentType.PREPAID,
     refund=None,
+    source_system="manual",
+    external_id=None,
 ):
     started = NOW - timedelta(days=days_ago)
     order = await make_order(
@@ -68,7 +72,8 @@ async def _order(
             provider=provider,
             external_transaction_id=txn,
             paid_at=started + timedelta(minutes=5) if status == PaymentStatus.PAID else None,
-            source_system="manual",
+            source_system=source_system,
+            external_id=external_id,
         )
     )
     if refund is not None:
@@ -86,6 +91,14 @@ async def _order(
 
 def _csv(*lines):
     return ("\n".join(lines) + "\n").encode()
+
+
+def _settlement_csv(*lines):
+    return _csv(
+        "Gateway Transaction ID,OMS Order ID,Gross Amount,Gateway Charges,GST Amount,Refund Amount,"
+        "Net Settlement Amount,Settlement Reference,Settlement Date,Status",
+        *lines,
+    )
 
 
 async def _seed(db):
@@ -553,3 +566,140 @@ async def test_gateway_filter_never_hides_unlinked_bank_credits(db_session):
     assert s["kpis"]["unmatched_bank_credits"]["count"] == 1
     assert s["kpis"]["unmatched"]["count"] == 1
     assert un.json()["meta"]["total_items"] == 2  # the listing still shows both
+
+
+# ---------------------------------------------- Bug fix: Payment.external_id
+
+
+async def test_external_id_fallback_matches_cashfree_order_id(db_session):
+    """A line whose order_ref is the Cashfree order id (Payment.external_id),
+    not the OMS order number, was never matchable before this fix."""
+    user = await _user(db_session, "ext1@example.com")
+    order = await _order(
+        db_session, "EXT-ORD-1", txn=None, source_system="cashfree", external_id="CFORDER-9001"
+    )
+    csv = _settlement_csv(",CFORDER-9001,1000,20,3.60,0,976.40,UEXT1,22-11-2026,SUCCESS")
+    async with bearer_client(app, get_db, db_session, user.id) as client:
+        up = await _upload(client, "prepaid/uploads", "e1.csv", csv, gateway="Cashfree")
+        assert up.status_code == 201, up.text
+        data = up.json()["data"]
+        assert data["auto_matched_to_orders"] == 1 and data["unmatched"] == 0
+        detail = await client.get(f"{BASE}/prepaid/orders/{order.id}/detail")
+    assert detail.status_code == 200
+    body = detail.json()["data"]
+    assert len(body["lines"]) == 1 and body["lines"][0]["match_method"] == "external_id"
+    assert D(body["record"]["actual_settlement"]) == D("976.40")
+
+
+async def test_external_id_ambiguous_match_is_rejected(db_session):
+    """Two Cashfree payments whose external_id normalises to the same key
+    (leading '#' stripped) must never be guessed -- the line stays unmatched."""
+    user = await _user(db_session, "ext2@example.com")
+    await _order(
+        db_session, "EXT-ORD-2", txn=None, source_system="cashfree", external_id="CFO-AMBIG"
+    )
+    await _order(
+        db_session, "EXT-ORD-3", txn=None, source_system="cashfree", external_id="#CFO-AMBIG"
+    )
+    csv = _settlement_csv(",CFO-AMBIG,1000,20,3.60,0,976.40,UEXT2,22-11-2026,SUCCESS")
+    async with bearer_client(app, get_db, db_session, user.id) as client:
+        up = await _upload(client, "prepaid/uploads", "e2.csv", csv, gateway="Cashfree")
+        assert up.status_code == 201, up.text
+        data = up.json()["data"]
+        assert data["auto_matched_to_orders"] == 0 and data["unmatched"] == 1
+        # A later rematch must not somehow resolve the ambiguity either.
+        rematch = await client.post(f"{BASE}/prepaid/rematch")
+        assert rematch.status_code == 200
+        assert rematch.json()["data"]["matched"] == 0
+        assert rematch.json()["data"]["still_unmatched"] == 1
+
+
+async def test_external_id_never_matches_non_cashfree_source(db_session):
+    """A payment from another source_system must never be matched through
+    this fallback, even if its external_id string equals the line's order_ref."""
+    user = await _user(db_session, "ext3@example.com")
+    await _order(
+        db_session, "EXT-ORD-4", txn=None, source_system="razorpay", external_id="CFORDER-4"
+    )
+    csv = _settlement_csv(",CFORDER-4,1000,20,3.60,0,976.40,UEXT3,22-11-2026,SUCCESS")
+    async with bearer_client(app, get_db, db_session, user.id) as client:
+        up = await _upload(client, "prepaid/uploads", "e3.csv", csv, gateway="Cashfree")
+        assert up.status_code == 201, up.text
+        data = up.json()["data"]
+        assert data["auto_matched_to_orders"] == 0 and data["unmatched"] == 1
+
+
+async def test_order_number_precedence_over_external_id(db_session):
+    """When a line's order_ref equals BOTH an Order.order_number and a
+    different payment's external_id, the order-number match wins."""
+    user = await _user(db_session, "ext4@example.com")
+    target = await _order(db_session, "P100", txn=None)
+    await _order(db_session, "EXT-ORD-5", txn=None, source_system="cashfree", external_id="P100")
+    csv = _settlement_csv(",P100,1000,20,3.60,0,976.40,UEXT4,22-11-2026,SUCCESS")
+    async with bearer_client(app, get_db, db_session, user.id) as client:
+        up = await _upload(client, "prepaid/uploads", "e4.csv", csv, gateway="Cashfree")
+        assert up.status_code == 201, up.text
+        data = up.json()["data"]
+        assert data["auto_matched_to_orders"] == 1 and data["unmatched"] == 0
+        detail = await client.get(f"{BASE}/prepaid/orders/{target.id}/detail")
+    assert detail.status_code == 200
+    body = detail.json()["data"]
+    assert len(body["lines"]) == 1 and body["lines"][0]["match_method"] == "order_ref"
+
+
+async def test_rematch_is_idempotent_after_external_id_match(db_session):
+    """A line already matched via the new fallback must not be re-matched
+    (or double-counted) by a later rematch call."""
+    user = await _user(db_session, "ext5@example.com")
+    await _order(
+        db_session, "EXT-ORD-6", txn=None, source_system="cashfree", external_id="CFORDER-6"
+    )
+    csv = _settlement_csv(",CFORDER-6,1000,20,3.60,0,976.40,UEXT5,22-11-2026,SUCCESS")
+    async with bearer_client(app, get_db, db_session, user.id) as client:
+        up = await _upload(client, "prepaid/uploads", "e5.csv", csv, gateway="Cashfree")
+        assert up.json()["data"]["auto_matched_to_orders"] == 1
+        first = await client.post(f"{BASE}/prepaid/rematch")
+        assert first.json()["data"]["matched"] == 0  # already matched on upload
+        assert first.json()["data"]["still_unmatched"] == 0
+        second = await client.post(f"{BASE}/prepaid/rematch")
+        assert second.json()["data"]["matched"] == 0
+        assert second.json()["data"]["still_unmatched"] == 0
+
+
+async def test_refund_type_line_never_inflates_settlement(db_session):
+    """A REFUND-event settlement line is legitimate evidence for the order it
+    names (so it IS matched, including through the new fallback), but it must
+    never be mistaken for a successful payment settling the order -- it only
+    ever subtracts from the reported settlement."""
+    user = await _user(db_session, "ext6@example.com")
+    await _order(
+        db_session,
+        "EXT-ORD-7",
+        txn=None,
+        amount="1000.00",
+        source_system="cashfree",
+        external_id="CFORDER-7",
+    )
+    db_session.add(
+        GatewaySettlementLine(
+            gateway="Cashfree",
+            source="api",
+            order_ref="CFORDER-7",
+            event_type="REFUND",
+            net_amount=Decimal("-200.00"),
+            refund_amount=Decimal("200.00"),
+            line_status="success",
+            dedupe_key=str(uuid.uuid4()),
+        )
+    )
+    await db_session.commit()
+    async with bearer_client(app, get_db, db_session, user.id) as client:
+        rematch = await client.post(f"{BASE}/prepaid/rematch")
+        assert rematch.status_code == 200
+        # Task 4: a refund never matches directly (order number / external_id);
+        # it needs an already-matched PAYMENT line with the same payment id.
+        assert rematch.json()["data"]["matched"] == 0
+        rows, _ = await _records(client, q="EXT-ORD-7")
+    row = rows[0]
+    assert D(row["actual_settlement"]) == D("0")
+    assert row["status"] not in ("matched", "excess")
