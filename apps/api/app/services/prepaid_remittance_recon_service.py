@@ -484,8 +484,14 @@ class PrepaidRemittanceReconciliationService:
         (`Payment.provider` / `PaymentTransaction.gateway` == "cashfree") so
         a Cashfree payment id can never collide with, e.g., the Shopify order
         id stored in a Shopify-provider payment's `external_transaction_id`.
+        A Shopify-paid order carries its Cashfree id as a
+        `PaymentTransaction(gateway="cashfree")` on its (Shopify) payment,
+        which the second lookup finds. In Cashfree mode an id that resolves to
+        more than one distinct order is ambiguous and is dropped, never
+        guessed. The other-gateway path keeps its original behaviour.
         """
         out: dict[str, uuid.UUID] = {}
+        seen: dict[str, set[uuid.UUID]] = defaultdict(set)
         for part in chunks(sorted(txn_ids)):
             stmt = select(Payment.external_transaction_id, Payment.order_id).where(
                 Payment.external_transaction_id.in_(part)
@@ -494,6 +500,7 @@ class PrepaidRemittanceReconciliationService:
                 stmt = stmt.where(Payment.provider == "cashfree")
             for txn, order_id in (await self.session.execute(stmt)).all():
                 out[txn.strip().lower()] = order_id
+                seen[txn.strip().lower()].add(order_id)
             stmt = (
                 select(PaymentTransaction.gateway_transaction_id, Payment.order_id)
                 .join(Payment, Payment.id == PaymentTransaction.payment_id)
@@ -504,6 +511,11 @@ class PrepaidRemittanceReconciliationService:
             for txn, order_id in (await self.session.execute(stmt)).all():
                 if txn:
                     out.setdefault(txn.strip().lower(), order_id)
+                    seen[txn.strip().lower()].add(order_id)
+        if cashfree_only:
+            for key, orders in seen.items():
+                if len(orders) > 1:
+                    out.pop(key, None)
         return out
 
     async def _match_refund_lines(self, candidates: list[GatewaySettlementLine]) -> int:

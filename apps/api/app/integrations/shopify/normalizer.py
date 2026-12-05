@@ -11,8 +11,12 @@ introspectable here without live credentials.
 
 from __future__ import annotations
 
+import json
+import re
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from enum import StrEnum
 from typing import Any
 
 from app.integrations.normalizer import (
@@ -393,6 +397,104 @@ def normalize_payment_type(gateway_names: list[str] | None) -> PaymentType:
     return PaymentType.PREPAID
 
 
+# --- Cashfree payment ids carried by Shopify transactions -------------------
+#
+# Confirmed read-only against a live store (API 2026-01): a successful Cashfree
+# SALE transaction carries the Cashfree `cf_payment_id` in
+# `receiptJson.payment_id`. Shopify's own `paymentId` and the (deprecated,
+# no longer requested) `authorizationCode` -- the Cashfree merchant reference,
+# "Sh..." -- are NOT the Cashfree payment id and are never used as one. Only
+# that single value is extracted -- the receipt, the transaction payload and any
+# customer data are never kept or logged.
+
+_CASHFREE_SUPPORTED_KINDS = frozenset({"SALE", "CAPTURE"})
+_CASHFREE_PAYMENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+class CashfreeTxnOutcome(StrEnum):
+    EXTRACTED = "extracted"
+    UNSUPPORTED = "unsupported"  # not Cashfree, or not a sale/capture
+    INVALID_STATUS = "invalid_status"  # Cashfree sale that did not succeed
+    INVALID_RECEIPT = "invalid_receipt_json"  # receipt present but unparseable
+    MISSING_PAYMENT_ID = "missing_payment_id"  # no receipt / no payment_id key
+    INVALID_PAYMENT_ID = "invalid_payment_id"  # payment_id present but unusable
+    INVALID_AMOUNT = "invalid_amount"  # no usable transaction amount
+
+
+@dataclass(frozen=True)
+class CashfreeTxnResult:
+    outcome: CashfreeTxnOutcome
+    payment_id: str | None = None
+    amount: Decimal | None = None
+
+
+def _valid_cashfree_payment_id(value: Any) -> str | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        text = str(value) if value > 0 else ""
+    elif isinstance(value, str):
+        text = value.strip()
+    else:
+        return None  # floats, lists, objects: never coerced
+    return text if _CASHFREE_PAYMENT_ID_RE.match(text) else None
+
+
+def extract_cashfree_transaction(raw: Any) -> CashfreeTxnResult:
+    """One Shopify `Order.transactions` entry -> a structured result. Pure,
+    never raises and never touches the network."""
+    if not isinstance(raw, dict):
+        return CashfreeTxnResult(CashfreeTxnOutcome.UNSUPPORTED)
+    if str(raw.get("gateway") or "").strip().lower() != "cashfree":
+        return CashfreeTxnResult(CashfreeTxnOutcome.UNSUPPORTED)
+    if str(raw.get("kind") or "").strip().upper() not in _CASHFREE_SUPPORTED_KINDS:
+        return CashfreeTxnResult(CashfreeTxnOutcome.UNSUPPORTED)
+    if str(raw.get("status") or "").strip().upper() != "SUCCESS":
+        return CashfreeTxnResult(CashfreeTxnOutcome.INVALID_STATUS)
+    receipt = raw.get("receiptJson")
+    if receipt is None or (isinstance(receipt, str) and not receipt.strip()):
+        return CashfreeTxnResult(CashfreeTxnOutcome.MISSING_PAYMENT_ID)
+    try:
+        parsed = json.loads(receipt) if isinstance(receipt, str) else receipt
+    except (ValueError, TypeError):
+        parsed = None
+    if not isinstance(parsed, dict):
+        return CashfreeTxnResult(CashfreeTxnOutcome.INVALID_RECEIPT)
+    if parsed.get("payment_id") in (None, ""):
+        return CashfreeTxnResult(CashfreeTxnOutcome.MISSING_PAYMENT_ID)
+    payment_id = _valid_cashfree_payment_id(parsed["payment_id"])
+    if payment_id is None:
+        return CashfreeTxnResult(CashfreeTxnOutcome.INVALID_PAYMENT_ID)
+    amount_raw = ((raw.get("amountSet") or {}).get("shopMoney") or {}).get("amount")
+    try:
+        amount = Decimal(str(amount_raw)) if amount_raw not in (None, "") else None
+    except InvalidOperation:
+        amount = None
+    if amount is None or not amount.is_finite() or amount < 0:
+        return CashfreeTxnResult(CashfreeTxnOutcome.INVALID_AMOUNT)
+    return CashfreeTxnResult(CashfreeTxnOutcome.EXTRACTED, payment_id=payment_id, amount=amount)
+
+
+def extract_cashfree_transactions(raw_transactions: Any) -> list[CashfreeTxnResult]:
+    """Results for every transaction of one order, in order. A missing or
+    malformed list yields no results."""
+    if not isinstance(raw_transactions, list):
+        return []
+    return [extract_cashfree_transaction(tx) for tx in raw_transactions]
+
+
+def extracted_cashfree_payments(
+    results: list[CashfreeTxnResult],
+) -> list[tuple[str, Decimal]]:
+    """`(payment_id, amount)` for every EXTRACTED result; a repeated payment id
+    within one order collapses to its first occurrence."""
+    seen: dict[str, Decimal] = {}
+    for result in results:
+        if result.outcome is CashfreeTxnOutcome.EXTRACTED and result.payment_id:
+            seen.setdefault(result.payment_id, result.amount or Decimal("0"))
+    return list(seen.items())
+
+
 class ShopifyOrderNormalizer(OrderNormalizer):
     def normalize(self, raw: dict[str, Any]) -> dict[str, Any]:
         external_id = _gid_to_external_id(raw.get("id"))
@@ -434,7 +536,14 @@ class ShopifyOrderNormalizer(OrderNormalizer):
             "billing_address": normalize_address(raw.get("billingAddress")),
             "external_created_at": _parse_datetime(raw.get("createdAt")),
             "external_updated_at": _parse_datetime(raw.get("updatedAt")),
-            "raw_external_payload": _sanitize_raw_payload(raw),
+            # `transactions` carries receiptJson: it is used below for the
+            # Cashfree payment id and must never be stored with the order.
+            "raw_external_payload": _sanitize_raw_payload(
+                {k: v for k, v in raw.items() if k != "transactions"}
+            ),
+            "cashfree_payments": extracted_cashfree_payments(
+                extract_cashfree_transactions(raw.get("transactions"))
+            ),
             "items": line_items,
         }
 

@@ -39,6 +39,7 @@ from app.services.export_service import ExportService
 from app.services.live_orders import is_live_transient
 from app.services.order_ref import ensure_workflow
 from app.services.order_reservation_service import LegacyOrderReservationService
+from app.services.shopify_cashfree_transactions import persist_cashfree_payments
 
 ORDER_STATUS_TRANSITIONS: dict[OrderStatus, set[OrderStatus]] = {
     OrderStatus.PENDING: {OrderStatus.CONFIRMED, OrderStatus.CANCELLED},
@@ -779,6 +780,9 @@ class OrderService:
         is_cancelled = data.pop("is_cancelled", False)
         shipping_address = data.pop("shipping_address", None)
         billing_address = data.pop("billing_address", None)
+        # Cashfree payment ids read from Shopify transactions (never an Order
+        # column); persisted against the Shopify payment below.
+        cashfree_payments = data.pop("cashfree_payments", None) or []
 
         customer_id = None
         if customer_external_id:
@@ -934,7 +938,7 @@ class OrderService:
                     details={"error_type": "integration_error"},
                 ) from exc
 
-        await self.payments.upsert_by_external_id(
+        payment, _ = await self.payments.upsert_by_external_id(
             source_system=source_system,
             external_id=external_id,
             order_id=order.id,
@@ -945,6 +949,8 @@ class OrderService:
             provider="shopify",
             external_transaction_id=external_id,
         )
+        if cashfree_payments:
+            await persist_cashfree_payments(self.session, payment, cashfree_payments)
 
         await self.order_events.create(
             order_id=order.id,
