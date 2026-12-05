@@ -198,6 +198,15 @@ def flatten_recon_row(raw: dict[str, Any]) -> dict[str, Any]:
     return flat
 
 
+def recon_skip_reason(raw: dict[str, Any]) -> str:
+    """Which of `normalize_recon_row`'s two `None` conditions applies. Pure
+    labelling for the sync result -- it never changes what is skipped."""
+    flat = flatten_recon_row(raw)
+    if flat.get("event_type") not in (None, _RECON_PAYMENT_EVENT_TYPE):
+        return "non_payment_event"
+    return "missing_order_id"
+
+
 def normalize_recon_row(raw: dict[str, Any]) -> dict[str, Any] | None:
     """One `/recon` row -> the exact kwargs
     `CashfreePaymentService.apply_payment_event` already accepts — reused

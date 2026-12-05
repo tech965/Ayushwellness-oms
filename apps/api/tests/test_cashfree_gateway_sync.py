@@ -407,6 +407,16 @@ async def test_normalizer_never_invents_a_missing_settlement_amount():
     assert normalize_settlement_recon_row(raw) is None
 
 
+async def test_normalizer_cf_settlement_id_always_takes_precedence():
+    raw = recon_row(
+        event_id="E11", order_id="AWL1", cf_payment_id="P1", cf_settlement_id="S-REAL"
+    )
+    raw["settlement_details"]["settlement_id"] = "SID-SHOULD-NOT-WIN"
+    row = normalize_settlement_recon_row(raw)
+    assert row is not None
+    assert row["cf_settlement_id"] == "S-REAL"
+
+
 async def test_existing_transaction_normalizer_now_reads_nested_rows():
     nested = {
         "event_details": {"event_type": "PAYMENT", "event_id": "E1"},
