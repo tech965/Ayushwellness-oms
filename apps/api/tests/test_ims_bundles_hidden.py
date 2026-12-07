@@ -23,6 +23,7 @@ NORMAL = ("AW-SG-GM-30", "Sleep Gummies")
 BUNDLES = [
     ("GTDT-BDL1", "Gut & Detox Bundle", "Kits & Combos"),
     ("SHJT-VJR-1", "Mardshakti Kit", "Kits & Combos"),
+    ("AW-HM-PN-21", "Aayush Wellness Herbal Masala Bulk Order", "Herbal Masala"),
     (None, "Mind & Lifestyle Balance Bundle", "Nutraceutical Products"),
 ]
 
@@ -42,11 +43,13 @@ def test_the_bundle_rule():
         ("Anything", None, "Kits & Combos"),
         ("Wellness Combo Pack", "X", None),
         ("Renamed", "gtdt-bdl1", None),
+        ("Aayush Wellness Herbal Masala Bulk Order", "AW-HM-PN-21", None),
+        ("Aayush Wellness Herbal Masala", None, None),
     ]:
         assert ims_catalog.is_bundle(name, sku, category), name
     for name, sku in [
         ("Sleep Gummies", "AW-SG-GM-30"),
-        ("Herbal Masala Bulk Order", "AW-HM-PN-21"),
+        ("Aayush Wellness Herbal Masala - Paan Flavour", "AW-HM-PN-60"),
     ]:
         assert not ims_catalog.is_bundle(name, sku), name
 
@@ -94,7 +97,7 @@ async def test_bundles_are_hidden_everywhere_and_numbers_agree(
 
     def mentions_bundle(text: str) -> bool:
         low = text.lower()
-        return "bundle" in low or "mardshakti" in low
+        return "bundle" in low or "mardshakti" in low or "bulk order" in low
 
     overview = (await mgr.get("/api/v1/ims/stock?page_size=200")).json()["data"]
     totals = {row["name"]: row["total"] for row in overview["items"]}

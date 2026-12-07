@@ -23,7 +23,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from fractions import Fraction
 from typing import Any
 
-from sqlalchemy import case, delete, func, or_, select
+from sqlalchemy import and_, case, delete, func, or_, select
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -127,8 +127,8 @@ def display_name(item: ImsItem) -> str:
 
 
 def bundle_condition() -> Any:
-    """SQL form of `ims_catalog.is_bundle` on `ImsItem`: bundles, kits and
-    combos, which the IMS does not stock or report."""
+    """SQL form of `ims_catalog.is_bundle` on `ImsItem`: listings the IMS does
+    not stock or report (bundles, kits, combos, unflavoured Herbal Masala)."""
     name = ImsItem.name
     return or_(
         name.ilike("%bundle%"),
@@ -136,6 +136,10 @@ def bundle_condition() -> Any:
         name.ilike("%kit%"),
         func.coalesce(ImsItem.category, "").ilike("%combo%"),
         func.upper(func.coalesce(ImsItem.sku, "")).in_(ims_catalog.BUNDLE_SKUS),
+        and_(
+            name.ilike("%herbal masala%"),
+            func.coalesce(ImsItem.sku, "").not_in(ims_catalog.flavour_skus()),
+        ),
     )
 
 
