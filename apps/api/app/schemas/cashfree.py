@@ -199,6 +199,9 @@ class CashfreeSyncResult(BaseModel):
     applied: int = 0
     duplicates: int = 0
     skipped: int = 0
+    # Why rows were skipped (sums to `skipped` for `sync_transactions`):
+    # reason key -> count. Keys are fixed labels, never ids or amounts.
+    skip_reasons: dict[str, int] = Field(default_factory=dict)
     failures: int = 0
     errors: list[str] = Field(default_factory=list)
     # Populated only by `sync_settlements` -- every `cf_settlement_id` seen in

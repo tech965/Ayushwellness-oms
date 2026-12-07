@@ -71,6 +71,7 @@ def test_single_alembic_head_and_revision_chain():
     assert script.get_revision("a1f4c7e9b3d8").down_revision == "b6d8f0a2c4e6"
     assert script.get_revision("d2f6b8a1c4e7").down_revision == "b6d8f0a2c4e6"
     assert script.get_revision("b6d8f0a2c4e6").down_revision == "a3c5e7b9d1f2"
+    # a3c5e7b9d1f2: supplying warehouse per shipment
     assert script.get_revision("a3c5e7b9d1f2").down_revision == "f1a9c7d3b5e2"
     assert script.get_revision("f1a9c7d3b5e2").down_revision == "e8b2d4f6a1c3"
     assert script.get_revision("e8b2d4f6a1c3").down_revision == "d7a1c3e5f9b2"

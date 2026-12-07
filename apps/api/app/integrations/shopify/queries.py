@@ -126,6 +126,23 @@ query Orders($first: Int!, $after: String, $query: String) {
         totalPriceSet { shopMoney { amount } }
         shippingLine { originalPriceSet { shopMoney { amount } } }
         paymentGatewayNames
+        # Payment transactions: needed ONLY to read the Cashfree payment id
+        # (`receiptJson.payment_id`) of Cashfree-paid orders. `Order.transactions`
+        # is a plain list, not a connection (verified against the 2026-01 schema:
+        # no cursor or pageInfo; its `first` argument merely truncates the array).
+        # So the argument is deliberately NOT passed: omitting it returns every
+        # transaction, which is what stops a successful sale from being silently
+        # cut off on an order with many payment attempts. `authorizationCode` is
+        # deprecated in 2026-01 and unused here, so it is not requested. The
+        # normalizer drops this key from the stored raw payload, so receiptJson
+        # is never persisted.
+        transactions {
+          gateway
+          kind
+          status
+          receiptJson
+          amountSet { shopMoney { amount } }
+        }
         customer { id }
         shippingAddress {
           name
@@ -171,6 +188,27 @@ query Orders($first: Int!, $after: String, $query: String) {
         fulfillments(first: 10) {
           displayStatus
         }
+      }
+    }
+  }
+}
+"""
+
+# Read-only batch lookup used by the historical Cashfree transaction backfill:
+# up to 50 orders per request via `nodes(ids:)`, transactions only (no customer,
+# address or line-item data). Same unbounded `transactions` selection as
+# `ORDERS_QUERY` (see the note there): every transaction is returned.
+ORDER_TRANSACTIONS_BY_IDS_QUERY = """
+query OrderTransactions($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    ... on Order {
+      id
+      transactions {
+        gateway
+        kind
+        status
+        receiptJson
+        amountSet { shopMoney { amount } }
       }
     }
   }

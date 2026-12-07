@@ -57,6 +57,7 @@ from app.api.v1.endpoints import (
     shipments,
     shipments_live,
     shiprocket_diagnostics,
+    shopify_recovery,
     supply_intelligence,
     sync,
     sync_jobs,
@@ -72,6 +73,7 @@ from app.api.v1.endpoints import (
 )
 from app.api.v1.webhooks import cashfree as cashfree_webhooks
 from app.api.v1.webhooks import couriers as courier_webhooks
+from app.api.v1.webhooks import delhivery as delhivery_webhooks
 from app.api.v1.webhooks import shiprocket as shiprocket_webhooks
 from app.api.v1.webhooks import shopify as shopify_webhooks
 from app.api.v1.webhooks import whatsapp as whatsapp_webhooks
@@ -177,6 +179,9 @@ api_router.include_router(marketplace.router, prefix="/marketplace", tags=["mark
 api_router.include_router(sync.router, prefix="/sync", tags=["sync"])
 api_router.include_router(sync_jobs.router, prefix="/sync-jobs", tags=["sync-jobs"])
 api_router.include_router(
+    shopify_recovery.router, prefix="/shopify-recovery", tags=["shopify-recovery"]
+)
+api_router.include_router(
     reconciliation.router,
     prefix="/reconciliation",
     tags=["reconciliation"],
@@ -246,6 +251,9 @@ api_router.include_router(
 )
 api_router.include_router(
     courier_webhooks.router, prefix="/webhooks/couriers", tags=["webhooks:couriers"]
+)
+api_router.include_router(
+    delhivery_webhooks.router, prefix="/webhooks/couriers", tags=["webhooks:couriers"]
 )
 api_router.include_router(
     cashfree_webhooks.router, prefix="/webhooks/cashfree", tags=["webhooks:cashfree"]

@@ -21,9 +21,11 @@ from app.core.logging import get_logger
 from app.db.session import AsyncSessionLocal, run_with_cleanup
 from app.integrations.entity_sync import ENTITY_UPSERT_HANDLERS
 from app.integrations.registry import get_adapter
+from app.models.integration import IntegrationCode
 from app.repositories.integration import IntegrationRepository
 from app.repositories.webhook_event import WebhookEventRepository
 from app.services.webhook_service import WebhookService
+from app.tasks.delhivery_webhook import process_delhivery_event
 from app.workers.celery_app import celery_app
 
 logger = get_logger(__name__)
@@ -50,6 +52,16 @@ async def _process_webhook_event(webhook_event_id: str) -> None:
         # stuck at PROCESSING forever. `event_id` is a plain UUID value,
         # immune to this regardless of when it's read.
         event_id = event.id
+        integration_id = event.integration_id
+
+        # Delhivery scans are matched and applied by their own processor, never by
+        # the generic adapter dispatch below (which would mark them IGNORED). This
+        # is what lets `recover_stuck_webhook_events_task` re-drive them safely.
+        delhivery = await IntegrationRepository(session).get_by_id(integration_id)
+        if delhivery is not None and delhivery.code == IntegrationCode.DELHIVERY:
+            await process_delhivery_event(AsyncSessionLocal, event_id)
+            return
+
         await service.mark_processing(event_id)
 
         integration = await IntegrationRepository(session).get_by_id(event.integration_id)

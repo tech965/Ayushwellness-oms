@@ -186,6 +186,19 @@ def _gateway_name(value: str | None) -> str:
     return text.title() if text else "Not recorded"
 
 
+def is_payment_line(ln: Any) -> bool:
+    """Payment evidence: an API PAYMENT line, or an uploaded line (no event type)."""
+    return ln.event_type is None or str(ln.event_type).strip().upper() == "PAYMENT"
+
+
+def is_cashfree_line(ln: Any) -> bool:
+    return (ln.gateway or "").strip().lower() == "cashfree"
+
+
+def _norm_ref(value: str) -> str:
+    return value.lstrip("#").strip().lower()
+
+
 def prepaid_status(
     *,
     captured: bool,
@@ -345,36 +358,51 @@ class PrepaidRemittanceReconciliationService:
         return await self._auto_match(lines)
 
     async def _auto_match(self, lines: list[GatewaySettlementLine]) -> int:
-        """Gateway transaction id first, then order id. Never fuzzy. Only
-        prepaid orders are matched.
+        """Gateway transaction id first, then order number, then (last
+        resort) a Cashfree order id matched against `Payment.external_id`.
+        Never fuzzy. Only prepaid orders are matched.
+
+        Precedence is deliberate, not incidental: `gateway_transaction_id`
+        is the gateway's own payment-level id and the most authoritative
+        signal; `Order.order_number` is the OMS's own merchant-facing
+        identifier and is checked next; `Payment.external_id` (the Cashfree
+        order id persisted as `(source_system="cashfree", external_id=
+        <Cashfree order id>)` -- see `Payment`'s own docstring) is checked
+        last, only once the first two found nothing, and is never allowed
+        to override an order-number match. A normalised `order_ref` that
+        would resolve to more than one distinct order via `external_id` is
+        ambiguous and is rejected outright -- never guessed.
         """
-        todo = [ln for ln in lines if ln.matched_order_id is None]
-        if not todo:
+        pending = [ln for ln in lines if ln.matched_order_id is None]
+        if not pending:
             return 0
-        txn_map: dict[str, uuid.UUID] = {}
-        for part in chunks(
-            sorted({ln.gateway_transaction_id for ln in todo if ln.gateway_transaction_id})
-        ):
-            for txn, order_id in (
-                await self.session.execute(
-                    select(Payment.external_transaction_id, Payment.order_id).where(
-                        Payment.external_transaction_id.in_(part)
-                    )
-                )
-            ).all():
-                txn_map[txn.strip().lower()] = order_id
-            for txn, order_id in (
-                await self.session.execute(
-                    select(PaymentTransaction.gateway_transaction_id, Payment.order_id)
-                    .join(Payment, Payment.id == PaymentTransaction.payment_id)
-                    .where(PaymentTransaction.gateway_transaction_id.in_(part))
-                )
-            ).all():
-                if txn:
-                    txn_map.setdefault(txn.strip().lower(), order_id)
+        # Only PAYMENT evidence (or an uploaded line with no event type) may
+        # match through the payment lookups. Refunds and other event types
+        # are handled separately, strictly via an already-matched PAYMENT.
+        todo = [ln for ln in pending if is_payment_line(ln)]
+        non_payment = [ln for ln in pending if not is_payment_line(ln)]
+        # Cashfree transaction ids are only compared with Cashfree-owned
+        # payment records; other gateways keep the original unrestricted lookup.
+        cf_txn_map = await self._txn_orders(
+            {
+                ln.gateway_transaction_id
+                for ln in todo
+                if ln.gateway_transaction_id and is_cashfree_line(ln)
+            },
+            cashfree_only=True,
+        )
+        txn_map = await self._txn_orders(
+            {
+                ln.gateway_transaction_id
+                for ln in todo
+                if ln.gateway_transaction_id and not is_cashfree_line(ln)
+            },
+            cashfree_only=False,
+        )
         refs = {ln.order_ref.lstrip("#") for ln in todo if ln.order_ref}
+        ref_variants = sorted(refs | {f"#{r}" for r in refs})
         num_map: dict[str, uuid.UUID] = {}
-        for part in chunks(sorted(refs | {f"#{r}" for r in refs})):
+        for part in chunks(ref_variants):
             for number, order_id in (
                 await self.session.execute(
                     select(Order.order_number, Order.id).where(
@@ -383,8 +411,37 @@ class PrepaidRemittanceReconciliationService:
                 )
             ).all():
                 num_map[number.lstrip("#").strip().lower()] = order_id
+        # Last-resort fallback (Bug fix: order_ref was never compared against
+        # Payment.external_id, so a line whose order_ref IS a Cashfree order
+        # id -- rather than an OMS order number -- could never match, even
+        # though the identity evidence was already stored). Restricted to
+        # Cashfree + PREPAID exactly like the other steps; exact string
+        # equality only (same normalisation as above: lowercase, stripped,
+        # leading '#' removed). A normalised key resolving to more than one
+        # distinct order is dropped entirely -- never guessed.
+        extid_map: dict[str, uuid.UUID] = {}
+        ambiguous_extid: set[str] = set()
+        for part in chunks(ref_variants):
+            for ext_id, order_id in (
+                await self.session.execute(
+                    select(Payment.external_id, Payment.order_id)
+                    .join(Order, Order.id == Payment.order_id)
+                    .where(
+                        Payment.source_system == "cashfree",
+                        Payment.external_id.in_(part),
+                        Order.payment_type == PaymentType.PREPAID,
+                    )
+                )
+            ).all():
+                key = ext_id.lstrip("#").strip().lower()
+                if key in extid_map and extid_map[key] != order_id:
+                    ambiguous_extid.add(key)
+                else:
+                    extid_map[key] = order_id
+        for key in ambiguous_extid:
+            extid_map.pop(key, None)
         prepaid_ids = set()
-        for part in chunks(sorted({str(v) for v in txn_map.values()})):
+        for part in chunks(sorted({str(v) for v in [*txn_map.values(), *cf_txn_map.values()]})):
             prepaid_ids.update(
                 (
                     await self.session.execute(
@@ -402,17 +459,115 @@ class PrepaidRemittanceReconciliationService:
             order_id = None
             method = "txn_id"
             if ln.gateway_transaction_id:
-                cand = txn_map.get(ln.gateway_transaction_id.strip().lower())
+                source = cf_txn_map if is_cashfree_line(ln) else txn_map
+                cand = source.get(ln.gateway_transaction_id.strip().lower())
                 if cand in prepaid_ids:
                     order_id = cand
             if order_id is None and ln.order_ref:
                 order_id = num_map.get(ln.order_ref.lstrip("#").strip().lower())
                 method = "order_ref"
+            if order_id is None and ln.order_ref:
+                order_id = extid_map.get(ln.order_ref.lstrip("#").strip().lower())
+                method = "external_id"
             if order_id is not None:
                 ln.matched_order_id = order_id
                 ln.match_method = method
                 count += 1
         await self.session.flush()
+        count += await self._match_refund_lines(non_payment)
+        return count
+
+    async def _txn_orders(self, txn_ids: set[str], *, cashfree_only: bool) -> dict[str, uuid.UUID]:
+        """Map normalised gateway transaction id -> order id.
+
+        `cashfree_only` restricts both lookups to Cashfree-owned records
+        (`Payment.provider` / `PaymentTransaction.gateway` == "cashfree") so
+        a Cashfree payment id can never collide with, e.g., the Shopify order
+        id stored in a Shopify-provider payment's `external_transaction_id`.
+        A Shopify-paid order carries its Cashfree id as a
+        `PaymentTransaction(gateway="cashfree")` on its (Shopify) payment,
+        which the second lookup finds. In Cashfree mode an id that resolves to
+        more than one distinct order is ambiguous and is dropped, never
+        guessed. The other-gateway path keeps its original behaviour.
+        """
+        out: dict[str, uuid.UUID] = {}
+        seen: dict[str, set[uuid.UUID]] = defaultdict(set)
+        for part in chunks(sorted(txn_ids)):
+            stmt = select(Payment.external_transaction_id, Payment.order_id).where(
+                Payment.external_transaction_id.in_(part)
+            )
+            if cashfree_only:
+                stmt = stmt.where(Payment.provider == "cashfree")
+            for txn, order_id in (await self.session.execute(stmt)).all():
+                out[txn.strip().lower()] = order_id
+                seen[txn.strip().lower()].add(order_id)
+            stmt = (
+                select(PaymentTransaction.gateway_transaction_id, Payment.order_id)
+                .join(Payment, Payment.id == PaymentTransaction.payment_id)
+                .where(PaymentTransaction.gateway_transaction_id.in_(part))
+            )
+            if cashfree_only:
+                stmt = stmt.where(PaymentTransaction.gateway == "cashfree")
+            for txn, order_id in (await self.session.execute(stmt)).all():
+                if txn:
+                    out.setdefault(txn.strip().lower(), order_id)
+                    seen[txn.strip().lower()].add(order_id)
+        if cashfree_only:
+            for key, orders in seen.items():
+                if len(orders) > 1:
+                    out.pop(key, None)
+        return out
+
+    async def _match_refund_lines(self, candidates: list[GatewaySettlementLine]) -> int:
+        """Attach a REFUND line to an order only through an already-matched
+        PAYMENT line carrying the exact same gateway transaction id.
+
+        Never via order number / Payment lookups. Ambiguity (candidate payment
+        lines resolving to different orders) or a conflicting `order_ref`
+        leaves the refund unmatched. Other non-payment event types stay
+        unmatched.
+        """
+        refunds = [
+            ln
+            for ln in candidates
+            if (ln.event_type or "").upper() == "REFUND" and ln.gateway_transaction_id
+        ]
+        if not refunds:
+            return 0
+        wanted = sorted({ln.gateway_transaction_id for ln in refunds})
+        by_txn: dict[tuple[str, str], list[GatewaySettlementLine]] = defaultdict(list)
+        for part in chunks(wanted):
+            for pay in (
+                (
+                    await self.session.execute(
+                        select(GatewaySettlementLine).where(
+                            GatewaySettlementLine.gateway_transaction_id.in_(part),
+                            GatewaySettlementLine.matched_order_id.is_not(None),
+                            or_(
+                                GatewaySettlementLine.event_type.is_(None),
+                                GatewaySettlementLine.event_type == "PAYMENT",
+                            ),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            ):
+                by_txn[(pay.gateway or "", pay.gateway_transaction_id)].append(pay)
+        count = 0
+        for ln in refunds:
+            pays = by_txn.get((ln.gateway or "", ln.gateway_transaction_id), [])
+            if not pays or len({p.matched_order_id for p in pays}) != 1:
+                continue
+            if ln.order_ref and any(
+                p.order_ref and _norm_ref(p.order_ref) != _norm_ref(ln.order_ref) for p in pays
+            ):
+                continue
+            ln.matched_order_id = pays[0].matched_order_id
+            ln.match_method = "refund_pay_id"  # column is String(16)
+            count += 1
+        if count:
+            await self.session.flush()
         return count
 
     async def rematch(self, user: User | None) -> dict[str, int]:
@@ -567,6 +722,18 @@ class PrepaidRemittanceReconciliationService:
                     lines_by_order[ln.matched_order_id].append(ln)
                 elif kind == "unverified":
                     unverified_by_order[ln.matched_order_id].append(ln)
+            # Refund-only orders carry no settlement evidence: drop any order
+            # whose matched lines include no PAYMENT line.
+            for oid in [
+                o for o, ls in lines_by_order.items() if not any(is_payment_line(x) for x in ls)
+            ]:
+                del lines_by_order[oid]
+            for oid in [
+                o
+                for o, ls in unverified_by_order.items()
+                if not any(is_payment_line(x) for x in ls)
+            ]:
+                del unverified_by_order[oid]
             for adj in (
                 (
                     await self.session.execute(
@@ -1200,6 +1367,11 @@ class PrepaidRemittanceReconciliationService:
             .scalars()
             .all()
         )
+        # Mirror the records builder: lines count only when the order has
+        # PAYMENT evidence; a refund-only order stays visible but uncounted.
+        has_payment_evidence = any(
+            is_payment_line(ln) and verification_of(ln.line_status) == "successful" for ln in found
+        )
         lines = [
             {
                 "id": ln.id,
@@ -1220,7 +1392,7 @@ class PrepaidRemittanceReconciliationService:
                 "date": ln.settlement_date,
                 "line_status": ln.line_status,
                 # Same rule the calculation uses: only recognised success counts.
-                "counted": is_successful(ln.line_status),
+                "counted": is_successful(ln.line_status) and has_payment_evidence,
                 "verification": verification_of(ln.line_status),
                 "verification_label": VERIFICATION_LABELS[verification_of(ln.line_status)],
                 "match_method": ln.match_method,
