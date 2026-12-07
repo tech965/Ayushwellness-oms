@@ -46,6 +46,7 @@ from app.models.shipment import Shipment, ShipmentEvent
 from app.services import ims_catalog
 from app.services.ims_service import (
     IMSService,
+    bundle_condition,
     day_range_utc,
     display_name,
     effective_threshold,
@@ -157,7 +158,7 @@ class ImsAnalyticsService:
     # --------------------------------------------------------------- scope
     async def _items(self, category: str | None, q: str | None) -> list[ImsItem]:
         # Inactive items stay in scope: their history is still history.
-        stmt = select(ImsItem)
+        stmt = select(ImsItem).where(~bundle_condition())  # bundles are not IMS products
         if category:
             stmt = stmt.where(ImsItem.category == category)
         if q and q.strip():

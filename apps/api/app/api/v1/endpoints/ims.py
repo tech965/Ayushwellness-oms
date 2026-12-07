@@ -181,7 +181,10 @@ async def catalog_variants(
     products = ims_catalog.filter_products(snap.products, status="active")
     blocked = frozenset() if include_inactive else await inactive_keys(session)
     all_choices = [
-        c for c in ims_catalog.product_choices(products, q) if sku_key(c["sku"]) not in blocked
+        c
+        for c in ims_catalog.product_choices(products, q)
+        if sku_key(c["sku"]) not in blocked
+        and not ims_catalog.is_bundle(c["label"], c["sku"], c["category"])
     ]
     total = len(all_choices)
     choices = all_choices[offset : offset + limit]

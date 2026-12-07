@@ -910,3 +910,42 @@ async def test_pack_sizes_count_as_one_product(db_session, make_authenticated_cl
         **out, "idempotency_key": "pack-out-key-2", "warehouse_id": wh["310"], "quantity": 31})
     assert too_much.status_code == 409
     assert await _qty(mgr, wh["310"], second) == 30
+
+
+async def test_manual_removal_can_use_stock_held_on_an_inactive_record(
+    db_session, make_authenticated_client
+):
+    """The Categories page counts stock on inactive records, so a removal of
+    everything shown must succeed; courier stock still ignores inactive ones."""
+    product = _product(
+        "9", "Paan Flavour", "Herbal Masala", [("91", "AW-HM-PN-60"), ("92", "AW-HM-PN-120")]
+    )
+    await _seed_catalog(db_session, [product])
+    mgr, wh = await _setup(db_session, make_authenticated_client)
+    ids = []
+    for variant_id, quantity in (("91", 120), ("92", 80)):
+        r = await mgr.post("/api/v1/ims/items/finished", json={"product_id": "9", "variant_id": variant_id})
+        ids.append(r.json()["data"]["id"])
+        await _seed_stock(mgr, wh["251"], ids[-1], quantity)
+    from app.models.ims import ImsItem
+
+    (await db_session.get(ImsItem, uuid.UUID(ids[1]))).is_active = False
+    await db_session.commit()
+    ims_catalog.clear_cache()
+
+    cats = (await mgr.get("/api/v1/ims/categories")).json()["data"]
+    shown = sum(
+        g["by_warehouse"][wh["251"]] for c in cats["items"] for g in c["groups"] if g["name"].startswith("Paan")
+    )
+    assert shown == 200  # what the user sees
+
+    r = await mgr.post("/api/v1/ims/stock/adjustments", json={
+        "idempotency_key": "remove-everything-1", "warehouse_id": wh["251"], "item_id": ids[0],
+        "quantity": 200, "adjustment_type": "decrease"})
+    assert r.status_code == 201, r.text
+    assert await _qty(mgr, wh["251"], ids[0]) == 0
+    assert await _qty(mgr, wh["251"], ids[1]) == 0
+    too_much = await mgr.post("/api/v1/ims/stock/adjustments", json={
+        "idempotency_key": "remove-everything-2", "warehouse_id": wh["251"], "item_id": ids[0],
+        "quantity": 1, "adjustment_type": "decrease"})
+    assert too_much.status_code == 409
