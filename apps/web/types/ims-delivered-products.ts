@@ -102,7 +102,9 @@ export interface DeliveredProductsReport {
     shopify_orders_stored: number
   }
   coverage: { fetched: boolean; covers_range: boolean; needed_from: string }
-  unknown_skus: { sku: string; name: string | null; quantity: number; rto_quantity: number }[]
+  unknown_skus: { sku: string; name: string | null; quantity: number; rto_quantity: number; registered?: boolean }[]
+  /** Deactivated SKUs left out of the RTO order-derived quantities. */
+  inactive_skus?: { sku: string; packs: number }[]
   /** Shopify only: a successful fulfilment whose status is Delivered. */
   delivered: {
     source: "Shopify"
@@ -119,6 +121,8 @@ export interface DeliveredProductsReport {
     }
     refresh: { shopify_orders: string | null; shopify_orders_stored: number }
     categories: { category: string; units: UnitQuantity[]; products: DeliveredProduct[] }[]
+    /** Delivered SKUs outside the product totals, in packs (never converted). */
+    other_skus?: { sku: string; name: string; quantity: number; orders: number; status: "inactive" | "registered_no_conversion" | "unregistered" }[]
     exceptions: {
       rows: DeliveredException[]
       total: number

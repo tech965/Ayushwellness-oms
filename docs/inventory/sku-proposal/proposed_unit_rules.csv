@@ -1,0 +1,49 @@
+sku,base_product,count_unit,units_per_sale,approval,evidence_and_caveat
+AW-HM-PN-60,Paan Flavour - Outer,Outer,1,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-HM-PN-120,Paan Flavour - Outer,Outer,2,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-HM-PN-180,Paan Flavour - Outer,Outer,3,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-HM-CR-60,Gutka Flavour - Outer,Outer,1,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-HM-CR-120,Gutka Flavour - Outer,Outer,2,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-HM-CR-180,Gutka Flavour - Outer,Outer,3,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-HM-RG-60,Royal Tobacco - Outer,Outer,1,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-HM-RG-120,Royal Tobacco - Outer,Outer,2,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-HM-RG-180,Royal Tobacco - Outer,Outer,3,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-SG-GM-30,Sleep Gummies - Jar,Jar,1,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-SG-GM-60,Sleep Gummies - Jar,Jar,2,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-SG-GM-90,Sleep Gummies - Jar,Jar,3,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-BV-GM-30,Beauty Gummies - Jar,Jar,1,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-BV-GM-60,COMPONENT 1: product not identified,Jar,2,UNAPPROVED,"bundle; component product unknown, quantity as written in the spreadsheet; do not approve until verified"
+AW-BV-GM-60,COMPONENT 2: product not identified,Jar,2,UNAPPROVED,"bundle; component product unknown, quantity as written in the spreadsheet; do not approve until verified"
+SHJT-VJR-1,COMPONENT 1: product not identified,Bottle,1,UNAPPROVED,"bundle; component product unknown, quantity as written in the spreadsheet; do not approve until verified"
+SHJT-VJR-1,COMPONENT 2: product not identified,Bottle,1,UNAPPROVED,"bundle; component product unknown, quantity as written in the spreadsheet; do not approve until verified"
+GTDT-BDL1,COMPONENT 1: product not identified,Bottle,1,UNAPPROVED,"bundle; component product unknown, quantity as written in the spreadsheet; do not approve until verified"
+GTDT-BDL1,COMPONENT 2: product not identified,Bottle,1,UNAPPROVED,"bundle; component product unknown, quantity as written in the spreadsheet; do not approve until verified"
+ARJ-PLS-30,Arjuna Plus Tablets - Bottle,Bottle,1,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+ARJ-PLS-60,Arjuna Plus Tablets - Bottle,Bottle,2,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+ARJ-PLS-90,Arjuna Plus Tablets - Bottle,Bottle,3,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+VJR-SKT-30,Vajrashakti Capsules - Bottle,Bottle,1,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+VJR-SKT-60,Vajrashakti Capsules - Bottle,Bottle,2,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+VJR-SKT-90,Vajrashakti Capsules - Bottle,Bottle,3,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-HS-DP-30,Himalayan Shilajit Drops - Bottle,Bottle,1,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-HS-DP-60,Himalayan Shilajit Drops - Bottle,Bottle,2,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-LC-TB-30,Lung Care Tablets - Bottle,Bottle,1,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-LC-TB-60,Lung Care Tablets - Bottle,Bottle,2,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-LC-TB-90,Lung Care Tablets - Bottle,Bottle,3,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-LD-TB-30,Liver Care Tablets - Bottle,Bottle,1,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-LD-TB-60,Liver Care Tablets - Bottle,Bottle,2,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-LD-TB-90,Liver Care Tablets - Bottle,Bottle,3,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-IC-TB-30,Immune Care Tablets - Bottle,Bottle,1,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-IC-TB-60,Immune Care Tablets - Bottle,Bottle,2,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-IC-TB-90,Immune Care Tablets - Bottle,Bottle,3,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-GF-CP-30,Gut Fuel Capsules - Bottle,Bottle,1,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-GF-CP-60,Gut Fuel Capsules - Bottle,Bottle,2,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-GF-CP-90,Gut Fuel Capsules - Bottle,Bottle,3,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-DS-TB-20,Dia Shield Tablets - Bottle,Bottle,1,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-DS-TB-40,Dia Shield Tablets - Bottle,Bottle,2,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-DS-TB-60,Dia Shield Tablets - Bottle,Bottle,3,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-CV-TB-30,Calcium +Vitamins - Bottle,Bottle,1,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-CV-TB-60,Calcium +Vitamins - Bottle,Bottle,2,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-CV-TB-90,Calcium +Vitamins - Bottle,Bottle,3,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-BF-CP-30,Brain Fuel Capsules - Bottle,Bottle,1,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-BF-CP-60,Brain Fuel Capsules - Bottle,Bottle,2,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet
+AW-BF-CP-90,Brain Fuel Capsules - Bottle,Bottle,3,UNAPPROVED,count_unit and units_per_sale taken only from the 'Qty' column of the spreadsheet

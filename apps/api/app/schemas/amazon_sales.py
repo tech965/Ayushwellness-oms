@@ -14,7 +14,7 @@ class ChunkRef(BaseModel):
     end: date
 
 
-class FetchRequest(BaseModel):
+class FetchRequest(BaseModel):  
     date_from: date
     date_to: date
 

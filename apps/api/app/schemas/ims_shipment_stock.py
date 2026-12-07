@@ -83,3 +83,15 @@ class ApproveSkuRuleRequest(_Strict):
 
 class RevokeSkuRuleRequest(_Strict):
     sku: str = Field(min_length=1, max_length=120)
+
+
+class LinkAwbRequest(_Strict):
+    order_number: str = Field(min_length=1, max_length=100)
+    # Exactly one of these: staff always say which parcel it is.
+    shipment_id: uuid.UUID | None = None
+    new_parcel: bool = False
+    confirmed: bool = False
+
+
+class ReasonRequest(_Strict):
+    reason: str = Field(min_length=3, max_length=500)

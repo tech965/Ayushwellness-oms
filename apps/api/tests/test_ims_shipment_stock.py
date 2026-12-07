@@ -27,6 +27,7 @@ from app.services.ims_shipment_stock_service import (
     sweep,
 )
 from app.services.shipment_service import ShipmentService
+from app.services.shiprocket_webhook_service import ShiprocketWebhookService
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -65,12 +66,12 @@ async def _return(w: World, shipment_id, *quantities: tuple[int, int], notes=Non
 
 
 # ------------------------------------------------------------ deduction
-async def test_out_for_delivery_deducts_confirmed_contents_in_ims_units(world: World):
+async def test_courier_pickup_deducts_confirmed_contents_in_ims_units(world: World):
     shipment_id, awb = await world.parcel(quantity=2)
-    await world.travel(awb, "PICKED UP", "IN TRANSIT")
-    assert await world.balance("SKU-A") == 100  # nothing before Out for Delivery
+    await world.travel(awb, "PICKUP SCHEDULED", "PICKUP GENERATED", "OUT FOR PICKUP")
+    assert await world.balance("SKU-A") == 100  # nothing before the courier has it
 
-    await world.webhook(awb, OFD, 48)
+    await world.webhook(awb, "PICKED UP", 48)
 
     assert await world.balance("SKU-A") == 94  # 2 sold x 3 approved units
     assert await world.balance("SKU-A", world.w251) == 50
@@ -397,7 +398,7 @@ async def test_both_movements_appear_in_inventory_history_with_shipment_details(
         assert row["shipment"]["awb"] == awb
         assert row["shipment"]["source"] == "Shiprocket"
     assert out["shipment"]["direction"] == "outward"
-    assert out["shipment"]["courier_status"] == "Out for Delivery"
+    assert out["shipment"]["courier_status"] == "Picked up by courier"
     assert back["shipment"]["direction"] == "inward"
     assert back["shipment"]["courier_status"].startswith("RTO Delivered")
     # Ordinary rows (the opening stock) carry no shipment details.
@@ -530,41 +531,55 @@ async def test_a_confirmed_return_frees_the_quantity_for_a_reshipment(world: Wor
 
 
 # ---------------------------------------------- missing / late / odd events
-async def test_delivered_or_ndr_without_out_for_delivery_deducts_nothing(world: World):
+async def test_later_statuses_without_a_pickup_scan_deduct_nothing(world: World):
     delivered, awb1 = await world.parcel()
-    await world.travel(awb1, "PICKED UP", "DELIVERED")
-    assert await world.status(delivered) == (
-        "needs_review", "delivered_without_out_for_delivery")
+    await world.travel(awb1, "IN TRANSIT", "DELIVERED")
+    assert await world.status(delivered) == ("needs_review", "delivered_without_pickup")
     ndr, awb2 = await world.parcel()
-    await world.travel(awb2, "PICKED UP", "UNDELIVERED")
-    assert await world.status(ndr) == ("awaiting_trigger", None)
+    await world.travel(awb2, "UNDELIVERED")
+    assert await world.status(ndr) == ("needs_review", "no_reliable_pickup_scan")
     assert await world.balance("SKU-A") == 100
 
-    await world.webhook(awb1, OFD, 23.5 + 1)  # the missing scan arrives late
+    await world.webhook(awb1, "PICKED UP", 23.5)  # the missing scan arrives late
     assert await world.status(delivered) == ("deducted", None)
     assert await world.balance("SKU-A") == 94
 
 
-async def test_return_reported_before_out_for_delivery(world: World):
+async def test_return_reported_before_the_pickup_scan(world: World):
     shipment_id, awb = await world.parcel()
-    await world.webhook(awb, "PICKED UP", 24)
     await world.webhook(awb, "RTO DELIVERED", 90)
     assert await world.status(shipment_id) == ("needs_review", "returned_without_deduction")
     with pytest.raises(ConflictError, match="nothing to restore"):
         await ShipmentStockService(world.db, await world.user()).confirm_return(shipment_id, [])
 
-    await world.webhook(awb, OFD, 48)  # arrives late, happened earlier
+    await world.webhook(awb, "PICKED UP", 48)  # arrives late, happened earlier
 
     assert await world.status(shipment_id) == ("awaiting_return_verification", None)
     assert await world.balance("SKU-A") == 94
 
 
-async def test_pickup_arriving_after_out_for_delivery_is_picked_up_on_re_evaluation(world: World):
+async def test_out_for_delivery_is_the_fallback_and_a_late_pickup_never_deducts_twice(
+    world: World,
+):
     shipment_id, awb = await world.parcel()
     await world.webhook(awb, OFD, 48)
-    assert await world.status(shipment_id) == ("needs_review", "no_reliable_pickup_scan")
-    await world.webhook(awb, "PICKED UP", 24)
     assert await world.status(shipment_id) == ("deducted", None)
+    assert await world.balance("SKU-A") == 94
+    await world.webhook(awb, "PICKED UP", 72)  # the missed pickup scan arrives afterwards
+    await world.webhook(awb, OFD, 47)  # repeated scans
+    await world.webhook(awb, "PICKED UP", 72)
+    assert await world.status(shipment_id) == ("deducted", None)
+    assert await world.balance("SKU-A") == 94
+
+
+async def test_pickup_then_out_for_delivery_deducts_once(world: World):
+    shipment_id, awb = await world.parcel()
+    await world.webhook(awb, "PICKED UP", 72)
+    assert await world.balance("SKU-A") == 94
+    await world.webhook(awb, OFD, 48)
+    await world.webhook(awb, OFD, 48)
+    assert await world.status(shipment_id) == ("deducted", None)
+    assert await world.balance("SKU-A") == 94
 
 
 @pytest.mark.parametrize(
@@ -580,7 +595,8 @@ async def test_historical_or_unproven_shipments_never_move_stock(
 ):
     shipment_id, awb = await world.parcel()
     await world.webhook(awb, "PICKED UP", pickup_hours)
-    await world.webhook(awb, OFD, 48)
+    if pickup_hours is not None:  # a timed Out for Delivery would be the fallback trigger
+        await world.webhook(awb, OFD, 48)
     await sweep(_TestSessionLocal)
     assert await world.status(shipment_id) == expected
     assert await world.balance("SKU-A") == 100
@@ -626,13 +642,13 @@ async def test_cancellation(world: World):
     await world.db.commit()
     await ShipmentStockService(world.db).reconcile(cancelled_first)
     assert await world.status(cancelled_first) == (
-        "needs_review", "cancelled_with_out_for_delivery")
+        "needs_review", "cancelled_after_pickup")
     assert await world.balance("SKU-A") == 94
 
 
 async def test_handled_manually_stops_a_late_scan_deducting_twice(world: World):
     shipment_id, awb = await world.parcel()
-    await world.travel(awb, "PICKED UP", "DELIVERED")
+    await world.travel(awb, "IN TRANSIT", "DELIVERED")
     service = ShipmentStockService(world.db, await world.user())
     with pytest.raises(ValidationError):
         await service.mark_handled_manually(shipment_id, "  ")
@@ -640,7 +656,7 @@ async def test_handled_manually_stops_a_late_scan_deducting_twice(world: World):
     assert result["status"] == "not_eligible" and result["reason_code"] == "handled_manually"
     assert result["can_mark_manual"] is False and result["contents_locked"] is True
 
-    await world.webhook(awb, OFD, 24.5)  # the missed scan arrives late
+    await world.webhook(awb, "PICKED UP", 23.5)  # the missed scan arrives late
     await ShipmentStockService(world.db).reconcile(shipment_id)
     await sweep(_TestSessionLocal)
 
@@ -859,3 +875,74 @@ async def test_contents_can_be_prepared_while_off_without_moving_stock(
     status = await stock.activation_status(world.db)
     assert status["active"] is False and "switched off" in status["blockers"][0]
     assert await world.db.scalar(select(func.count()).select_from(ImsShipmentStock)) == 1
+
+
+async def test_a_deactivated_sku_is_not_deducted_until_reactivated(world: World):
+    from app.models.ims_sku import SOURCE_SYNCED, ImsSku
+
+    shipment_id, awb = await world.parcel("SKU-A", 2)
+    row = ImsSku(sku="SKU-A", sku_key="sku-a", name="A", source=SOURCE_SYNCED, is_active=False)
+    world.db.add(row)
+    await world.db.commit()
+    before = await world.balance("SKU-A")
+
+    await world.travel(awb, "PICKED UP", "OUT FOR DELIVERY")
+    assert await world.status(shipment_id) == ("blocked", "sku_deactivated")
+    assert await world.balance("SKU-A") == before and await world.shipment_ledger_rows() == 0
+
+    row.is_active = True
+    await world.db.commit()
+    await ShipmentStockService(world.db).reconcile(shipment_id)
+    assert await world.balance("SKU-A") == before - 6  # 2 packs x 3 units
+    assert await world.shipment_ledger_rows() == 1
+
+
+async def test_a_return_of_a_deactivated_sku_is_received_without_reactivating(world: World):
+    from app.models.ims_sku import SOURCE_SYNCED, ImsSku
+
+    shipment_id, awb = await world.parcel("SKU-A", 2)
+    await world.travel(awb, "PICKED UP", "OUT FOR DELIVERY", "RTO DELIVERED")
+    row = ImsSku(sku="SKU-A", sku_key="sku-a", name="A", source=SOURCE_SYNCED, is_active=False)
+    world.db.add(row)
+    await world.db.commit()
+    after_deduction = await world.balance("SKU-A")
+    [move] = await world.movements(shipment_id)
+
+    await ShipmentStockService(world.db, await world.user()).confirm_return(
+        shipment_id,
+        [{"movement_id": move.id, "sellable_quantity": 4, "damaged_quantity": 1}],
+        warehouse_id=world.w402,
+    )
+    assert await world.balance("SKU-A") == after_deduction + 4  # 6 out: 4 sellable back
+    await world.db.refresh(row)
+    assert row.is_active is False
+
+
+@pytest.mark.parametrize("new_shipment_id", [None, "SR-SECOND"])
+async def test_a_second_parcel_never_moves_the_first_parcels_stock(world: World, new_shipment_id):
+    """Split order, only the first parcel known to the OMS: a scan for another
+    AWB must not be applied to it."""
+    from app.models.order import Order
+
+    from tests.ims_shipment_stock_helpers import courier_time
+
+    order_id, rows = await world.order(("SKU-A", 5))
+    first, _ = await world.shipment(order_id)
+    await world.confirm(first, {rows["SKU-A"]: 2})
+    order = await world.db.get(Order, order_id)
+    before = await world.balance("SKU-A")
+    payload = {
+        "awb": "AWB-SECOND-PARCEL", "current_status": "OUT FOR DELIVERY",
+        "current_timestamp": courier_time(30), "channel_order_id": order.order_number,
+    }
+    if new_shipment_id:
+        payload["shipment_id"] = new_shipment_id
+
+    result = await ShiprocketWebhookService(world.db).apply_tracking_webhook(payload)
+
+    assert result.shipment_id != first
+    assert await world.balance("SKU-A") == before
+    assert await world.movements(first) == []
+    if new_shipment_id is None:
+        assert result.matched is False  # held for a person: nothing to key it on
+        assert result.match_strategy == "awb_differs_from_order_shipment"

@@ -30,6 +30,7 @@ from app.integrations.shopify.report_fetch import PROVIDER, RUN_UPDATED, parse_t
 from app.models.commerce_snapshot import CommerceOrderSnapshot
 from app.models.courier_snapshot import CourierFetchRun
 from app.services import ims_catalog
+from app.services.ims_sku_service import inactive_keys, registry
 from app.services.ims_delivery_report import EXCEPTION_PREVIEW, _write, resolve_range
 
 OUTER, BOTTLE, JAR = "Outer", "Bottle", "Jar"
@@ -87,6 +88,7 @@ NO_DELIVERY_STATUS = {
 NO_SKU = "The Shopify item has no SKU"
 BUNDLE = "Bundle or kit: not an IMS product"
 UNKNOWN_SKU = "SKU has no verified IMS conversion"
+INACTIVE_SKU = "SKU is deactivated in SKU Management"
 SHARED_AWB = "The same AWB is on several Shopify orders"
 SEVERAL_AWBS = "One Shopify fulfilment has several AWBs"
 NO_ITEMS = "The delivered fulfilment lists no items"
@@ -154,8 +156,15 @@ class Tally:
     fulfillments: int = 0
 
 
-def tally(orders: list[_Order], date_from: date, date_to: date) -> Tally:
-    """What was delivered between the two IST dates, and what could not be counted."""
+def tally(
+    orders: list[_Order],
+    date_from: date,
+    date_to: date,
+    inactive: frozenset[str] = frozenset(),
+) -> Tally:
+    """What was delivered between the two IST dates, and what could not be counted.
+    A deactivated SKU is never counted in a product total; its quantity is kept as an
+    exception so it is shown, not lost."""
     result = Tally(Counter(), Counter(), set())
 
     def inside(day: date | None) -> bool:
@@ -223,6 +232,8 @@ def tally(orders: list[_Order], date_from: date, date_to: date) -> Tally:
                         reason = NO_ITEMS
                     elif shipped[part["line_id"]] > line["quantity"]:
                         reason = OVER_ORDERED
+                    elif sku and sku.casefold() in inactive:
+                        reason = INACTIVE_SKU
                     elif sku not in SKU_UNITS:
                         reason = _reason_without_conversion(line)
                     else:
@@ -270,6 +281,39 @@ def _iso(value: datetime | None) -> str | None:
     return to_ist(value).replace(tzinfo=None).isoformat(timespec="seconds") + "+05:30"
 
 
+# ------------------------------------------------------------------ other SKUs
+STATUS_INACTIVE = "inactive"
+STATUS_UNCONVERTED = "registered_no_conversion"
+STATUS_UNREGISTERED = "unregistered"
+
+
+def other_skus(exceptions: list[dict[str, Any]], registered: dict[str, Any]) -> list[dict[str, Any]]:
+    """Delivered SKUs that are not in the product totals, with their packs: the
+    deactivated ones, ones registered without a unit conversion (for example a
+    manual SKU) and ones not registered at all. Packs are never converted."""
+    found: dict[str, dict[str, Any]] = {}
+    for x in exceptions:
+        if x["reason"] not in (UNKNOWN_SKU, INACTIVE_SKU) or not x["sku"]:
+            continue
+        key = x["sku"].casefold()
+        if x["reason"] == INACTIVE_SKU:
+            status = STATUS_INACTIVE
+        elif key in registered:
+            status = STATUS_UNCONVERTED
+        else:
+            status = STATUS_UNREGISTERED
+        row = found.setdefault(
+            key, {"sku": x["sku"], "name": x["product_name"], "quantity": 0, "orders": set(),
+                  "status": status},
+        )
+        row["quantity"] += x["quantity"]
+        row["orders"].add(x["order_number"])
+    return sorted(
+        ({**r, "orders": len(r["orders"])} for r in found.values()),
+        key=lambda r: (-r["quantity"], r["sku"]),
+    )
+
+
 # ---------------------------------------------------------------------- report
 async def build(
     session: AsyncSession,
@@ -285,7 +329,9 @@ async def build(
             s.order_number, s.order_created_at, s.cancelled_at, s.lines, s.fulfillments
         ).where(s.provider == PROVIDER)
     )
-    found = tally([_Order(*row) for row in rows.all()], date_from, date_to)
+    inactive = await inactive_keys(session)
+    registered = await registry(session)
+    found = tally([_Order(*row) for row in rows.all()], date_from, date_to, inactive)
 
     categories: dict[str, dict[str, Any]] = {}
     totals: Counter = Counter()
@@ -321,6 +367,7 @@ async def build(
     reasons: dict[str, Counter] = defaultdict(Counter)
     for row in exceptions:
         reasons[row["reason"]].update(rows=1, quantity=row["quantity"])
+    other = other_skus(exceptions, registered)
 
     last_fetch = await session.scalar(
         select(func.max(CourierFetchRun.finished_at)).where(
@@ -337,6 +384,7 @@ async def build(
         "units": unit_list(totals),
         "orders": {"delivered": len(found.orders), "fulfillments": found.fulfillments},
         "categories": [{**c, "units": unit_list(c["units"])} for c in categories.values()],
+        "other_skus": other,
         "exceptions": {
             "rows": exceptions if full else exceptions[:EXCEPTION_PREVIEW],
             "total": len(exceptions),
@@ -365,7 +413,7 @@ def _table(ws, header: list[str], rows: list[list[Any]], widths: list[int]) -> N
 
 
 def to_xlsx(report: dict[str, Any]) -> bytes:
-    """Two sheets: Delivered Products and Data Exceptions. Pass a `full` report."""
+    """Three sheets: Delivered Products, Other SKUs and Data Exceptions. Pass a `full` report."""
     lo, hi = (date.fromisoformat(report["filters"][k]) for k in ("date_from", "date_to"))
     period = f"{lo:%d-%m-%Y} to {hi:%d-%m-%Y}"
     wb = Workbook()
@@ -392,6 +440,15 @@ def to_xlsx(report: dict[str, Any]) -> bytes:
         note = f"Shopify fetched up to {until}."
     _write(ws.cell(len(rows) + 3, 1), note)
 
+    _table(
+        wb.create_sheet("Other SKUs"),
+        ["SKU", "Product Name", "Delivered Packs (not converted)", "Orders", "Status"],
+        [
+            [x["sku"], x["name"], x["quantity"], x["orders"], x["status"]]
+            for x in report.get("other_skus", [])
+        ],
+        [24, 50, 30, 10, 28],
+    )
     _table(
         wb.create_sheet("Data Exceptions"),
         ["Shopify Order Number", "SKU", "Product Name", "Quantity",

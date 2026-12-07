@@ -14,6 +14,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import IntegrationError
@@ -32,6 +33,7 @@ from app.integrations.shiprocket.normalizer import (
     extract_webhook_shipment_identifiers,
 )
 from app.integrations.shiprocket.sync import apply_tracking_event
+from app.models.ims_shipment_stock import ImsShipmentAllocationLine
 from app.models.integration import IntegrationCode
 from app.models.mixins import SourceSystem
 from app.models.order import Order
@@ -69,7 +71,10 @@ class ShiprocketWebhookService:
         self.rto_service = RTOService(session)
         self.inventory_service = InventoryService(session)
 
-    async def apply_tracking_webhook(self, payload: dict[str, Any]) -> WebhookMatchResult:
+    async def apply_tracking_webhook(
+        self, payload: dict[str, Any], *, received_at: datetime | None = None
+    ) -> WebhookMatchResult:
+        """`received_at` is when a stored delivery first arrived, for a replay."""
         ids = extract_webhook_shipment_identifiers(payload)
         logger.info(
             "shiprocket_webhook_identifiers_extracted",
@@ -108,7 +113,7 @@ class ShiprocketWebhookService:
                 # path (TRACKING_NORMALIZER via refresh_tracking), where a
                 # missing timestamp is genuinely ambiguous and the event
                 # is dropped rather than guessed.
-                normalized = {**normalized, "event_timestamp": datetime.now(UTC)}
+                normalized = {**normalized, "event_timestamp": received_at or datetime.now(UTC)}
             await apply_tracking_event(
                 self.session,
                 shipment,
@@ -171,7 +176,25 @@ class ShiprocketWebhookService:
             return None, "unmatched"
 
         existing = await self.shipments.list_for_order(order.id)
-        if len(existing) == 1:
+        # An order's only shipment is NOT the one meant when the webhook names a
+        # different AWB: it may be another parcel of a split order, and applying
+        # its scans here would move the wrong parcel's stock.
+        other_parcel = bool(
+            len(existing) == 1
+            and ids["awb"]
+            and existing[0].awb
+            and existing[0].awb != ids["awb"]
+        )
+        if other_parcel:
+            known = existing[0].shiprocket_shipment_id
+            if not ids["shiprocket_shipment_id"] or ids["shiprocket_shipment_id"] == known:
+                return None, "awb_differs_from_order_shipment"
+            # Its own Shiprocket shipment id: record it as its own shipment below.
+        elif len(existing) == 1:
+            if ids["awb"] and not existing[0].awb and await self._confirmed(existing[0].id):
+                # Someone confirmed this parcel's contents before it had an AWB.
+                # A person decides whether this AWB is that parcel.
+                return None, "awb_new_for_confirmed_parcel"
             return existing[0], match_strategy
         if len(existing) > 1:
             # Can't tell which of several shipments on this order the
@@ -198,6 +221,14 @@ class ShiprocketWebhookService:
             awb=ids["awb"],
         )
         return shipment, f"{match_strategy}_created_shipment"
+
+    async def _confirmed(self, shipment_id: uuid.UUID) -> bool:
+        found = await self.session.execute(
+            select(ImsShipmentAllocationLine.id)
+            .where(ImsShipmentAllocationLine.shipment_id == shipment_id)
+            .limit(1)
+        )
+        return found.first() is not None
 
     async def _resolve_order_via_orders_show(self, shiprocket_order_id: str) -> Order | None:
         """Same live `GET /orders/show/{id}` fallback

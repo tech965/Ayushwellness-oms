@@ -16,6 +16,7 @@ from fastapi.responses import Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.services.ims_sku_service import inactive_keys, sku_key
 from app.core.exceptions import IntegrationError, NotFoundError, ValidationError
 from app.db.session import get_db
 from app.dependencies.auth import require_permission
@@ -167,6 +168,10 @@ async def catalog_variants(
     warehouse_id: uuid.UUID | None = Query(
         default=None, description="Scope total_stock to this warehouse instead of catalogue-wide."
     ),
+    include_inactive: bool = Query(
+        default=False,
+        description="Also offer deactivated SKUs: for transfers and returns of existing goods.",
+    ),
     session: AsyncSession = Depends(get_db),
     _: User = Depends(require_permission(READ)),
 ) -> ApiResponse[dict]:
@@ -174,7 +179,10 @@ async def catalog_variants(
     pack sizes), with the stock of all its variants added together."""
     snap = await ims_catalog.get_catalog(session)
     products = ims_catalog.filter_products(snap.products, status="active")
-    all_choices = ims_catalog.product_choices(products, q)
+    blocked = frozenset() if include_inactive else await inactive_keys(session)
+    all_choices = [
+        c for c in ims_catalog.product_choices(products, q) if sku_key(c["sku"]) not in blocked
+    ]
     total = len(all_choices)
     choices = all_choices[offset : offset + limit]
     reg = await _register_lookup(
@@ -794,12 +802,15 @@ async def report(
     q: str | None = Query(default=None, max_length=120),
     date_from: date | None = None,
     date_to: date | None = None,
+    movement_type: str | None = None,
+    reference_no: str | None = None,
     session: AsyncSession = Depends(get_db),
     user: User = Depends(require_permission(READ)),
 ):
     data = await ims_reports.build_report(
         _svc(session, user), name, view=view, as_of=as_of, warehouse_id=warehouse_id,
         category=category, q=q, date_from=date_from, date_to=date_to,
+        movement_type=movement_type, reference_no=reference_no,
     )
     if format == "xlsx":
         return Response(

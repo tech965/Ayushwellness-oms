@@ -99,7 +99,7 @@ function ReturnForm() {
         </div>
         <div className="space-y-1">
           <Label>Returned items</Label>
-          <LinesEditor lines={lines} onChange={setLines} />
+          <LinesEditor lines={lines} onChange={setLines} includeInactiveSkus />
         </div>
         <div className="space-y-1">
           <Label htmlFor="rt-notes">Notes</Label>

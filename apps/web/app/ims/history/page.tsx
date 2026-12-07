@@ -1,6 +1,7 @@
 "use client"
 
 import * as React from "react"
+import Link from "next/link"
 import { Download, Plus } from "lucide-react"
 import { toast } from "sonner"
 
@@ -19,6 +20,7 @@ import {
   WarehouseSelect,
 } from "@/components/ims/common"
 import { PageHeader } from "@/components/shared/page-header"
+import { Badge } from "@/components/ui/badge"
 import { QueryStates } from "@/components/shared/query-states"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -306,9 +308,12 @@ export default function ImsHistoryPage() {
     <div className="space-y-4">
       <PageHeader
         title="Inventory History"
-        description="Warehouse-wise stock position and the append-only ledger behind it. Entries cannot be edited or deleted."
+        description="Warehouse-wise stock position and the append-only ledger behind it. Entries cannot be edited or deleted. Courier deductions and restorations are marked Courier under Detailed movements."
         actions={
           <div className="flex gap-2">
+            <Button variant="outline" asChild>
+              <Link href="/ims/shipment-stock">Courier stock automation</Link>
+            </Button>
             {hasPermission("ims.stock.write") && (
               <Button onClick={() => setAdding(true)}>
                 <Plus className="size-4" /> Add inventory
@@ -347,7 +352,7 @@ export default function ImsHistoryPage() {
           <WarehouseSelect includeAll value={wh} onChange={(v) => { setWh(v); reset() }} />
         </div>
         <div className="w-48">
-          <SimpleSelect allLabel="All movement types" value={type} onChange={(v) => { setType(v); reset() }} options={Object.entries(MOVEMENT_LABELS).map(([value, label]) => ({ value, label }))} />
+          <SimpleSelect allLabel="All movement types" value={type} onChange={(v) => { setType(v); if (v?.startsWith("shipment_")) setView("movements"); reset() }} options={Object.entries(MOVEMENT_LABELS).map(([value, label]) => ({ value, label }))} />
         </div>
         <Input className="w-52" placeholder="Reference no." value={ref} onChange={(e) => { setRef(e.target.value); reset() }} />
         <Input type="date" className="w-40" aria-label="From date" value={from} onChange={(e) => { setFrom(e.target.value); reset() }} />
@@ -413,7 +418,13 @@ export default function ImsHistoryPage() {
                     {d.items.map((m) => (
                       <TableRow key={m.id}>
                         <TableCell className="whitespace-nowrap">{formatDateTime(m.occurred_at)}</TableCell>
-                        <TableCell>{MOVEMENT_LABELS[m.movement_type] ?? m.movement_type}</TableCell>
+                        <TableCell>
+                          {m.shipment?.reconciliation && "RTO return reconciliation · "}
+                          {MOVEMENT_LABELS[m.movement_type] ?? m.movement_type}
+                          {m.shipment && (
+                            <Badge variant="outline" className="ml-2">Courier</Badge>
+                          )}
+                        </TableCell>
                         <TableCell>
                           <div className="flex items-center gap-2">
                             {m.item.name} <UnitBadge item={m.item} />
@@ -433,7 +444,16 @@ export default function ImsHistoryPage() {
                         <TableCell>
                           <LedgerShipmentCell shipment={m.shipment} />
                         </TableCell>
-                        <TableCell>{m.actor ?? "—"}</TableCell>
+                        <TableCell>
+                          {m.movement_type === "shipment_out" ? (
+                            <>
+                              Automation
+                              {m.actor && <div className="text-muted-foreground text-xs">Triggered by {m.actor}</div>}
+                            </>
+                          ) : (
+                            (m.actor ?? "—")
+                          )}
+                        </TableCell>
                         <TableCell className="text-muted-foreground max-w-48 truncate text-xs" title={m.notes ?? undefined}>
                           {m.notes ?? "—"}
                         </TableCell>

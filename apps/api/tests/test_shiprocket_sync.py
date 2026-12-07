@@ -2075,15 +2075,15 @@ async def test_normal_pickup_and_delivery_persist_real_timestamps(
         db_session, _tracking_response(status="PICKED UP", event_id=1, date="2026-02-01 09:00:00")
     )
     refreshed = await ShipmentRepository(db_session).get_by_id(shipment.id)
-    assert refreshed.pickup_date == datetime(2026, 2, 1, 9, 0, 0)
+    assert refreshed.pickup_date == datetime(2026, 2, 1, 3, 30, 0, tzinfo=UTC)
     assert refreshed.actual_delivery_date is None
 
     await _refresh_once(
         db_session, _tracking_response(status="DELIVERED", event_id=2, date="2026-02-03 15:30:00")
     )
     refreshed = await ShipmentRepository(db_session).get_by_id(shipment.id)
-    assert refreshed.pickup_date == datetime(2026, 2, 1, 9, 0, 0)  # unchanged
-    assert refreshed.actual_delivery_date == datetime(2026, 2, 3, 15, 30, 0)
+    assert refreshed.pickup_date == datetime(2026, 2, 1, 3, 30, 0, tzinfo=UTC)  # unchanged
+    assert refreshed.actual_delivery_date == datetime(2026, 2, 3, 10, 0, 0, tzinfo=UTC)
 
 
 async def test_duplicate_webhook_does_not_move_or_erase_timestamps(
@@ -2104,7 +2104,7 @@ async def test_duplicate_webhook_does_not_move_or_erase_timestamps(
     )
     assert total_events.scalar_one() == 1
     refreshed = await ShipmentRepository(db_session).get_by_id(shipment.id)
-    assert refreshed.pickup_date == datetime(2026, 2, 1, 9, 0, 0)
+    assert refreshed.pickup_date == datetime(2026, 2, 1, 3, 30, 0, tzinfo=UTC)
 
 
 async def test_out_of_order_event_does_not_overwrite_an_already_set_milestone(
@@ -2123,14 +2123,14 @@ async def test_out_of_order_event_does_not_overwrite_an_already_set_milestone(
         db_session, _tracking_response(status="IN TRANSIT", event_id=20, date="2026-02-01 12:00:00")
     )
     refreshed = await ShipmentRepository(db_session).get_by_id(shipment.id)
-    assert refreshed.pickup_date == datetime(2026, 2, 1, 12, 0, 0)  # backfilled from IN_TRANSIT
+    assert refreshed.pickup_date == datetime(2026, 2, 1, 6, 30, 0, tzinfo=UTC)  # backfilled from IN_TRANSIT
 
     # DELIVERED arrives next, setting actual_delivery_date.
     await _refresh_once(
         db_session, _tracking_response(status="DELIVERED", event_id=21, date="2026-02-02 10:00:00")
     )
     refreshed = await ShipmentRepository(db_session).get_by_id(shipment.id)
-    assert refreshed.actual_delivery_date == datetime(2026, 2, 2, 10, 0, 0)
+    assert refreshed.actual_delivery_date == datetime(2026, 2, 2, 4, 30, 0, tzinfo=UTC)
 
     # A genuinely late, earlier-dated PICKED_UP scan now shows up (different
     # event_id/date -> not deduped, a real new ShipmentEvent).
@@ -2138,8 +2138,8 @@ async def test_out_of_order_event_does_not_overwrite_an_already_set_milestone(
         db_session, _tracking_response(status="PICKED UP", event_id=19, date="2026-01-31 08:00:00")
     )
     refreshed = await ShipmentRepository(db_session).get_by_id(shipment.id)
-    assert refreshed.pickup_date == datetime(2026, 2, 1, 12, 0, 0)  # still the first value, unmoved
-    assert refreshed.actual_delivery_date == datetime(2026, 2, 2, 10, 0, 0)  # unmoved
+    assert refreshed.pickup_date == datetime(2026, 2, 1, 6, 30, 0, tzinfo=UTC)  # still the first value, unmoved
+    assert refreshed.actual_delivery_date == datetime(2026, 2, 2, 4, 30, 0, tzinfo=UTC)  # unmoved
 
 
 async def test_repeated_delivered_event_does_not_move_actual_delivery_date(
@@ -2158,7 +2158,7 @@ async def test_repeated_delivered_event_does_not_move_actual_delivery_date(
         db_session, _tracking_response(status="DELIVERED", event_id=31, date="2026-02-05 11:45:00")
     )
     refreshed = await ShipmentRepository(db_session).get_by_id(shipment.id)
-    assert refreshed.actual_delivery_date == datetime(2026, 2, 5, 11, 0, 0)
+    assert refreshed.actual_delivery_date == datetime(2026, 2, 5, 5, 30, 0, tzinfo=UTC)
 
 
 async def test_missing_eta_leaves_expected_delivery_date_null(db_session: AsyncSession) -> None:

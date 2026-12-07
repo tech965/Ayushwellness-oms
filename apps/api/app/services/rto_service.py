@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.exceptions import ConflictError, NotFoundError, ValidationError
 from app.models.auth import User
 from app.models.enums import InventoryMovementType, RTORestockStatus, RTOStatus
@@ -160,18 +161,19 @@ class RTOService:
             rto.source_system,
             shipment.source_system if shipment else None,
         )
-        # Delhivery tracking never records a dispatch, so the same rule applies.
-        delhivery = SourceSystem.DELHIVERY in (
-            rto.source_system,
-            shipment.source_system if shipment else None,
-        )
-        nimbuspost = nimbuspost or delhivery
-        if nimbuspost and not await inventory.has_dispatch(rto.order_id):
-            courier_label = "Delhivery" if delhivery else "NimbusPost"
+        # In tracking-only operation no dispatch is recorded for new parcels, so
+        # no courier's return may restock without one.
+        needs_dispatch = nimbuspost or not settings.OMS_BOX_INVENTORY_AUTOMATION_ENABLED
+        if needs_dispatch and not await inventory.has_dispatch(rto.order_id):
+            next_step = (
+                "Record the physical receipt of this NimbusPost return in IMS Shipment "
+                "Stock instead."
+                if nimbuspost
+                else "Check the returned goods and correct stock by hand if needed."
+            )
             raise ConflictError(
                 "No OMS dispatch was ever recorded for this order, so there is nothing to "
-                f"restock. Record the physical receipt of this {courier_label} return in IMS "
-                "Shipment Stock instead.",
+                f"restock. {next_step}",
                 details={"error_type": "rto_without_dispatch"},
             )
         if product_variant_id is None:
@@ -180,7 +182,7 @@ class RTOService:
                     "product_variant_id is required when specifying quantities."
                 )
             restocked = await inventory.apply_rto_restock(
-                order_id=rto.order_id, rto_id=rto.id, require_dispatch=nimbuspost
+                order_id=rto.order_id, rto_id=rto.id, require_dispatch=needs_dispatch
             )
             total_accepted, total_rejected = restocked, 0
         else:
@@ -214,7 +216,7 @@ class RTOService:
                 rto_id=rto.id,
                 only_variant_id=product_variant_id,
                 max_boxes=accepted_quantity,
-                require_dispatch=nimbuspost,
+                require_dispatch=needs_dispatch,
             )
             total_accepted, total_rejected = restocked, rejected_quantity
 
@@ -291,7 +293,7 @@ class RTOService:
         courier_id: uuid.UUID | None,
         status: RTOStatus,
         external_reason: str | None,
-    ) -> RTO:
+    ) -> RTO | None:
         """The ONE place `app.integrations.shiprocket.sync.
         apply_tracking_event` (webhook + scheduled pull-sync) and
         `app.services.shiprocket_service.ShiprocketService.
@@ -303,7 +305,12 @@ class RTOService:
         gate with a manual `update_rto` edit); exists as its own method
         so a tracking-ingestion call site never has to assemble
         `upsert_synced_rto`'s raw kwargs dict by hand.
+
+        Returns None, creating nothing, when OMS box inventory automation is
+        off (tracking-only operation).
         """
+        if not settings.OMS_BOX_INVENTORY_AUTOMATION_ENABLED:
+            return None
         rto, _ = await self.upsert_synced_rto(
             source_system=source_system,
             external_id=external_id,

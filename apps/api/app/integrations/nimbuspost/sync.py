@@ -55,6 +55,7 @@ from app.models.mixins import SourceSystem
 from app.models.order import Order, OrderItem
 from app.models.shipment import Shipment, ShipmentEvent
 from app.repositories.courier import CourierRepository
+from app.services import return_awb_service
 
 logger = get_logger(__name__)
 
@@ -331,6 +332,10 @@ class NimbusPostShipmentSync:
         }
         stored = ((shipment.raw_external_payload or {}) if shipment else {}).get(_PAYLOAD_KEY) or {}
         if shipment is not None and stored.get("marker") == marker:
+            if not self.dry_run:
+                await return_awb_service.record(
+                    self.session, shipment, booking.get("rto_awb"), source=NIMBUSPOST_SYNC_SOURCE
+                )
             stats.unchanged += 1
             return None
 
@@ -437,6 +442,9 @@ class NimbusPostShipmentSync:
                 )
             )
         await self.session.commit()
+        await return_awb_service.record(
+            self.session, shipment, summary["rto_awb"], source=NIMBUSPOST_SYNC_SOURCE
+        )
         return None
 
     async def _changes(

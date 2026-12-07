@@ -150,11 +150,11 @@ async def test_competing_write_offs_never_overdraw(world: World):
 async def test_a_deduction_and_a_receipt_never_both_happen(
     world: World, monkeypatch, first
 ):
-    # Out for Delivery was stored while automation was off, so both a deduction
+    # A pickup scan was stored while automation was off, so both a deduction
     # and a receipt are possible when it comes on.
     monkeypatch.setattr(settings, "IMS_SHIPMENT_STOCK_ENABLED", False)
     shipment_id, awb, _ = await returned_parcel(world, ("SKU-A", 7))
-    await send(world.db, awb, "OFD", 25)
+    await send(world.db, awb, "PKD", 23)
     lines = await receipt_lines(world, shipment_id, {"SKU-A": (7, 0)})
     activate(monkeypatch)
     user_id = world.user_id
@@ -191,8 +191,8 @@ async def test_simultaneous_webhooks_after_the_sync_store_one_and_deduct_once(
     world: World, round_
 ):
     shipment_id, awb, _ = await nimbus_parcel(world, ("SKU-A", 7))
-    await send(world.db, awb, "PKD", 24)
-    scan = twin("OFD", 48)
+    await send(world.db, awb, "PP", 24)
+    scan = twin("PKD", 48)
     world.db.add(ShipmentEvent(
         shipment_id=shipment_id, status=scan["status"], source="nimbuspost_sync",
         raw_payload=scan,
@@ -200,12 +200,12 @@ async def test_simultaneous_webhooks_after_the_sync_store_one_and_deduct_once(
             scan["timestamp"].replace("Z", "+00:00"))))
     await world.db.commit()
 
-    results = await _together(*[_webhook(awb, "OFD", 48) for _ in range(10)])
+    results = await _together(*[_webhook(awb, "PKD", 48) for _ in range(10)])
 
     assert not _split(results)[1], results
     stored = await _count(
         world.db, ShipmentEvent, ShipmentEvent.shipment_id == shipment_id,
-        ShipmentEvent.source == "nimbuspost_webhook", ShipmentEvent.status == "out for delivery")
+        ShipmentEvent.source == "nimbuspost_webhook", ShipmentEvent.status == "picked")
     assert stored == 1
     assert await world.balance("SKU-A") == 93
     assert await _count(world.db, ImsShipmentMovement) == 1
@@ -215,14 +215,14 @@ async def test_simultaneous_webhooks_after_the_sync_store_one_and_deduct_once(
 @pytest.mark.parametrize("round_", range(8))
 async def test_webhook_racing_the_sync_importer(world: World, round_):
     shipment_id, awb, order_id = await nimbus_parcel(world, ("SKU-A", 7))
-    await send(world.db, awb, "PKD", 24)
+    await send(world.db, awb, "PP", 24)
     number = (await world.db.get(Order, order_id)).order_number
     shipment = await world.db.get(Shipment, shipment_id)
     shipment.external_id = awb
     await world.db.commit()
     fake = FakeNimbus(
         [record(number, awb, "in transit", order_id=awb)],
-        {awb: [twin("PKD", 24), twin("OFD", 48)]})
+        {awb: [twin("PP", 24), twin("PKD", 48)]})
 
     async def importer():
         async with _Session() as session:
@@ -230,7 +230,7 @@ async def test_webhook_racing_the_sync_importer(world: World, round_):
                 list_params(full=True))
             assert result.stats.failed == 0, result.stats
 
-    jobs = [importer(), _webhook(awb, "OFD", 48), _webhook(awb, "OFD", 48)]
+    jobs = [importer(), _webhook(awb, "PKD", 48), _webhook(awb, "PKD", 48)]
 
     results = await _together(*(jobs if round_ % 2 else jobs[::-1]))
 
@@ -241,10 +241,10 @@ async def test_webhook_racing_the_sync_importer(world: World, round_):
             world.db, ShipmentEvent, ShipmentEvent.shipment_id == shipment_id,
             ShipmentEvent.source == source, ShipmentEvent.status == status)
 
-    assert await stored("nimbuspost_webhook", "out for delivery") == 1
-    assert await stored("nimbuspost_sync", "out for delivery") <= 1
-    # The webhook already held "picked": the sync never copies it.
-    assert await stored("nimbuspost_sync", "picked") == 0
+    assert await stored("nimbuspost_webhook", "picked") == 1
+    assert await stored("nimbuspost_sync", "picked") <= 1
+    # The webhook already held "pending pickup": the sync never copies it.
+    assert await stored("nimbuspost_sync", "pending pickup") == 0
     assert await world.balance("SKU-A") == 93
     assert await _count(world.db, ImsShipmentMovement) == 1
     assert await _count(world.db, ImsLedger, ImsLedger.movement_type == "shipment_out") == 1

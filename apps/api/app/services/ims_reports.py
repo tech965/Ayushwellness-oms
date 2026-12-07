@@ -32,15 +32,31 @@ _MOVE_LABEL = {
     "adjustment_out": "Adjustment (−)",
     "damaged": "Damaged",
     "missing": "Missing",
-    "shipment_out": "Customer shipment (Out for Delivery)",
-    "shipment_return_in": "Customer return received",
+    "shipment_out": "Auto deduction · Courier pickup",
+    "shipment_return_in": "RTO restoration · staff confirmed",
 }
+
+
+def _type_label(movement: dict[str, Any]) -> str:
+    label = _MOVE_LABEL.get(movement["movement_type"], movement["movement_type"])
+    if (movement.get("shipment") or {}).get("reconciliation"):
+        return f"RTO return reconciliation · {label}"
+    return label
+
+
+def _who(movement: dict[str, Any]) -> str:
+    if movement["movement_type"] != "shipment_out":
+        return movement["actor"] or ""
+    return f"Automation (triggered by {movement['actor']})" if movement["actor"] else "Automation"
 
 
 def _shipment_cells(s: dict[str, Any] | None) -> list[str]:
     if not s:
-        return ["", "", "", ""]
-    return [s["order_number"] or "", s["awb"] or "", s["courier_status"], s["source"]]
+        return ["", "", "", "", "", ""]
+    return [
+        s["order_number"] or "", s["awb"] or "", s["courier_status"], s["source"],
+        ", ".join(s["sold_skus"]), s["courier_event_at"] or "",
+    ]
 
 
 def _unit(item: dict[str, Any]) -> str:
@@ -63,6 +79,8 @@ async def build_report(
     q: str | None = None,
     date_from: date | None = None,
     date_to: date | None = None,
+    movement_type: str | None = None,
+    reference_no: str | None = None,
 ) -> dict[str, Any]:
     if name not in REPORTS:
         raise ValidationError(f"Unknown report '{name}'.")
@@ -113,7 +131,8 @@ async def build_report(
     if name in ("movements", "inventory_history"):
         res = await svc.list_ledger(
             warehouse_id=warehouse_id, category=category, q=q, date_from=date_from,
-            date_to=date_to, page=1, page_size=EXPORT_CAP,
+            date_to=date_to, movement_type=movement_type, reference_no=reference_no,
+            page=1, page_size=EXPORT_CAP,
         )
         report = {
             "name": name, "title": "Stock movement report",
@@ -121,16 +140,16 @@ async def build_report(
             "truncated": res["total_items"] > EXPORT_CAP,
             "columns": ["Date/time (UTC)", "Type", "Warehouse", "Code", "Item", "SKU", "Unit",
                         "Added", "Removed", "Reference", "Order", "AWB", "Courier status",
-                        "Source", "User", "Notes"],
+                        "Source", "Sold SKU", "Courier event time (UTC)", "User", "Notes"],
             "rows": [
-                [m["occurred_at"], _MOVE_LABEL.get(m["movement_type"], m["movement_type"]),
+                [m["occurred_at"], _type_label(m),
                  m["warehouse"]["name"], m["warehouse"]["code"], m["item"]["name"],
                  m["item"].get("sku") or "", _unit(m["item"]),
                  m["quantity_delta"] if m["quantity_delta"] > 0 else 0,
                  -m["quantity_delta"] if m["quantity_delta"] < 0 else 0,
                  m["reference_no"] or "",
                  *_shipment_cells(m.get("shipment")),
-                 m["actor"] or "", m["notes"] or ""]
+                 _who(m), m["notes"] or ""]
                 for m in res["items"]
             ],
         }

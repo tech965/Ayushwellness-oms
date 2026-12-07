@@ -83,14 +83,14 @@ async def nimbus_parcel(w: World, *lines: tuple[str, int]):
     return shipment.id, awb, order_id
 
 
-async def test_ofd_deducts_multiple_products_once_despite_repeats(world: World):
+async def test_pickup_deducts_multiple_products_once_despite_repeats(world: World):
     shipment_id, awb, _ = await nimbus_parcel(world, ("SKU-A", 2), ("SKU-B", 5))
-    await travel(world, awb, "PKD", "IT")
+    await travel(world, awb, "PP", "PF", "PEX")
     assert (await world.balance("SKU-A"), await world.balance("SKU-B")) == (100, 40)
 
-    for hours in (48, 48, 48, 55, 60):  # repeats and a second delivery attempt
-        await send(world.db, awb, "OFD", hours)
-    await travel(world, awb, "EX", "DL", first_hour=70)
+    for hours in (48, 48, 48, 55, 60):  # repeats and later pickup scans
+        await send(world.db, awb, "PKD", hours)
+    await travel(world, awb, "IT", "OFD", "EX", "DL", first_hour=70)
     for _ in range(3):
         await ShipmentStockService(world.db).reconcile(shipment_id)
     await sweep(_TestSessionLocal)
@@ -101,10 +101,11 @@ async def test_ofd_deducts_multiple_products_once_despite_repeats(world: World):
     assert await world.shipment_ledger_rows() == 2
 
 
-@pytest.mark.parametrize("code", ["PP", "PKD", "IT", "EX", "DL", "DG", "LT", "UNKNOWN"])
-async def test_no_other_status_deducts(world: World, code):
+@pytest.mark.parametrize(
+    "code", ["PP", "PF", "PEX", "IT", "RAD", "EX", "DL", "DG", "LT", "UNK", "NEWCODE"]
+)
+async def test_no_status_but_pickup_deducts(world: World, code):
     _, awb, _ = await nimbus_parcel(world)
-    await send(world.db, awb, "PKD", 24)
     await send(world.db, awb, code, 48)
     await sweep(_TestSessionLocal)
     assert await world.balance("SKU-A") == 100
@@ -158,7 +159,8 @@ async def test_nimbuspost_utc_times_need_no_margin(world: World):
 async def test_historical_or_untimed_nimbuspost_parcels_do_not_move(world, pickup, expected):
     shipment_id, awb, _ = await nimbus_parcel(world)
     await send(world.db, awb, "PKD", pickup)  # None: no event_time, stamped "now"
-    await send(world.db, awb, "OFD", 48)
+    if pickup is not None:  # a timed OFD would be the fallback trigger
+        await send(world.db, awb, "OFD", 48)
     await sweep(_TestSessionLocal)
     assert await world.status(shipment_id) == expected
     assert await world.balance("SKU-A") == 100
@@ -188,13 +190,13 @@ async def test_free_text_status_is_not_trusted_without_a_code(world: World):
 
 async def test_sweep_recovers_a_missed_nimbuspost_update(world: World, monkeypatch):
     shipment_id, awb, _ = await nimbus_parcel(world)
-    await send(world.db, awb, "PKD", 24)
+    await send(world.db, awb, "PP", 24)
 
     async def lost(*_a, **_k):
         return None
 
     monkeypatch.setattr("app.services.nimbuspost_webhook_service.run_shipment_stock_hook", lost)
-    await send(world.db, awb, "OFD", 48)
+    await send(world.db, awb, "PKD", 48)
     assert await world.balance("SKU-A") == 100
     await sweep(_TestSessionLocal)
     assert await world.balance("SKU-A") == 94
@@ -218,11 +220,11 @@ async def test_signed_webhook_route_end_to_end_with_duplicate_deliveries(
             headers={"x-nimbus-signature": signature, "x-nimbus-event": "tracking.updated",
                      "x-nimbus-delivery": delivery, "content-type": "application/json"})
 
-    assert (await post("PKD", 24, "d1")).status_code == 200
-    assert (await post("OFD", 48, "d2", secret="wrong")).status_code == 401
+    assert (await post("PP", 24, "d1")).status_code == 200
+    assert (await post("PKD", 48, "d2", secret="wrong")).status_code == 401
     assert await world.balance("SKU-A") == 100
     for delivery in ("d2", "d2", "d3"):  # same delivery twice, then re-sent anew
-        assert (await post("OFD", 48, delivery)).status_code == 200
+        assert (await post("PKD", 48, delivery)).status_code == 200
 
     assert await world.balance("SKU-A") == 94
     assert len(await world.movements(shipment_id)) == 1

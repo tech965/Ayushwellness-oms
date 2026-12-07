@@ -37,6 +37,9 @@ async def _execute_tracking_refresh(sync_job_id: str) -> None:
         # Live mode reads tracking from Shiprocket on demand and never stores it.
         logger.info("shiprocket_tracking_refresh_skipped_live_mode", sync_job_id=sync_job_id)
         return
+    if not settings.COURIER_TRACKING_INGESTION_ENABLED:
+        logger.info("shiprocket_tracking_refresh_skipped_ingestion_off", sync_job_id=sync_job_id)
+        return
     async with AsyncSessionLocal() as session:
         job_uuid = uuid.UUID(sync_job_id)
         job = await SyncJobRepository(session).get_by_id(job_uuid)

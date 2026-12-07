@@ -56,11 +56,13 @@ from app.models.ims import (
     ImsUnitConversion,
 )
 from app.models.ims_shipment_stock import ImsShipmentMovement
+from app.models.ims_rto import ImsRtoReceipt, ImsRtoReceiptLine
 from app.models.inventory_architecture import Warehouse
 from app.models.order import Order
 from app.models.shipment import Shipment, ShipmentEvent
 from app.services import ims_catalog
 from app.services.audit_service import AuditService
+from app.services.ims_sku_service import inactive_keys, sku_key
 
 MAX_QTY = 10**12
 _ADJ_RULES = {
@@ -405,6 +407,19 @@ class IMSService:
             if not found[i].is_active:
                 raise ValidationError(f"{found[i].name} is inactive.")
         return found
+
+    async def _check_skus_active(self, items: Iterable[ImsItem]) -> None:
+        """New stock cannot be recorded against a deactivated SKU. Existing stock
+        and history are untouched; a SKU missing from the registry is allowed."""
+        blocked = await inactive_keys(self.session)
+        if not blocked:
+            return
+        for item in items:
+            if item.kind == KIND_FINISHED and sku_key(item.sku) in blocked:
+                raise ValidationError(
+                    f"SKU {item.sku} is deactivated in SKU Management, so no new stock can be "
+                    "added to it. Reactivate it first."
+                )
 
     async def _product_items(self, item: ImsItem) -> list[ImsItem]:
         """Every stock record of `item`'s product, `item` itself first."""
@@ -958,12 +973,20 @@ class IMSService:
                 continue
             rows.append({**item_dict(i), "by_warehouse": by_wh, "total": total, "status": st})
 
+        if not include_inactive:
+            blocked = await inactive_keys(self.session)
+            if blocked:
+                rows = [r for r in rows if sku_key(r.get("sku")) not in blocked]
+                items = [i for i in items if sku_key(i.sku) not in blocked or i.kind != KIND_FINISHED]
         catalog_available = True
         if not kind or kind == KIND_FINISHED:
             listed_keys = {group_key(i) for i in items}
             zero_rows, catalog_available = await self._catalog_zero_product_rows(
                 listed_keys=listed_keys, category=category, q=q, whs=whs, status=status,
             )
+            if not include_inactive:
+                hidden = await inactive_keys(self.session)
+                zero_rows = [r for r in zero_rows if sku_key(r.get("sku")) not in hidden]
             rows.extend(zero_rows)
         rows.sort(key=lambda r: r["name"])
 
@@ -1105,6 +1128,8 @@ class IMSService:
                     mtype = "adjustment_in" if direction == "in" else "adjustment_out"
             wh = await self._warehouse(data["warehouse_id"])
             item = (await self._items([data["item_id"]]))[data["item_id"]]
+            if direction == "in":
+                await self._check_skus_active([item])
             adj = ImsAdjustment(
                 reference_no=new_reference("INW" if kind == "inward" else "ADJ"),
                 idempotency_key=key,
@@ -1236,8 +1261,11 @@ class IMSService:
                         if line["warehouse_id"] == wid:
                             fail(n, exc.message)
             approved = await ImsAnalyticsService(self.session)._approved_finished_units()  # noqa: SLF001
+            blocked = await inactive_keys(self.session)
             for n, line in enumerate(lines):
                 item, unit = items.get(line["item_id"]), (line.get("unit") or "").strip()
+                if item is not None and item.kind == KIND_FINISHED and sku_key(item.sku) in blocked:
+                    fail(n, f"SKU {item.sku} is deactivated in SKU Management.")
                 if item is None or not unit:
                     continue
                 expected = item.unit if item.kind == KIND_PACKAGING else approved.get(group_key(item))
@@ -1321,6 +1349,9 @@ class IMSService:
             if len(set(pairs)) != len(pairs):
                 raise ValidationError("Each warehouse/item pair may appear only once.")
             items = await self._items([l["item_id"] for l in lines])
+            # Opening stock is NEW stock. Transfers and returns move goods that
+            # already exist, so they stay allowed for a deactivated SKU.
+            await self._check_skus_active(items.values())
             for wid in {p[0] for p in pairs}:
                 await self._warehouse(wid)
             ref = new_reference("OPEN")
@@ -1878,10 +1909,59 @@ class IMSService:
                 "direction": "inward" if restoring else "outward",
                 "courier_status": (
                     "RTO Delivered · physically received (sellable)"
-                    if restoring else "Out for Delivery"
+                    if restoring else "Picked up by courier"
                 ),
                 "courier_event_at": m.courier_event_at.isoformat() if m.courier_event_at else None,
                 "source": source_label(event, m.shipment_id),
+                "sold_skus": sorted({b["sku"] for b in m.sku_breakdown}),
+            }
+        return out
+
+    async def _reconciliation_details(
+        self, adjustment_ids: set[uuid.UUID]
+    ) -> dict[uuid.UUID, dict[str, Any]]:
+        """Order and AWB for adjustments written by a staff decision on a
+        NimbusPost return received without a deduction. Read-only."""
+        if not adjustment_ids:
+            return {}
+        keys = (
+            await self.session.execute(
+                select(ImsAdjustment.id, ImsAdjustment.idempotency_key).where(
+                    ImsAdjustment.id.in_(adjustment_ids),
+                    ImsAdjustment.idempotency_key.like("rto-recon:%"),
+                )
+            )
+        ).all()
+        lines = {adjustment: uuid.UUID(key.split(":")[1]) for adjustment, key in keys}
+        if not lines:
+            return {}
+        receipts = {
+            line_id: (receipt, number)
+            for line_id, receipt, number in (
+                await self.session.execute(
+                    select(ImsRtoReceiptLine.id, ImsRtoReceipt, Order.order_number)
+                    .join(ImsRtoReceipt, ImsRtoReceipt.id == ImsRtoReceiptLine.receipt_id)
+                    .outerjoin(Order, Order.id == ImsRtoReceipt.order_id)
+                    .where(ImsRtoReceiptLine.id.in_(set(lines.values())))
+                )
+            ).all()
+        }
+        out = {}
+        for adjustment, line_id in lines.items():
+            if line_id not in receipts:
+                continue
+            receipt, number = receipts[line_id]
+            out[adjustment] = {
+                "shipment_id": str(receipt.shipment_id),
+                "order_id": str(receipt.order_id),
+                "order_number": number,
+                "awb": receipt.awb,
+                "direction": "inward",
+                "courier_status": "RTO return · staff reconciliation",
+                "courier_event_at": None,
+                "source": "NimbusPost",
+                "sold_skus": [],
+                "reconciliation": True,
             }
         return out
 
@@ -1890,6 +1970,9 @@ class IMSService:
         names = await self._names({r.actor_user_id for r in rows} - {None})
         shipments = await self._shipment_details(
             {r.shipment_movement_id for r in rows} - {None}
+        )
+        reconciled = await self._reconciliation_details(
+            {r.adjustment_id for r in rows} - {None}
         )
         return [
             {
@@ -1906,7 +1989,8 @@ class IMSService:
                 "occurred_at": r.occurred_at.isoformat(),
                 "notes": r.notes,
                 "shipment": shipments.get(r.shipment_movement_id)
-                if r.shipment_movement_id else None,
+                if r.shipment_movement_id
+                else reconciled.get(r.adjustment_id),
             }
             for r in rows
         ]

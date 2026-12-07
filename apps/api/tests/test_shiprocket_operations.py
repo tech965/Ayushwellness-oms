@@ -535,7 +535,7 @@ async def test_manual_refresh_tracking_action_also_persists_pickup_date(
     shipment = await service.assign_awb(shipment.id, actor=None, courier_id=None)
     shipment = await service.refresh_tracking_for_shipment(shipment.id, actor=None)
 
-    assert shipment.pickup_date == datetime(2026, 2, 10, 8, 0, 0)
+    assert shipment.pickup_date == datetime(2026, 2, 10, 2, 30, 0, tzinfo=UTC)
     assert shipment.actual_delivery_date is None
 
 

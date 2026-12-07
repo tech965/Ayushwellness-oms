@@ -8,10 +8,15 @@ import { renderWithProviders } from "@/test-utils/render-with-providers"
 const state = vi.hoisted(() => ({
   active: false,
   permissions: ["ims.read", "ims.stock.write", "ims.manage"],
+  oldApi: false,
   detail: null as Record<string, unknown> | null,
   contents: vi.fn(),
   receipt: vi.fn(),
   manual: vi.fn(),
+  retry: vi.fn(),
+  link: vi.fn(),
+  dismiss: vi.fn(),
+  unlink: vi.fn(),
   approve: vi.fn(),
   revoke: vi.fn(),
 }))
@@ -77,6 +82,43 @@ vi.mock("@/services/ims-shipment-stock", () => ({
       total_items: 1, page: 1, page_size: 50,
     }),
   useRetryShipment: () => mutation(vi.fn()),
+  useCourierActivity: () => {
+    const data: Record<string, unknown> = {
+      counts: {
+        deductions: 1, restorations: 0, blocked: 1, needs_review: 0, pending_contents: 1, pending_returns: 0,
+        unmatched: 1, failed: 0, stale: 0, open_deliveries: 1, duplicates_7_days: 3, other_source_events: 5,
+      },
+      courier_events: [],
+      webhooks: [],
+      unmatched: [{
+        webhook_event_id: "w1", courier: "Shiprocket", awb: "LOSTAWB", courier_order: "#A1", courier_status: "OUT FOR DELIVERY",
+        received_at: null, outcome: "unmatched", reason: "awb_differs_from_order_shipment", attempts: 0, can_link: true, deliveries: 2,
+      }],
+      pending_contents: [{ shipment_id: "s1", order_number: "#A1", awb: "AWB1", courier_status: "out_for_delivery", stock_status: null, reason_code: null }],
+      pending_returns: [],
+      page_size: 25,
+      linked: [{ shipment_id: "s7", awb: "LINKED1", order_number: "#A7", linked_at: null, can_unlink: true }],
+    }
+    if (state.oldApi) {
+      delete data.linked
+      delete data.page_size
+    }
+    return query(data)
+  },
+  useRetryDelivery: () => mutation(state.retry),
+  useLinkAwb: () => mutation(state.link),
+  useDismissDelivery: () => mutation(state.dismiss),
+  useUnlinkAwb: () => mutation(state.unlink),
+  useLinkCandidates: (_id: string, order: string) =>
+    query(order ? {
+      awb: "LOSTAWB", order: { id: "o1", order_number: "#A1", status: "confirmed", cancelled: false },
+      order_items: [{ sku: "SKU-A", product_name: "Gummies", quantity: 4 }],
+      shipments: [
+        { shipment_id: "sh-blank", reference: "SR-2", shiprocket_shipment_id: "SR-2", awb: null, courier_status: "pending", source: "shiprocket", contents: [{ sku: "SKU-A", quantity: 2 }], contents_confirmed_at: "2026-11-01T00:00:00+00:00", selectable: true, why_not: null },
+        { shipment_id: "sh-used", reference: "SR-1", shiprocket_shipment_id: "SR-1", awb: "AWB1", courier_status: "in_transit", source: "shiprocket", contents: [], contents_confirmed_at: null, selectable: false, why_not: "It already has AWB AWB1." },
+      ],
+      can_create_new: true,
+    } : undefined),
   useRtoReturns: () => query({ view: "awaiting", items: [], total_items: 0, page: 1, page_size: 25, counts: { awaiting: 0, unreconciled: 0, reconciled: 0 } }),
   useReceiveRto: () => mutation(vi.fn()),
   useReconcileRto: () => mutation(vi.fn()),
@@ -104,6 +146,7 @@ vi.mock("@/services/ims", () => ({
 }))
 
 async function openShipment(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(screen.getByRole("tab", { name: "Shipments" }))
   await user.click(screen.getByRole("button", { name: "Open shipment AWB1" }))
   return screen.getByRole("dialog")
 }
@@ -111,14 +154,84 @@ async function openShipment(user: ReturnType<typeof userEvent.setup>) {
 describe("Shipment Stock page", () => {
   beforeEach(() => {
     state.active = false
+    state.oldApi = false
     state.permissions = ["ims.read", "ims.stock.write", "ims.manage"]
     state.detail = detail()
-    state.contents.mockReset(); state.receipt.mockReset(); state.approve.mockReset(); state.manual.mockReset(); state.revoke.mockReset()
+    state.contents.mockReset(); state.retry.mockReset(); state.link.mockReset(); state.dismiss.mockReset(); state.unlink.mockReset(); state.receipt.mockReset(); state.approve.mockReset(); state.manual.mockReset(); state.revoke.mockReset()
   })
 
-  it("says plainly that automation is off and why", () => {
+  it("says the API is older instead of failing when new fields are missing", () => {
+    state.oldApi = true
     renderWithProviders(<ShipmentStockPage />)
-    expect(screen.getByRole("status")).toHaveTextContent("Automatic stock updates are OFF")
+    expect(screen.getByRole("alert")).toHaveTextContent("older version")
+    expect(screen.getByRole("region", { name: "AWBs linked by staff" })).toHaveTextContent("No AWB has been linked")
+    expect(screen.getByRole("region", { name: "Courier deliveries needing review" })).toHaveTextContent("LOSTAWB")
+  })
+
+  it("shows waiting work and unmatched AWBs first", async () => {
+    const user = userEvent.setup()
+    renderWithProviders(<ShipmentStockPage />)
+    const unmatched = screen.getByRole("region", { name: "Courier deliveries needing review" })
+    expect(unmatched).toHaveTextContent("LOSTAWB")
+    expect(unmatched).toHaveTextContent("second parcel")
+    expect(screen.getByRole("region", { name: "Pending parcel-content confirmations" })).toHaveTextContent("AWB1")
+    expect(screen.getByRole("region", { name: "Recent courier events" })).toHaveTextContent("never move warehouse stock")
+    await user.click(screen.getByRole("button", { name: "Retry LOSTAWB" }))
+    expect(state.retry.mock.calls[0][0]).toBe("w1")
+  })
+
+  it("links only to a parcel staff choose, after showing it and a check", async () => {
+    const user = userEvent.setup()
+    renderWithProviders(<ShipmentStockPage />)
+    await user.click(screen.getByRole("button", { name: "Link LOSTAWB" }))
+    const dialog = screen.getByRole("dialog")
+    expect(within(dialog).getByLabelText("OMS order number")).toHaveValue("") // never pre-filled
+    expect(within(dialog).queryByRole("button", { name: "Link AWB" })).toBeNull()
+    await user.type(within(dialog).getByLabelText("OMS order number"), "#A1")
+    await user.click(within(dialog).getByRole("button", { name: "Find order" }))
+    expect(dialog).toHaveTextContent("Order #A1 · AWB LOSTAWB")
+    expect(dialog).toHaveTextContent("SKU-A × 2")
+    expect(within(dialog).getByLabelText("Shipment SR-1")).toBeDisabled()
+    const button = within(dialog).getByRole("button", { name: "Link AWB" })
+    expect(button).toBeDisabled() // nothing is chosen for them
+    await user.click(within(dialog).getByLabelText("Shipment SR-2"))
+    expect(dialog).toHaveTextContent("This confirmation will be removed")
+    expect(button).toBeDisabled()
+    await user.click(within(dialog).getByRole("checkbox"))
+    await user.click(button)
+    expect(state.link.mock.calls[0][0]).toEqual({ webhookEventId: "w1", order_number: "#A1", shipment_id: "sh-blank" })
+  })
+
+  it("unlinks and dismisses only with a written reason", async () => {
+    const user = userEvent.setup()
+    renderWithProviders(<ShipmentStockPage />)
+    await user.click(screen.getByRole("button", { name: "Unlink LINKED1" }))
+    let dialog = screen.getByRole("dialog")
+    expect(within(dialog).getByRole("button", { name: "Unlink" })).toBeDisabled()
+    await user.type(within(dialog).getByLabelText("Reason"), "wrong order")
+    await user.click(within(dialog).getByRole("button", { name: "Unlink" }))
+    expect(state.unlink.mock.calls[0][0]).toEqual({ shipmentId: "s7", reason: "wrong order" })
+    await user.keyboard("{Escape}")
+    await user.click(screen.getByRole("button", { name: "Dismiss LOSTAWB" }))
+    dialog = screen.getByRole("dialog")
+    await user.type(within(dialog).getByLabelText("Reason"), "not ours")
+    await user.click(within(dialog).getByRole("button", { name: "Dismiss" }))
+    expect(state.dismiss.mock.calls[0][0]).toEqual({ webhookEventId: "w1", reason: "not ours" })
+  })
+
+  it("offers no review actions without permission", () => {
+    state.permissions = ["ims.read"]
+    renderWithProviders(<ShipmentStockPage />)
+    for (const name of ["Retry LOSTAWB", "Link LOSTAWB", "Dismiss LOSTAWB", "Unlink LINKED1", "Confirm contents of AWB1"])
+      expect(screen.queryByRole("button", { name })).toBeNull()
+    expect(screen.getByRole("button", { name: "View AWB1" })).toBeInTheDocument()
+  })
+
+  it("says plainly that automation is off and why", async () => {
+    const user = userEvent.setup()
+    renderWithProviders(<ShipmentStockPage />)
+    await user.click(screen.getByRole("tab", { name: "Shipments" }))
+    expect(screen.getByRole("status")).toHaveTextContent("Automatic warehouse 402 updates are OFF")
     expect(screen.getByRole("status")).toHaveTextContent("switched off")
     expect(screen.getByRole("table")).toHaveTextContent("These SKUs have no approved conversion. (SKU-Z)")
   })
@@ -195,11 +308,11 @@ describe("Shipment Stock page", () => {
   })
 
   it("marks a parcel as handled manually only with a note and a second confirmation", async () => {
-    state.detail = detail({ status: "needs_review", reason_code: "delivered_without_out_for_delivery", can_mark_manual: true })
+    state.detail = detail({ status: "needs_review", reason_code: "delivered_without_pickup", can_mark_manual: true })
     const user = userEvent.setup()
     renderWithProviders(<ShipmentStockPage />)
     const dialog = await openShipment(user)
-    expect(dialog).toHaveTextContent("no Out for Delivery scan")
+    expect(dialog).toHaveTextContent("no courier pickup scan")
     const button = within(dialog).getByRole("button", { name: "Mark as handled manually" })
     expect(button).toBeDisabled()
     await user.type(within(dialog).getByLabelText(/done by hand/), "Adjusted by hand")
@@ -214,7 +327,7 @@ describe("Shipment Stock page", () => {
     renderWithProviders(<ShipmentStockPage />)
     await user.click(screen.getByRole("tab", { name: "Movement history" }))
     const row = screen.getAllByRole("row")[1]
-    for (const text of ["Deducted (Out for Delivery)", "NimbusPost webhook", "#A9", "NPAWB1", "Beauty Gummies", "−12 Jar", "Automatic"])
+    for (const text of ["Deducted (courier pickup)", "NimbusPost webhook", "#A9", "NPAWB1", "Beauty Gummies", "−12 Jar", "Automatic"])
       expect(row).toHaveTextContent(text)
     expect(within(row).getAllByRole("cell").slice(5, 7).map((c) => c.textContent)).toEqual(["100", "88"])
     expect(within(row).getByTitle("Order ID order-uuid-1")).toBeInTheDocument()

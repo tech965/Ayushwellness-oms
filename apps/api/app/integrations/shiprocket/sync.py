@@ -29,7 +29,7 @@ from app.integrations.shiprocket.normalizer import TRACKING_NORMALIZER, extract_
 from app.models.enums import RTOStatus, ShipmentStatus
 from app.models.integration import Integration, SyncJob
 from app.models.mixins import SourceSystem
-from app.models.shipment import Shipment
+from app.models.shipment import Shipment, ShipmentEvent
 from app.repositories.courier import CourierRepository
 from app.services.ims_shipment_stock_service import run_shipment_stock_hook
 from app.services.inventory_service import InventoryService
@@ -67,6 +67,24 @@ def _as_utc(value: datetime) -> datetime:
     loaded with one. Comparing the two raises TypeError, which made a late or
     repeated pickup scan fail. A missing zone is read as UTC, as when stored."""
     return value if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+async def is_older_than_stored(
+    session: AsyncSession, shipment_id: uuid.UUID, event_timestamp: datetime
+) -> bool:
+    """Whether a courier scan with a known meaning is already stored with a later
+    time than this one."""
+    from app.services.ims_shipment_stock_service import scan_status
+
+    later = (
+        await session.execute(
+            select(ShipmentEvent).where(
+                ShipmentEvent.shipment_id == shipment_id,
+                ShipmentEvent.event_timestamp > _as_utc(event_timestamp),
+            )
+        )
+    ).scalars()
+    return any(scan_status(event) is not None for event in later)
 
 
 def milestone_timestamp_updates(
@@ -151,6 +169,10 @@ async def apply_tracking_event(
     if normalized["event_timestamp"] is None:
         return False
 
+    # An older scan arriving late (a retry, a replay, a refresh) is stored, but
+    # never moves the shipment's status or return state backwards.
+    older = await is_older_than_stored(session, shipment.id, normalized["event_timestamp"])
+
     _, created = await shipment_service.add_tracking_event(
         shipment.id,
         external_event_id=normalized["external_event_id"],
@@ -171,9 +193,11 @@ async def apply_tracking_event(
             event_timestamp=normalized["event_timestamp"],
             expected_delivery_date=normalized.get("expected_delivery_date"),
         )
-        await shipment_service.update_shipment(
-            shipment.id, actor=None, current_status=mapped_status, **milestone_updates
-        )
+        status_update = {} if older else {"current_status": mapped_status}
+        if status_update or milestone_updates:
+            await shipment_service.update_shipment(
+                shipment.id, actor=None, **status_update, **milestone_updates
+            )
 
     # Copy the real event times onto the denormalised columns analytics
     # reads. Only ever the courier's own event timestamp -- never "now".
@@ -205,7 +229,7 @@ async def apply_tracking_event(
             )
 
     rto_status = RTO_STATUS_FROM_SHIPMENT_STATUS.get(mapped_status)
-    if rto_status is not None:
+    if rto_status is not None and not older:
         # No dedicated RTO listing endpoint was confirmed for Shiprocket
         # (see docs/integrations/shiprocket.md) — RTO records are derived
         # from tracking events instead of a separate, unverified sync path.

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from unittest.mock import MagicMock
 
@@ -116,7 +116,7 @@ def test_tracking_event_normalization_maps_core_fields() -> None:
     assert normalized["status"] == "IN TRANSIT"
     assert normalized["mapped_status"] == ShipmentStatus.IN_TRANSIT
     assert normalized["location"] == "Mumbai Hub"
-    assert normalized["event_timestamp"] == datetime(2026, 1, 5, 14, 30, 0)
+    assert normalized["event_timestamp"] == datetime(2026, 1, 5, 9, 0, 0, tzinfo=UTC)
     assert normalized["courier_name"] == "Delhivery"
 
 

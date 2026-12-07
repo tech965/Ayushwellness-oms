@@ -1,6 +1,7 @@
 "use client"
 
 import * as React from "react"
+import Link from "next/link"
 import { ChevronDown, ChevronRight, Download, Package, PackageCheck, RefreshCw, Undo2 } from "lucide-react"
 import { toast } from "sonner"
 
@@ -343,6 +344,58 @@ function Reload({ onReload, loading }: { onReload: () => void; loading: boolean 
   )
 }
 
+const SKU_STATUS = {
+  inactive: "Deactivated: not in totals",
+  registered_no_conversion: "Registered, no unit conversion",
+  unregistered: "Not registered",
+} as const
+
+/** SKUs whose packs are not in the product totals above, so nothing delivered
+ * disappears: deactivated ones, and ones with no unit conversion or no registration. */
+function OtherSkus({ data }: { data: DeliveredProductsReport }) {
+  const rows = [
+    ...(data.delivered.other_skus ?? []).map((o) => ({ key: `d-${o.sku}`, sku: o.sku, name: o.name, packs: o.quantity, where: "Delivered", status: SKU_STATUS[o.status] })),
+    ...(data.inactive_skus ?? []).map((o) => ({ key: `i-${o.sku}`, sku: o.sku, name: "", packs: o.packs, where: "RTO / awaiting return", status: SKU_STATUS.inactive })),
+    ...data.unknown_skus.filter((u) => u.rto_quantity > 0).map((u) => ({
+      key: `u-${u.sku}`, sku: u.sku, name: u.name ?? "", packs: u.rto_quantity, where: "RTO / awaiting return",
+      status: u.registered ? SKU_STATUS.registered_no_conversion : SKU_STATUS.unregistered,
+    })),
+  ]
+  if (!rows.length) return null
+  return (
+    <section aria-label="Other SKUs" className="space-y-2">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h2 className="text-sm font-semibold">Other SKUs (packs, not converted)</h2>
+        <Link href="/ims/skus" className="text-primary text-xs underline-offset-2 hover:underline">Manage SKUs</Link>
+      </div>
+      <div className="bg-card max-h-72 overflow-auto rounded-md border">
+        <Table aria-label="Other SKUs">
+          <TableHeader>
+            <TableRow>
+              <TableHead>SKU</TableHead>
+              <TableHead>Product</TableHead>
+              <TableHead>In</TableHead>
+              <TableHead className="text-right">Packs</TableHead>
+              <TableHead>Status</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {rows.map((r) => (
+              <TableRow key={r.key}>
+                <TableCell className="font-mono text-xs">{r.sku}</TableCell>
+                <TableCell className="text-xs whitespace-normal">{r.name || "—"}</TableCell>
+                <TableCell className="text-xs">{r.where}</TableCell>
+                <TableCell className="text-right tabular-nums">{fmt(r.packs)}</TableCell>
+                <TableCell className="text-xs">{r.status}</TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </div>
+    </section>
+  )
+}
+
 function DateRangeReport({ switcher }: { switcher: React.ReactNode }) {
   const [today] = React.useState(() => istDateKey(new Date()))
   const [range, setRange] = React.useState<DeliveredRange>(() => presetRange("this_month", today))
@@ -440,6 +493,7 @@ function DateRangeReport({ switcher }: { switcher: React.ReactNode }) {
                 </div>
                 <Reload onReload={() => query.refetch()} loading={query.isFetching ?? false} />
 
+                <OtherSkus data={data} />
                 {view === "delivered" && (
                   <div className="space-y-3">
                     <DeliveredBreakdown data={d} />

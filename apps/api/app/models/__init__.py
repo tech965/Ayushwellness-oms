@@ -45,6 +45,8 @@ from app.models.ims import (
     ImsTransferLine,
     ImsUnitConversion,
 )
+from app.models.ims_sku import ImsSku
+from app.models.ims_stock_activation import ImsStockActivationState
 from app.models.ims_rto import ImsRtoReceipt, ImsRtoReceiptLine, ImsRtoReconciliation
 from app.models.ims_shipment_stock import (
     ImsShipmentAllocationLine,
@@ -77,7 +79,7 @@ from app.models.rto import RTO
 from app.models.settings import AppSettings
 from app.models.shipment import Shipment, ShipmentEvent
 from app.models.shipment_ref import ShipmentRef
-from app.models.shopify_recovery import ShopifyRecoveryExecution, ShopifyRecoveryScan
+from app.models.shipment_return_awb import ShipmentReturnAwb
 from app.models.telecalling import (
     CallAttempt,
     CheckoutAssignment,
@@ -132,6 +134,8 @@ __all__ = [
     "ImsShipmentMovement",
     "ImsShipmentReturnLine",
     "ImsShipmentStock",
+    "ImsSku",
+    "ImsStockActivationState",
     "ImsSkuUnitRule",
     "NDR",
     "Order",
@@ -167,6 +171,7 @@ __all__ = [
     "Warehouse",
     "CheckoutWorkflow",
     "ShipmentRef",
+    "ShipmentReturnAwb",
     "BankCredit",
     "BankCreditLink",
     "CodRemittance",

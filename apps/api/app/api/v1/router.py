@@ -29,6 +29,7 @@ from app.api.v1.endpoints import (
     flipkart_sales,
     ims,
     ims_delivery_report,
+    ims_skus,
     ims_shipment_stock,
     integrations,
     internal_whatsapp,
@@ -92,6 +93,7 @@ api_router.include_router(ims.router, prefix="/ims", tags=["ims"])
 api_router.include_router(
     ims_shipment_stock.router, prefix="/ims/shipment-stock", tags=["ims:shipment-stock"]
 )
+api_router.include_router(ims_skus.router, prefix="/ims/skus", tags=["ims:skus"])
 api_router.include_router(
     ims_delivery_report.router, prefix="/ims/delivery-report", tags=["ims:delivery-report"]
 )

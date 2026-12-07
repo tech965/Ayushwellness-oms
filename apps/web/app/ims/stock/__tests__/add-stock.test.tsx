@@ -5,7 +5,7 @@ import userEvent from "@testing-library/user-event"
 import ImsStockPage from "@/app/ims/stock/page"
 import { renderWithProviders } from "@/test-utils/render-with-providers"
 
-const state = vi.hoisted(() => ({ save: vi.fn(), picks: 0, keys: 0 }))
+const state = vi.hoisted(() => ({ save: vi.fn(), adjust: vi.fn(), picks: 0, keys: 0 }))
 
 vi.mock("@/lib/auth-context", () => ({ useAuth: () => ({ hasPermission: () => true }) }))
 vi.mock("@/services/ims", () => ({
@@ -13,6 +13,7 @@ vi.mock("@/services/ims", () => ({
   useCategoryOptions: () => ({ data: [] }),
   useStock: () => ({ isLoading: true, isError: false, data: undefined, error: null, refetch: vi.fn() }),
   useStockInward: () => ({ mutateAsync: state.save }),
+  useAdjust: () => ({ mutateAsync: state.adjust }),
 }))
 vi.mock("@/components/ims/common", async (original) => ({
   ...(await original<typeof import("@/components/ims/common")>()),
@@ -37,6 +38,7 @@ vi.mock("@/components/ims/common", async (original) => ({
 describe("Add stock for several products", () => {
   beforeEach(() => {
     state.save.mockReset()
+    state.adjust.mockReset()
     state.picks = 0
     state.keys = 0
   })
@@ -44,7 +46,7 @@ describe("Add stock for several products", () => {
   it("saves each row and keeps only the failed one, retried with the same key", async () => {
     const user = userEvent.setup()
     renderWithProviders(<ImsStockPage />)
-    await user.click(screen.getByRole("button", { name: /add stock/i }))
+    await user.click(screen.getByRole("button", { name: /^add stock$/i }))
     await user.click(screen.getByRole("button", { name: "Pick warehouse" }))
     await user.click(screen.getByRole("button", { name: /search product or sku/i }))
     await user.click(screen.getByRole("button", { name: "Choose product" }))
@@ -64,5 +66,50 @@ describe("Add stock for several products", () => {
     await user.click(screen.getByRole("button", { name: "Save stock entry" }))
     expect(state.save.mock.calls[2][0].idempotency_key).toBe(state.save.mock.calls[1][0].idempotency_key)
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
+  })
+
+  async function openRemove(user: ReturnType<typeof userEvent.setup>) {
+    renderWithProviders(<ImsStockPage />)
+    await user.click(screen.getByRole("button", { name: /^add stock$/i }))
+    await user.click(screen.getByRole("radio", { name: "Remove stock" }))
+    await user.click(screen.getByRole("button", { name: "Pick warehouse" }))
+    await user.click(screen.getByRole("button", { name: /search product or sku/i }))
+    await user.click(screen.getByRole("button", { name: "Choose product" }))
+  }
+
+  it("removes stock only with a reason, as an outgoing adjustment, never as a stock-in", async () => {
+    const user = userEvent.setup()
+    await openRemove(user)
+    expect(screen.getByRole("heading", { name: "Remove stock" })).toBeInTheDocument()
+    await user.type(screen.getByLabelText("Quantity for Product 1"), "4")
+    expect(screen.getByRole("button", { name: "Remove stock" })).toBeDisabled() // no reason yet
+
+    await user.selectOptions(screen.getByLabelText("Reason"), "damaged")
+    state.adjust.mockResolvedValueOnce({ reference_no: "ADJ-1" })
+    await user.click(screen.getByRole("button", { name: "Remove stock" }))
+
+    expect(state.save).not.toHaveBeenCalled()
+    expect(state.adjust).toHaveBeenCalledTimes(1)
+    expect(state.adjust.mock.calls[0][0]).toMatchObject({
+      warehouse_id: "wh-1",
+      item_id: "item-1",
+      adjustment_type: "damaged",
+      quantity: 4,
+    })
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
+  })
+
+  it("keeps a refused removal (for example not enough stock) for a retry with the same key", async () => {
+    const user = userEvent.setup()
+    await openRemove(user)
+    await user.type(screen.getByLabelText("Quantity for Product 1"), "50")
+    await user.selectOptions(screen.getByLabelText("Reason"), "missing")
+    state.adjust.mockRejectedValueOnce(new Error("Not enough stock"))
+    await user.click(screen.getByRole("button", { name: "Remove stock" }))
+    expect(screen.getByRole("alert")).toHaveTextContent("Not enough stock")
+    expect(screen.getByRole("radio", { name: "Add stock" })).toBeDisabled() // cannot flip a retry into an addition
+    state.adjust.mockResolvedValueOnce({ reference_no: "ADJ-2" })
+    await user.click(screen.getByRole("button", { name: "Remove stock" }))
+    expect(state.adjust.mock.calls[1][0].idempotency_key).toBe(state.adjust.mock.calls[0][0].idempotency_key)
   })
 })

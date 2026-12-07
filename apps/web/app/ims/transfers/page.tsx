@@ -101,7 +101,7 @@ function TransferForm() {
         <div className="space-y-1">
           <Label>Items (finished goods SKU or packaging unit)</Label>
           {src ? (
-            <LinesEditor lines={lines} onChange={setLines} warehouseId={src} showAvailable />
+            <LinesEditor lines={lines} onChange={setLines} warehouseId={src} showAvailable includeInactiveSkus />
           ) : (
             <p className="text-muted-foreground text-sm">Select a source warehouse first.</p>
           )}

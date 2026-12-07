@@ -188,6 +188,33 @@ describe("Delivered & RTO Products", () => {
     expect(container.textContent).not.toMatch(/fetched|Last refreshed|Shiprocket data does not/)
   })
 
+  it("lists SKUs outside the product totals with their packs, and says nothing when there are none", () => {
+    const clean = report()
+    clean.unknown_skus = []
+    state.data = clean
+    const { container, unmount } = renderWithProviders(<ImsDeliveredProductsPage />)
+    expect(screen.queryByRole("region", { name: "Other SKUs" })).not.toBeInTheDocument()
+    expect(container.textContent).not.toContain("Other SKUs")
+    unmount()
+
+    const data = report()
+    data.delivered.other_skus = [
+      { sku: "OLD-1", name: "Old product", quantity: 7, orders: 2, status: "inactive" },
+      { sku: "MAN-1", name: "Manual one", quantity: 3, orders: 1, status: "registered_no_conversion" },
+      { sku: "ODD-1", name: "Odd", quantity: 2, orders: 1, status: "unregistered" },
+    ]
+    data.inactive_skus = [{ sku: "OLD-1", packs: 4 }]
+    state.data = data
+    renderWithProviders(<ImsDeliveredProductsPage />)
+    const table = screen.getByRole("table", { name: "Other SKUs" })
+    expect(table).toHaveTextContent("OLD-1")
+    expect(table).toHaveTextContent("Deactivated: not in totals")
+    expect(table).toHaveTextContent("Registered, no unit conversion")
+    expect(table).toHaveTextContent("Not registered")
+    expect(table).toHaveTextContent("RTO / awaiting return") // the deactivated RTO lines and the unknown KIT-9
+    expect(screen.getByRole("link", { name: "Manage SKUs" })).toHaveAttribute("href", "/ims/skus")
+  })
+
   it("refuses a range that ends before it starts", async () => {
     const user = userEvent.setup()
     renderWithProviders(<ImsDeliveredProductsPage />)

@@ -6,7 +6,7 @@ from datetime import datetime
 from sqlalchemy import Select, select
 
 from app.models.enums import WebhookEventStatus
-from app.models.integration import WebhookEvent
+from app.models.integration import Integration, IntegrationCode, WebhookEvent
 from app.repositories.base import BaseRepository
 
 
@@ -47,9 +47,15 @@ class WebhookEventRepository(BaseRepository[WebhookEvent]):
         minutes in the past so an event still legitimately waiting for
         its worker isn't mistaken for a stuck one.
         """
+        couriers = select(Integration.id).where(
+            Integration.code.in_((IntegrationCode.SHIPROCKET, IntegrationCode.NIMBUSPOST))
+        )
         stmt = select(WebhookEvent).where(
             WebhookEvent.status == WebhookEventStatus.RECEIVED,
             WebhookEvent.received_at < received_before,
+            # Courier deliveries have their own recovery: the generic processor
+            # cannot read them and would only mark them ignored.
+            WebhookEvent.integration_id.not_in(couriers),
         )
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
