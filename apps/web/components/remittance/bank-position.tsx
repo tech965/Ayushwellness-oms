@@ -6,7 +6,11 @@ import { Button } from "@/components/ui/button"
 import { rupees, signedRupees } from "@/lib/remittance-format"
 import { definitionOf } from "@/lib/remittance-definitions"
 import { cn } from "@/lib/utils"
-import type { RemittanceModule, RemittanceSummary } from "@/types/remittance"
+import type {
+  KpiAmount,
+  RemittanceModule,
+  RemittanceSummary,
+} from "@/types/remittance"
 
 interface Props {
   module: RemittanceModule
@@ -58,9 +62,9 @@ export function BankPositionPanel({ module, summary, selectedTitle, onSelect }: 
   const kpis = summary.kpis
   const position = kpis.bank_position
   if (!position) return null
-  const orders = (n: number | string | undefined) =>
+  const orders = (n: KpiAmount[string] | undefined) =>
     `${Number(n ?? 0)} ${Number(n ?? 0) === 1 ? "order" : "orders"}`
-  const money = (value: number | string | undefined) => rupees(String(value ?? 0))
+  const money = (value: KpiAmount[string] | undefined) => rupees(String(value ?? 0))
   const figure = (title: string, drill: string, value: string, note: string) => (
     <Figure
       title={title}
@@ -73,7 +77,6 @@ export function BankPositionPanel({ module, summary, selectedTitle, onSelect }: 
   )
   const partial = kpis.partially_confirmed
   const adjusted = kpis.adjusted
-  const difference = kpis.settlement_difference
   const unverified = kpis.unverified
   const over = Number(position.over_confirmed)
   const unverifiedLines = Number(unverified?.unmatched_lines ?? 0)
@@ -95,23 +98,29 @@ export function BankPositionPanel({ module, summary, selectedTitle, onSelect }: 
           </p>
         </div>
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
-          {figure(
-            "Total expected",
-            isCod ? "expected" : "expected_net",
-            money(position.expected),
-            isCod ? "COD amount of delivered orders" : "Expected net of paid orders"
-          )}
-          {figure(
-            "Amount bank confirmed",
-            isCod ? "bank_confirmed" : "bank_settlement",
-            money(position.amount),
-            "Actual credited amounts only"
-          )}
-          {figure(
-            "Remaining amount",
-            "bank_remaining",
-            money(position.remaining),
-            orders(kpis.bank_remaining?.count)
+          {/* Prepaid shows these on its primary cards; its "remaining" figure
+              mixed unsettled money with money awaiting the bank. */}
+          {isCod && (
+            <>
+              {figure(
+                "Total expected",
+                "expected",
+                money(position.expected),
+                "COD amount of delivered orders"
+              )}
+              {figure(
+                "Amount bank confirmed",
+                "bank_confirmed",
+                money(position.amount),
+                "Actual credited amounts only"
+              )}
+              {figure(
+                "Remaining amount",
+                "bank_remaining",
+                money(position.remaining),
+                orders(kpis.bank_remaining?.count)
+              )}
+            </>
           )}
           {figure(
             "Partially Confirmed",
@@ -124,38 +133,18 @@ export function BankPositionPanel({ module, summary, selectedTitle, onSelect }: 
 
       <section
         className="space-y-2"
-        aria-label="Difference and manual adjustments"
+        aria-label="Manual adjustments"
         data-testid="adjustment-position"
       >
         <h3 className="text-base font-semibold">
-          {isCod ? "Manual adjustments" : "Settlement difference and manual adjustments"}
+          Manual adjustments
         </h3>
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-          {!isCod &&
-            figure(
-              "Settlement Difference (headline)",
-              "difference",
-              money(difference?.amount),
-              "Expected Net − Total Settlement Received"
-            )}
           {figure(
             "Manual adjustments",
             "adjusted",
             signedRupees(String(adjusted?.amount ?? 0)),
             orders(adjusted?.count)
-          )}
-          {!isCod && (
-            <div className="bg-muted/40 rounded-lg border p-3">
-              <span className="text-muted-foreground block text-sm font-medium">
-                Difference less adjustments
-              </span>
-              <span className="block text-xl font-semibold tabular-nums">
-                {money(difference?.after_adjustments)}
-              </span>
-              <span className="text-muted-foreground block text-xs">
-                For information. The headline never includes adjustments.
-              </span>
-            </div>
           )}
         </div>
         <p className="text-muted-foreground text-xs">

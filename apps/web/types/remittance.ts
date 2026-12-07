@@ -13,7 +13,7 @@ export type RemittanceStatus =
 export interface KpiAmount {
   count: number
   amount: string
-  [extra: string]: number | string
+  [extra: string]: number | string | boolean | null
 }
 
 export interface PercentageItem {
@@ -407,6 +407,11 @@ export interface SettlementLot {
   utr: string | null
   status: string | null
   processed_on: string | null
+  initiated_on?: string | null
+  /** Earliest / latest payment in the settlement; null when not synced. */
+  period_from?: string | null
+  period_to?: string | null
+  payment_lines?: number
   payment_amount: string
   charges: string
   gst: string

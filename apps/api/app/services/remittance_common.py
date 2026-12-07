@@ -37,8 +37,9 @@ from io import BytesIO
 from typing import Any
 
 from openpyxl import Workbook
-from sqlalchemy import func, select
+from sqlalchemy import exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.core.exceptions import ConflictError
 from app.models.auth import User
@@ -481,6 +482,27 @@ def allocate_to_lines(
     return out
 
 
+async def superseded_upload_line_ids(session: AsyncSession) -> set[Any]:
+    """Uploaded gateway lines that repeat an API-synced line: same transaction
+    id, settlement reference and net amount. The two sources build different
+    de-duplication keys, so without this the same money would count twice.
+    The uploaded row is kept; it is only left out of totals."""
+    api = aliased(GatewaySettlementLine)
+    rows = await session.execute(
+        select(GatewaySettlementLine.id).where(
+            GatewaySettlementLine.source == "upload",
+            exists().where(
+                api.source == "api",
+                api.gateway_transaction_id == GatewaySettlementLine.gateway_transaction_id,
+                func.lower(func.trim(api.settlement_reference))
+                == func.lower(func.trim(GatewaySettlementLine.settlement_reference)),
+                api.net_amount == GatewaySettlementLine.net_amount,
+            ),
+        )
+    )
+    return set(rows.scalars().all())
+
+
 async def reference_lines(
     session: AsyncSession, module: str, references: Iterable[str | None]
 ) -> list[tuple[Any, str, Decimal]]:
@@ -500,6 +522,7 @@ async def reference_lines(
             GatewaySettlementLine.settlement_date,
         )
         status_col = GatewaySettlementLine.line_status
+    skip = await superseded_upload_line_ids(session) if status_col is not None else set()
     out: list[tuple[Any, str, Decimal]] = []
     for part in chunks(wanted):
         columns = [model.id, ref_col, amount_col]
@@ -511,7 +534,7 @@ async def reference_lines(
             .order_by(date_col, model.created_at, model.id)
         )
         for row in rows.all():
-            if status_col is not None and not is_successful(row[3]):
+            if status_col is not None and (row[0] in skip or not is_successful(row[3])):
                 continue
             out.append((row[0], row[1], dec(row[2])))
     return out

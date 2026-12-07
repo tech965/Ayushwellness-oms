@@ -45,6 +45,10 @@ export const COD_DEFINITIONS = {
 } as const
 
 export const PREPAID_DEFINITIONS = {
+  unsettled:
+    "Cashfree transaction amounts, less completed refunds, on prepaid orders with no completed or unverified settlement line. Only captures since the synced settlement history began are counted; earlier ones are shown as unknown.",
+  awaiting_bank:
+    "Gateway-reported settlement minus the part covered by bank credits, per order and never below zero.",
   gross: "Captured payments recorded for these orders. A payment is not a settlement.",
   reported_settlement:
     "Successful net settlement reported by Cashfree and other gateways' uploaded reports for orders in view. Only recognised success statuses count; failed, pending and unverified lines do not. Not proof of a bank credit.",
