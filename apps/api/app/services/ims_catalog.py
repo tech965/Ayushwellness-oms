@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from sqlalchemy import select
@@ -28,7 +28,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
+from app.db.tables import table_exists
 from app.models.ims import KIND_FINISHED, ImsItem
+from app.models.ims_sku import SOURCE_MANUAL, ImsSku
 from app.models.product import Product, ProductVariant
 
 PAGE_SIZE = 100
@@ -344,7 +346,56 @@ async def _fetch_all(session: AsyncSession) -> CatalogSnapshot:
     )
 
 
-async def get_catalog(session: AsyncSession, *, refresh: bool = False) -> CatalogSnapshot:
+async def _manual_products(session: AsyncSession) -> list[dict[str, Any]]:
+    """Products added by hand in the IMS (manual SKUs the OMS catalogue does not
+    have). SKUs entered under one product name are one product."""
+    if not await table_exists(session, ImsSku.id):
+        return []
+    rows = await session.execute(
+        select(ImsSku)
+        .where(ImsSku.source == SOURCE_MANUAL, ImsSku.catalog_variant_id.is_(None))
+        .order_by(ImsSku.created_at, ImsSku.sku_key)
+    )
+    products: dict[str, dict[str, Any]] = {}
+    for row in rows.scalars():
+        product_id = f"ims:{row.name.strip().casefold()}"[:255]
+        product = products.setdefault(
+            product_id,
+            {
+                "product_id": product_id,
+                "title": row.name.strip(),
+                "category": row.category or NUTRACEUTICAL_PRODUCTS,
+                "vendor": None,
+                "status": "active",
+                "image_url": None,
+                "variants": [],
+            },
+        )
+        product["variants"].append(
+            {
+                "variant_id": f"ims:{row.sku_key}",
+                "sku": row.sku,
+                "sku_missing": False,
+                "title": "",
+                "barcode": None,
+                "image_url": None,
+                "price": None,
+            }
+        )
+    return list(products.values())
+
+
+async def get_catalog(
+    session: AsyncSession, *, refresh: bool = False, include_manual: bool = True
+) -> CatalogSnapshot:
+    """The OMS catalogue (cached) plus, unless `include_manual` is off, the
+    products added in the IMS (read every time, so a new one shows at once)."""
+    snap = await _oms_catalog(session, refresh=refresh)
+    manual = await _manual_products(session) if include_manual else []
+    return replace(snap, products=[*snap.products, *manual]) if manual else snap
+
+
+async def _oms_catalog(session: AsyncSession, *, refresh: bool) -> CatalogSnapshot:
     ttl = settings.IMS_CATALOG_CACHE_SECONDS
     snap = _cache.snapshot
     if not refresh and snap is not None and time.time() - snap.fetched_at < ttl:

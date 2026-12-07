@@ -201,7 +201,7 @@ class ProductMaster:
             master.of_variant[v.variant_id] = key
             if sku:
                 master.of_sku.setdefault(sku, key)
-        for product in (await ims_catalog.get_catalog(session)).products:
+        for product in (await ims_catalog.get_catalog(session, include_manual=False)).products:
             for variant in product["variants"]:
                 sku = (variant["sku"] or "").strip()
                 if not sku or sku in master.of_sku:

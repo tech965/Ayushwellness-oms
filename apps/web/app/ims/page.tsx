@@ -3,7 +3,6 @@
 import * as React from "react"
 import Link from "next/link"
 import {
-  Activity,
   AlertTriangle,
   ArrowLeftRight,
   Barcode,
@@ -186,7 +185,6 @@ export default function ImsDashboardPage() {
               <StatTile label="Healthy Products" value={a ? fmt(a.health.healthy) : "—"} icon={CheckCircle2} accent="emerald" href="/ims/stock" />
               <StatTile label="Low Stock Products" value={a ? fmt(a.health.low_stock) : "—"} icon={AlertTriangle} accent="amber" href="/ims/stock" />
               <StatTile label="Out of Stock Products" value={a ? fmt(a.health.out_of_stock) : "—"} icon={PackageX} accent="orange" href="/ims/stock" />
-              <StatTile label="Recent Stock Movements" value={fmt(d.cards.recent_stock_movements)} icon={Activity} accent="violet" subtext={`${d.filters.date_from} → ${d.filters.date_to}`} href="/ims/history" />
               <StatTile label="Total Warehouses" value={fmt(d.cards.total_warehouses)} icon={Warehouse} accent="blue" subtext={`${d.cards.active_warehouses} active`} href="/ims/warehouses" />
             </div>
 
