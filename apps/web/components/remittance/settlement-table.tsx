@@ -43,14 +43,18 @@ function bankStatus(lot: SettlementLot): string {
 export function SettlementTable({ filters }: { filters: RemittanceFilters }) {
   const [page, setPage] = React.useState(1)
   const lots = useSettlementLots(
-    { date_from: filters.date_from, date_to: filters.date_to },
+    { date_from: filters.date_from, date_to: filters.date_to, gateway: filters.gateway },
     page,
     10,
     true
   )
 
   return (
-    <section className="space-y-2" aria-label="Settlements" data-testid="settlement-table">
+    <section
+      className="space-y-2"
+      aria-label="Settlements"
+      data-testid="settlement-table"
+    >
       <div>
         <h3 className="text-base font-semibold">Settlements</h3>
         <p className="text-muted-foreground text-xs">
@@ -86,13 +90,16 @@ export function SettlementTable({ filters }: { filters: RemittanceFilters }) {
                   {result.data.map((lot) => (
                     <TableRow key={lot.settlement_id}>
                       <TableCell>
-                        {lot.initiated_on ? formatDateTime(lot.initiated_on) : NOT_AVAILABLE}
+                        {lot.initiated_on
+                          ? formatDateTime(lot.initiated_on)
+                          : NOT_AVAILABLE}
                       </TableCell>
                       <TableCell>
                         {period(lot)}
                         {lot.payment_lines ? (
                           <span className="text-muted-foreground block text-xs">
-                            {lot.payment_lines} payments
+                            {lot.payment_lines}{" "}
+                            {lot.payment_lines === 1 ? "payment" : "payments"}
                           </span>
                         ) : null}
                       </TableCell>

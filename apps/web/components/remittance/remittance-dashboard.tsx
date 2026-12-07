@@ -173,6 +173,7 @@ const KPI_OF_DRILL: Record<RemittanceModule, Record<string, string>> = {
     unverified: "unverified",
     unsettled: "unsettled",
     awaiting_bank: "awaiting_bank",
+    unsettled_unknown: "unsettled_unknown",
   },
 }
 
@@ -556,6 +557,8 @@ function CrfAmountSection({
   )
 }
 
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`
+
 function prepaidCards(s: RemittanceSummary): KpiCard[] {
   const paid = Number(s.denominators.paid_orders)
   const orders = Number(s.denominators.prepaid_orders)
@@ -570,7 +573,7 @@ function prepaidCards(s: RemittanceSummary): KpiCard[] {
   const unknown = Number(unsettled?.unknown_amount ?? 0)
   const unknownNote =
     unknown > 0
-      ? ` · ${rupees(String(unsettled?.unknown_amount))} captured earlier: status unknown`
+      ? ` · plus ${rupees(String(unsettled?.unknown_amount))} with status unknown (below)`
       : ""
   const upcoming = s.kpis.upcoming_settlement
   const advances = Number(s.kpis.cod_advances?.count ?? 0)
@@ -582,7 +585,7 @@ function prepaidCards(s: RemittanceSummary): KpiCard[] {
       label: "Unsettled Amount",
       value: unsettled?.available ? rupees(amt("unsettled")) : "Not available",
       detail: since
-        ? `${count("unsettled")} orders captured since ${since}${unknownNote}`
+        ? `${plural(count("unsettled"), "order")} captured since ${since}${unknownNote}`
         : `No settlement history synced${unknownNote}`,
       description:
         "Captured through Cashfree and in no completed settlement. Money already settled by the gateway is not included",
@@ -608,7 +611,7 @@ function prepaidCards(s: RemittanceSummary): KpiCard[] {
       key: "bank",
       label: "Settlement Received in Bank",
       value: rupees(amt("bank_settlement")),
-      detail: `${count("bank_settlement")} orders · ${evidenceSplit(s, "bank_settlement")}`,
+      detail: `${plural(count("bank_settlement"), "order")} · ${evidenceSplit(s, "bank_settlement")}`,
       description:
         'Actual bank credits matched to settlement references. A gateway "success" alone is never counted',
       drill: "bank_settlement",
@@ -629,7 +632,7 @@ function prepaidCards(s: RemittanceSummary): KpiCard[] {
       key: "received",
       label: "Gateway-Reported Settlement",
       value: rupees(amt("reported_settlement")),
-      detail: `${count("reported_settlement")} orders · ${count("reconciled")} fully reconciled`,
+      detail: `${plural(count("reported_settlement"), "order")} · ${count("reconciled")} fully reconciled`,
       description: "Net amount the gateway reports settled. Not bank proof",
       drill: "reported_settlement",
       accent: "green",
@@ -639,7 +642,7 @@ function prepaidCards(s: RemittanceSummary): KpiCard[] {
       key: "pending",
       label: "Settlement Not Yet Reported",
       value: rupees(amt("pending")),
-      detail: `${count("pending")} orders · ${share(count("pending"), paid)} of paid orders`,
+      detail: `${plural(count("pending"), "order")} · ${share(count("pending"), paid)} of paid orders`,
       description: "Gross paid on any gateway with no successful settlement reported yet",
       drill: "pending",
       accent: "red",
@@ -649,7 +652,7 @@ function prepaidCards(s: RemittanceSummary): KpiCard[] {
       key: "charges",
       label: "Gateway Charges",
       value: rupees(amt("gateway_charges")),
-      detail: `${count("gateway_charges")} orders · ${share(amt("gateway_charges"), gross)} of gross`,
+      detail: `${plural(count("gateway_charges"), "order")} · ${share(amt("gateway_charges"), gross)} of gross`,
       description: "From Cashfree settlements / uploaded reports",
       drill: "charges",
       accent: "orange",
@@ -659,7 +662,7 @@ function prepaidCards(s: RemittanceSummary): KpiCard[] {
       key: "gst",
       label: "GST on Gateway Charges",
       value: rupees(amt("gst")),
-      detail: `${count("gst")} orders · ${share(amt("gst"), gross)} of gross`,
+      detail: `${plural(count("gst"), "order")} · ${share(amt("gst"), gross)} of gross`,
       description: "As reported by the gateway",
       drill: "gst",
       accent: "orange",
@@ -669,7 +672,7 @@ function prepaidCards(s: RemittanceSummary): KpiCard[] {
       key: "refunds",
       label: "Refunds",
       value: rupees(amt("refunds")),
-      detail: `${count("refunds")} orders · ${share(amt("refunds"), gross)} of gross`,
+      detail: `${plural(count("refunds"), "order")} · ${share(amt("refunds"), gross)} of gross`,
       description: "Completed refunds on these orders",
       drill: "refunds",
       accent: "red",
@@ -704,8 +707,28 @@ function SettlementStages({
 }) {
   const amt = (k: string) => rupees(String(num(summary, k, "amount")))
   const item = "hover:border-primary/50 bg-card rounded-lg border p-3 text-left"
+  const formula = summary.denominators.formula
+  const term = (k: keyof NonNullable<typeof formula>) => rupees(String(formula?.[k] ?? 0))
+  const unknownOrders = Number(num(summary, "unsettled_unknown", "count"))
   return (
-    <div className="grid gap-2 lg:grid-cols-2" data-testid="settlement-stages">
+    <div className="grid gap-2 lg:grid-cols-3" data-testid="settlement-stages">
+      <button
+        type="button"
+        className={item}
+        title={definitionOf("prepaid", "unsettled_unknown")}
+        onClick={() => onSelect("unsettled_unknown", "Settlement status unknown")}
+      >
+        <span className="text-muted-foreground block text-sm font-medium">
+          Settlement status unknown
+        </span>
+        <span className="block text-xl font-semibold tabular-nums">
+          {amt("unsettled_unknown")}
+        </span>
+        <span className="text-muted-foreground block text-xs">
+          {unknownOrders} {unknownOrders === 1 ? "order" : "orders"} captured before the
+          synced settlement history. Not counted as unsettled or settled
+        </span>
+      </button>
       <button
         type="button"
         className={item}
@@ -719,8 +742,8 @@ function SettlementStages({
           {amt("awaiting_bank")}
         </span>
         <span className="text-muted-foreground block text-xs">
-          {Number(num(summary, "awaiting_bank", "count"))} orders. Reported by the gateway,
-          not yet matched to a bank credit
+          {plural(Number(num(summary, "awaiting_bank", "count")), "order")}. Reported by
+          the gateway, not yet matched to a bank credit
         </span>
       </button>
       <button
@@ -736,8 +759,8 @@ function SettlementStages({
           {rupees(String(summary.denominators.expected_net))}
         </span>
         <span className="text-muted-foreground block text-xs">
-          {rupees(String(summary.denominators.gross_collection))} collected −{" "}
-          {amt("gateway_charges")} charges − {amt("gst")} GST − {amt("refunds")} refunds
+          {term("gross")} collected − {term("charges")} charges − {term("gst")} GST −{" "}
+          {term("refunds")} refunds
         </span>
       </button>
     </div>
@@ -1288,8 +1311,11 @@ export function RemittanceDashboard({ module }: Props) {
                 />
               )}
               {[false, true].map((supporting) => (
+                <React.Fragment key={String(supporting)}>
+                {supporting && !isCod && (
+                  <SettlementStages summary={summary} onSelect={selectKpi} />
+                )}
                 <section
-                  key={String(supporting)}
                   className="space-y-2"
                   aria-label={supporting ? "Supporting figures" : "Key figures"}
                 >
@@ -1339,17 +1365,15 @@ export function RemittanceDashboard({ module }: Props) {
                       )}
                   </div>
                 </section>
+                </React.Fragment>
               ))}
 
               {!isCod && (
-                <>
-                  <SettlementStages summary={summary} onSelect={selectKpi} />
-                  {/* Remounted on a new range, so paging starts again at page 1. */}
-                  <SettlementTable
-                    key={`${dateFrom}|${dateTo}`}
-                    filters={filters}
-                  />
-                </>
+                // Remounted on a new range, so paging starts again at page 1.
+                <SettlementTable
+                  key={`${dateFrom}|${dateTo}|${partner ?? ""}`}
+                  filters={filters}
+                />
               )}
 
               <BankPositionPanel

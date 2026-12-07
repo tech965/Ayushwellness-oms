@@ -6,11 +6,7 @@ import { Button } from "@/components/ui/button"
 import { rupees, signedRupees } from "@/lib/remittance-format"
 import { definitionOf } from "@/lib/remittance-definitions"
 import { cn } from "@/lib/utils"
-import type {
-  KpiAmount,
-  RemittanceModule,
-  RemittanceSummary,
-} from "@/types/remittance"
+import type { KpiAmount, RemittanceModule, RemittanceSummary } from "@/types/remittance"
 
 interface Props {
   module: RemittanceModule
@@ -82,7 +78,7 @@ export function BankPositionPanel({ module, summary, selectedTitle, onSelect }: 
   const unverifiedLines = Number(unverified?.unmatched_lines ?? 0)
 
   return (
-    <div className="space-y-4">
+    <div className={isCod ? "space-y-4" : "grid items-start gap-4 lg:grid-cols-2"}>
       <section
         className="space-y-2"
         aria-label="Bank confirmation"
@@ -97,7 +93,12 @@ export function BankPositionPanel({ module, summary, selectedTitle, onSelect }: 
               ` · ${money(over)} confirmed above what some orders expected (not netted against the remaining amount)`}
           </p>
         </div>
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
+        <div
+          className={cn(
+            "grid grid-cols-1 gap-2",
+            isCod && "sm:grid-cols-2 xl:grid-cols-4"
+          )}
+        >
           {/* Prepaid shows these on its primary cards; its "remaining" figure
               mixed unsettled money with money awaiting the bank. */}
           {isCod && (
@@ -136,10 +137,8 @@ export function BankPositionPanel({ module, summary, selectedTitle, onSelect }: 
         aria-label="Manual adjustments"
         data-testid="adjustment-position"
       >
-        <h3 className="text-base font-semibold">
-          Manual adjustments
-        </h3>
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+        <h3 className="text-base font-semibold">Manual adjustments</h3>
+        <div className={cn("grid grid-cols-1 gap-2", isCod && "sm:grid-cols-3")}>
           {figure(
             "Manual adjustments",
             "adjusted",
@@ -156,7 +155,7 @@ export function BankPositionPanel({ module, summary, selectedTitle, onSelect }: 
 
       {!isCod && (Number(unverified?.count ?? 0) > 0 || unverifiedLines > 0) && (
         <div
-          className="flex flex-wrap items-center gap-3 rounded-lg border border-amber-500/50 bg-amber-500/10 p-3 text-sm"
+          className="flex flex-wrap items-center gap-3 rounded-lg border border-amber-500/50 bg-amber-500/10 p-3 text-sm lg:col-span-2"
           data-testid="unverified-notice"
         >
           <TriangleAlert className="size-4 shrink-0 text-amber-700 dark:text-amber-400" />

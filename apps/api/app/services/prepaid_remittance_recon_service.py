@@ -146,6 +146,8 @@ SELECTORS = {
     "unverified": lambda r: r["unverified_line_count"] > 0,
     # Captured through Cashfree and in no completed settlement (see _records).
     "unsettled": lambda r: r["cashfree_unsettled"] != 0,
+    # The same, but captured before the synced settlement history began.
+    "unsettled_unknown": lambda r: r["cashfree_unsettled_unknown"] != 0,
     # Reported settled by the gateway, not yet covered by a bank credit.
     "awaiting_bank": lambda r: r["awaiting_bank"] != 0,
     **BANK_SELECTORS,
@@ -175,6 +177,10 @@ MEASURES = {
     "excess": ("Excess amount", lambda r: r["difference"]),
     "unverified": ("Unverified amount (not counted)", lambda r: r["unverified_amount"]),
     "unsettled": ("Unsettled with Cashfree", lambda r: r["cashfree_unsettled"]),
+    "unsettled_unknown": (
+        "Captured, settlement status unknown",
+        lambda r: r["cashfree_unsettled_unknown"],
+    ),
     "awaiting_bank": ("Awaiting bank confirmation", lambda r: r["awaiting_bank"]),
     **BANK_MEASURES,
 }
@@ -708,13 +714,15 @@ class PrepaidRemittanceReconciliationService:
         unverified_by_order: dict[uuid.UUID, list[GatewaySettlementLine]] = defaultdict(list)
         adjustments: dict[uuid.UUID, Decimal] = defaultdict(lambda: ZERO)
         cashfree_txns: dict[uuid.UUID, dict[str, Decimal]] = defaultdict(dict)
+        cashfree_txn_owner: dict[str, uuid.UUID] = {}  # txn id -> payment row
         superseded = await superseded_upload_line_ids(self.session)
         for part in chunks(order_ids):
             ids = list(part)
-            for order_id, txn_id, amount in (
+            for order_id, payment_id, txn_id, amount in (
                 await self.session.execute(
                     select(
                         Payment.order_id,
+                        Payment.id,
                         PaymentTransaction.gateway_transaction_id,
                         PaymentTransaction.amount,
                     )
@@ -728,6 +736,7 @@ class PrepaidRemittanceReconciliationService:
                 )
             ).all():
                 cashfree_txns[order_id][txn_id] = dec(amount)
+                cashfree_txn_owner[txn_id] = payment_id
             for order_id, amount in (
                 await self.session.execute(
                     select(Refund.order_id, Refund.amount).where(
@@ -801,6 +810,19 @@ class PrepaidRemittanceReconciliationService:
         for order in orders:
             payments = list(order.payments)
             paid = [p for p in payments if p.status in PAID_LIKE]
+            # A Cashfree payment row whose id is already recorded on another
+            # paid payment of this order is the same money, not a second one.
+            paid_ids = {p.id for p in paid}
+            paid = [
+                p
+                for p in paid
+                if not (
+                    (p.provider or "").strip().lower() == "cashfree"
+                    and p.external_transaction_id in cashfree_txns.get(order.id, {})
+                    and cashfree_txn_owner[p.external_transaction_id] != p.id
+                    and cashfree_txn_owner[p.external_transaction_id] in paid_ids
+                )
+            ]
             captured = bool(paid)
             payment_recorded = bool(payments)
             gross = sum((dec(p.amount) for p in paid), ZERO)
@@ -822,6 +844,12 @@ class PrepaidRemittanceReconciliationService:
                 for p in (paid or payments)
                 if p.external_transaction_id and (p.provider or "").strip().lower() == "cashfree"
             ]
+            # A Shopify-paid order carries its Cashfree id as a transaction on
+            # the Shopify payment: that money went through Cashfree.
+            by_id = cashfree_txns.get(order.id, {})
+            if by_id:
+                gateway = "Cashfree"
+                cashfree_ids = list(dict.fromkeys([*by_id, *cashfree_ids]))
             paid_on = max((p.paid_at for p in paid if p.paid_at), default=None)
             lines = lines_by_order.get(order.id, [])
             unverified = unverified_by_order.get(order.id, [])
@@ -864,17 +892,27 @@ class PrepaidRemittanceReconciliationService:
                     cashfree_ids.append(extra)
                 if ln.cf_settlement_id and ln.cf_settlement_id not in settlement_ids:
                     settlement_ids.append(ln.cf_settlement_id)
-            # Money captured through Cashfree: its recorded Cashfree
-            # transactions, else its paid Cashfree payments (never both).
-            by_id = cashfree_txns.get(order.id, {})
-            own = [p for p in paid if (p.provider or "").strip().lower() == "cashfree"]
-            cf_amount = (
-                sum(by_id.values(), ZERO) if by_id else sum((dec(p.amount) for p in own), ZERO)
-            )
-            cf_ids = set(by_id) | {p.external_transaction_id for p in own}
+            # Money captured through Cashfree, per payment id: its recorded
+            # Cashfree transactions, else its paid Cashfree payments.
+            captures = dict(by_id) or {
+                (p.external_transaction_id or f"payment:{p.id}"): dec(p.amount)
+                for p in paid
+                if (p.provider or "").strip().lower() == "cashfree"
+            }
+            line_ids = {ln.gateway_transaction_id for ln in [*lines, *unverified]}
             open_amount = ZERO
-            if captured and not lines and not unverified and not (cf_ids & in_settlement):
-                open_amount = max(cf_amount - refund_total, ZERO)
+            # A line that names none of these captures (matched by order
+            # reference, say) cannot be attributed, so nothing is called open.
+            if captured and not line_ids - set(captures):
+                open_amount = sum(
+                    (
+                        amount
+                        for txn_id, amount in captures.items()
+                        if txn_id not in in_settlement and txn_id not in line_ids
+                    ),
+                    ZERO,
+                )
+                open_amount = max(open_amount - refund_total, ZERO)
             # Before the synced settlement history, "no line" proves nothing.
             covered_by_history = (
                 coverage_from is not None and (paid_on or order.order_datetime) >= coverage_from
@@ -1032,15 +1070,14 @@ class PrepaidRemittanceReconciliationService:
         return found
 
     async def _settlement_coverage_from(self) -> datetime | None:
-        """Earliest payment date inside the synced Cashfree settlements."""
+        """Earliest payment date inside the API-synced Cashfree settlements.
+        Uploaded reports are one-off files, so they do not extend the history."""
         return (
             await self.session.execute(
                 select(func.min(GatewaySettlementLine.transaction_date)).where(
                     func.lower(GatewaySettlementLine.gateway) == "cashfree",
-                    or_(
-                        GatewaySettlementLine.event_type.is_(None),
-                        GatewaySettlementLine.event_type == "PAYMENT",
-                    ),
+                    GatewaySettlementLine.source == "api",
+                    GatewaySettlementLine.event_type == "PAYMENT",
                     func.lower(GatewaySettlementLine.line_status).in_(list(SUCCESS_LINE_STATES)),
                 )
             )
@@ -1387,6 +1424,10 @@ class PrepaidRemittanceReconciliationService:
             "unknown_count": len(unknown),
             "unknown_amount": total(unknown, "cashfree_unsettled_unknown"),
         }
+        kpis["unsettled_unknown"] = {
+            "count": len(unknown),
+            "amount": total(unknown, "cashfree_unsettled_unknown"),
+        }
         kpis["awaiting_bank"] = {
             "count": len(awaiting),
             "amount": total(awaiting, "awaiting_bank"),
@@ -1431,6 +1472,13 @@ class PrepaidRemittanceReconciliationService:
                 "paid_orders": len(paid),
                 "gross_collection": gross_total,
                 "expected_net": expected_total,
+                # Expected net's own terms, over the same (paid) orders.
+                "formula": {
+                    "gross": gross_total,
+                    "charges": total(paid, "gateway_charges"),
+                    "gst": total(paid, "gst_amount"),
+                    "refunds": total(paid, "refund_amount"),
+                },
                 "settlement_lines": tx_total,
             },
         }
@@ -1557,6 +1605,7 @@ class PrepaidRemittanceReconciliationService:
         has_payment_evidence = any(
             is_payment_line(ln) and verification_of(ln.line_status) == "successful" for ln in found
         )
+        superseded = await superseded_upload_line_ids(self.session)
         lines = [
             {
                 "id": ln.id,
@@ -1577,7 +1626,9 @@ class PrepaidRemittanceReconciliationService:
                 "date": ln.settlement_date,
                 "line_status": ln.line_status,
                 # Same rule the calculation uses: only recognised success counts.
-                "counted": is_successful(ln.line_status) and has_payment_evidence,
+                "counted": is_successful(ln.line_status)
+                and has_payment_evidence
+                and ln.id not in superseded,
                 "verification": verification_of(ln.line_status),
                 "verification_label": VERIFICATION_LABELS[verification_of(ln.line_status)],
                 "match_method": ln.match_method,
@@ -1772,6 +1823,8 @@ class PrepaidRemittanceReconciliationService:
     ) -> tuple[list[dict], int]:
         """Cashfree settlement lots already synced by the existing integration
         (API), with whether a bank credit has been linked to each UTR."""
+        if f.gateway and f.gateway.strip().casefold() != "cashfree":
+            return paginate([], page_params)  # these are Cashfree settlements
         lots = (await self.session.execute(select(CashfreeSettlement))).scalars().all()
         evidence = await load_bank_evidence(self.session, MODULE)
         periods = {

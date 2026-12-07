@@ -72,7 +72,10 @@ export interface RemittanceSummary {
   status_breakdown: StatusCount[]
   partners?: PartnerRow[] | null
   gateways?: GatewayRow[] | null
-  denominators: Record<string, number | string>
+  denominators: Record<string, number | string> & {
+    /** Prepaid: the terms of expected net, over the same orders. */
+    formula?: { gross: string; charges: string; gst: string; refunds: string }
+  }
   data_coverage?: RemittanceDataCoverage | null
 }
 

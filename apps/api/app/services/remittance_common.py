@@ -37,7 +37,7 @@ from io import BytesIO
 from typing import Any
 
 from openpyxl import Workbook
-from sqlalchemy import exists, func, select
+from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -483,20 +483,31 @@ def allocate_to_lines(
 
 
 async def superseded_upload_line_ids(session: AsyncSession) -> set[Any]:
-    """Uploaded gateway lines that repeat an API-synced line: same transaction
-    id, settlement reference and net amount. The two sources build different
-    de-duplication keys, so without this the same money would count twice.
-    The uploaded row is kept; it is only left out of totals."""
+    """Uploaded gateway lines that restate an API-synced settlement: the same
+    gateway and settlement reference, and the same transaction id (or, when the
+    report has none, the same matched order) as a successful API PAYMENT line.
+    The API is authoritative -- a report may net a refund into one row, so the
+    amounts need not be equal. The two sources build different de-duplication
+    keys, so without this the same money would count twice. The uploaded row is
+    kept; it is only left out of totals."""
     api = aliased(GatewaySettlementLine)
     rows = await session.execute(
         select(GatewaySettlementLine.id).where(
             GatewaySettlementLine.source == "upload",
             exists().where(
                 api.source == "api",
-                api.gateway_transaction_id == GatewaySettlementLine.gateway_transaction_id,
+                api.event_type == "PAYMENT",
+                func.lower(func.trim(api.line_status)).in_(list(SUCCESS_LINE_STATES)),
+                func.lower(api.gateway) == func.lower(GatewaySettlementLine.gateway),
                 func.lower(func.trim(api.settlement_reference))
                 == func.lower(func.trim(GatewaySettlementLine.settlement_reference)),
-                api.net_amount == GatewaySettlementLine.net_amount,
+                or_(
+                    api.gateway_transaction_id == GatewaySettlementLine.gateway_transaction_id,
+                    and_(
+                        GatewaySettlementLine.gateway_transaction_id.is_(None),
+                        api.matched_order_id == GatewaySettlementLine.matched_order_id,
+                    ),
+                ),
             ),
         )
     )

@@ -850,9 +850,10 @@ describe("Prepaid remittance dashboard", () => {
       expect(screen.queryByText(removed)).not.toBeInTheDocument()
     }
     expect(card("Unsettled Amount")).toHaveTextContent("₹1,500.00")
-    expect(card("Unsettled Amount")).toHaveTextContent(
-      "₹250.00 captured earlier: status unknown"
-    )
+    expect(card("Unsettled Amount")).toHaveTextContent("plus ₹250.00 with status unknown")
+    expect(
+      screen.getByRole("button", { name: /^Settlement status unknown/ })
+    ).toHaveTextContent("₹250.00")
     expect(primary()).toHaveTextContent("₹700.00")
     expect(primary()).toHaveTextContent("Expected date and time: Not available")
     expect(card("Settlement Received in Bank")).toHaveTextContent("₹976.40")
@@ -945,6 +946,7 @@ describe("Prepaid remittance dashboard", () => {
   })
 
   it.each([
+    [/^Settlement status unknown/, "unsettled_unknown"],
     [/^Gateway-settled, awaiting bank confirmation/, "awaiting_bank"],
     [/^Expected net settlement/, "expected_net"],
   ])("the %s figure opens the %s records", async (name, kpi) => {
@@ -1048,6 +1050,7 @@ const STAGE_KPIS = {
     unknown_amount: "250.00",
   },
   awaiting_bank: { count: 4, amount: "3552.80" },
+  unsettled_unknown: { count: 1, amount: "250.00" },
   upcoming_settlement: {
     count: 1,
     amount: "700.00",
