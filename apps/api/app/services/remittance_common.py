@@ -499,15 +499,20 @@ class HeldLine:
     certain: bool
     reason: str
     decision: str | None = None
+    reopened: bool = False
 
     @property
     def needs_review(self) -> bool:
         return not self.certain and self.decision is None
 
 
-def review_decision(line: GatewaySettlementLine) -> str | None:
+def review_note(line: GatewaySettlementLine) -> dict[str, Any]:
     note = (line.raw_row or {}).get(DUPLICATE_REVIEW_KEY)
-    return note.get("decision") if isinstance(note, dict) else None
+    return note if isinstance(note, dict) else {}
+
+
+def review_decision(line: GatewaySettlementLine) -> str | None:
+    return review_note(line).get("decision")
 
 
 def _payment_like(line: GatewaySettlementLine) -> bool:
@@ -669,6 +674,16 @@ async def held_upload_lines(session: AsyncSession) -> dict[Any, HeldLine]:
                 if reason:
                     found = HeldLine(upload, other, False, reason, decision)
                     break
+        note = review_note(upload)
+        if note.get("reopened"):
+            # A reopened line waits for a new decision even if nothing else
+            # would flag it now.
+            if found is None:
+                other = None
+                if note.get("resembles"):
+                    other = await session.get(GatewaySettlementLine, uuid.UUID(note["resembles"]))
+                found = HeldLine(upload, other or upload, False, "Reopened for review")
+            found.reopened = True
         if found is None:
             earlier.add(upload)
         else:

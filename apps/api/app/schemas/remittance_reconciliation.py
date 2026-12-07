@@ -5,9 +5,9 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 
 from app.schemas.response import PaginatedResponse
 
@@ -258,9 +258,19 @@ class UploadPreview(BaseModel):
     problems: list[str]
 
 
+# Trimmed first, so a reason of spaces is not a reason.
+ReviewReason = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=3, max_length=255)
+]
+
+
 class DuplicateReviewRequest(BaseModel):
     decision: Literal["keep_separate", "confirm_duplicate"]
-    reason: str = Field(min_length=3, max_length=255)
+    reason: ReviewReason
+
+
+class DuplicateReopenRequest(BaseModel):
+    reason: ReviewReason
 
 
 class ManualMatchRequest(BaseModel):

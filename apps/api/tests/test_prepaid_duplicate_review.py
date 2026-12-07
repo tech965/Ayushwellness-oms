@@ -13,9 +13,14 @@ import pytest
 from app.db.session import get_db
 from app.main import app
 from app.models.audit_log import AuditLog
-from app.models.remittance_reconciliation import GatewaySettlementLine, SettlementFile
+from app.models.remittance_reconciliation import (
+    BankCredit,
+    BankCreditLink,
+    GatewaySettlementLine,
+    SettlementFile,
+)
 from openpyxl import load_workbook
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from tests.prepaid_dashboard_fixtures import EXPECTED, _order, seed_production_shaped
 from tests.telecalling_test_utils import bearer_client
@@ -275,3 +280,268 @@ async def test_flagged_lines_appear_in_the_export(db_session, api):
     rows = list(sheet.iter_rows(min_row=2))
     assert len(rows) == 1 and rows[0][4].value == 976.4
     assert rows[0][2].data_type == "s"  # never written as a formula
+
+
+# --- reopening a decision ------------------------------------------------------
+
+
+async def _totals(client):
+    summary = await _summary(client)
+    k = summary["kpis"]
+    keys = (
+        "gross_collection",
+        "reported_settlement",
+        "unmatched",
+        "gateway_charges",
+        "gst",
+        "refunds",
+        "pending",
+        "bank_settlement",
+        "awaiting_bank",
+        "unsettled",
+        "unsettled_unknown",
+        "upcoming_settlement",
+    )
+    out = {key: k[key]["amount"] for key in keys}
+    out["expected_net"] = summary["denominators"]["expected_net"]
+    return out
+
+
+async def _decide(client, line, decision, reason="checked the statement"):
+    r = await client.post(
+        f"{BASE}/prepaid/lines/{line.id}/duplicate-review",
+        json={"decision": decision, "reason": reason},
+    )
+    assert r.status_code == 200, r.text
+
+
+async def _reopen(client, line, reason="decided by mistake"):
+    return await client.post(
+        f"{BASE}/prepaid/lines/{line.id}/duplicate-reopen", json={"reason": reason}
+    )
+
+
+async def _decisions(client):
+    r = await client.get(f"{BASE}/prepaid/duplicate-decisions", params=_dp())
+    assert r.status_code == 200, r.text
+    return r.json()["data"]
+
+
+async def _flagged_line(db):
+    """An API line with its bank credit, and an upload that resembles it."""
+    order = await _api_line(db)
+    credit = BankCredit(
+        amount=Decimal("1952.80"),
+        reference="UTR-A",
+        credit_date=NOW - timedelta(days=1),
+        dedupe_key=str(uuid.uuid4()),
+    )
+    db.add(credit)
+    await db.commit()
+    return await _add(db, source="upload", ref="UTR-A", order=order, txn="999999")
+
+
+@pytest.mark.parametrize("decision", ["keep_separate", "confirm_duplicate"])
+async def test_reopening_restores_review_and_the_original_totals(db_session, api, decision):
+    line = await _flagged_line(db_session)
+    await api.post(f"{BASE}/prepaid/rematch")
+    flagged = await _totals(api)
+    assert D(flagged["reported_settlement"]) == D("976.40")
+
+    await _decide(api, line, decision)
+    await api.post(f"{BASE}/prepaid/rematch")
+    decided = await _totals(api)
+    expected = "1952.80" if decision == "keep_separate" else "976.40"
+    assert D(decided["reported_settlement"]) == D(expected)
+    assert D(decided["bank_settlement"]) <= D(decided["reported_settlement"])
+    (row,) = await _decisions(api)
+    assert (row["decision"], row["reason"]) == (decision, "checked the statement")
+    assert row["decided_by"] and row["decided_at"]
+
+    r = await _reopen(api, line)
+    assert r.status_code == 200, r.text
+    # Back to exactly the figures shown while it was first under review.
+    assert await _totals(api) == flagged
+    (queued,) = await _held(api)
+    assert queued["id"] == str(line.id) and queued["reopened"] is True
+    assert await _decisions(api) == []
+    await api.post(f"{BASE}/prepaid/rematch")
+    assert await _totals(api) == flagged  # re-matching adds nothing either
+
+
+async def test_decide_reopen_decide_never_double_counts(db_session, api):
+    line = await _flagged_line(db_session)
+    for _ in range(3):
+        await _decide(api, line, "keep_separate")
+        assert D((await _totals(api))["reported_settlement"]) == D("1952.80")
+        assert (await _reopen(api, line)).status_code == 200
+        assert D((await _totals(api))["reported_settlement"]) == D("976.40")
+    await _decide(api, line, "confirm_duplicate")
+    assert D((await _totals(api))["reported_settlement"]) == D("976.40")
+    count = await db_session.execute(select(func.count()).select_from(GatewaySettlementLine))
+    assert count.scalar_one() == 2  # nothing added or deleted
+
+
+async def test_audit_history_records_both_states_user_and_time(db_session, api):
+    line = await _flagged_line(db_session)
+    await _decide(api, line, "confirm_duplicate", "looked identical")
+    assert (await _reopen(api, line, "it was a second payment")).status_code == 200
+    rows = (
+        (
+            await db_session.execute(
+                select(AuditLog)
+                .where(AuditLog.entity_id == str(line.id))
+                .order_by(AuditLog.created_at, AuditLog.action.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    by_action = {r.action: r for r in rows}
+    decided = by_action["remittance.prepaid.duplicate_review"]
+    reopened = by_action["remittance.prepaid.duplicate_reopen"]
+    assert decided.previous_value == {"state": "pending_review"}
+    assert decided.new_value["state"] == "confirm_duplicate"
+    assert reopened.previous_value["state"] == "confirm_duplicate"
+    assert reopened.previous_value["reason"] == "looked identical"
+    assert reopened.previous_value["decided_by"] and reopened.previous_value["decided_at"]
+    assert reopened.new_value["state"] == "pending_review"
+    assert reopened.new_value["reason"] == "it was a second payment"
+    assert reopened.new_value["reopened_at"]
+    assert reopened.user_id == decided.user_id is not None
+    assert reopened.created_at is not None
+
+
+@pytest.mark.parametrize("reason", ["", "  ", "ab", "     x"])
+async def test_reopen_needs_a_real_reason(db_session, api, reason):
+    line = await _flagged_line(db_session)
+    await _decide(api, line, "keep_separate")
+    assert (await _reopen(api, line, reason)).status_code == 422
+    assert len(await _decisions(api)) == 1
+
+
+@pytest.mark.parametrize("permissions", [["reconciliation.read"], ["reconciliation.upload"], []])
+async def test_unauthorized_users_cannot_reopen(db_session, api, permissions):
+    line = await _flagged_line(db_session)
+    await _decide(api, line, "keep_separate")
+    before = await _totals(api)
+    user = await _user(db_session, "no-reopen@example.com", ["reconciliation.read", *permissions])
+    async with bearer_client(app, get_db, db_session, user.id) as client:
+        assert (await _reopen(client, line)).status_code == 403
+    admin = await _user(db_session, "dup-again@example.com")
+    async with bearer_client(app, get_db, db_session, admin.id) as client:
+        assert await _totals(client) == before
+        assert len(await _decisions(client)) == 1
+    actions = (await db_session.execute(select(AuditLog.action))).scalars().all()
+    assert "remittance.prepaid.duplicate_reopen" not in actions
+
+
+async def test_only_a_decided_line_can_be_reopened(db_session, api):
+    line = await _flagged_line(db_session)
+    assert (await _reopen(api, line)).status_code == 422  # still waiting for review
+    await _decide(api, line, "keep_separate")
+    assert (await _reopen(api, line)).status_code == 200
+    assert (await _reopen(api, line)).status_code == 422  # already reopened
+    missing = await api.post(
+        f"{BASE}/prepaid/lines/{uuid.uuid4()}/duplicate-reopen", json={"reason": "nothing here"}
+    )
+    assert missing.status_code == 404
+
+
+async def test_reopened_line_stays_in_review_even_if_no_longer_resembling(db_session, api):
+    line = await _flagged_line(db_session)
+    await _decide(api, line, "confirm_duplicate")
+    api_line = (
+        await db_session.execute(
+            select(GatewaySettlementLine).where(GatewaySettlementLine.source == "api")
+        )
+    ).scalar_one()
+    api_line.net_amount = Decimal("500.00")  # a later correction by the gateway
+    api_line.gross_amount = Decimal("520.00")
+    await db_session.commit()
+    assert (await _reopen(api, line)).status_code == 200
+    (queued,) = await _held(api)
+    assert queued["why"] == "Reopened for review"
+    assert D((await _totals(api))["reported_settlement"]) == D("500.00")
+
+
+# --- Excel export with and without notices --------------------------------------
+
+
+async def _sheets(client):
+    r = await client.get(f"{BASE}/prepaid/export", params=_dp())
+    assert r.status_code == 200, r.text
+    return load_workbook(io.BytesIO(r.content))
+
+
+async def test_export_works_through_every_review_state(db_session, api):
+    await _api_line(db_session)
+    clean = (await _sheets(api)).sheetnames
+    assert "Possible duplicates" not in clean  # no notices
+
+    line = await _add(db_session, source="upload", ref="UTR-A")
+    flagged = await _sheets(api)
+    assert [n for n in flagged.sheetnames if n != "Possible duplicates"] == clean
+    assert flagged["Possible duplicates"].max_row == 2
+
+    await _decide(api, line, "confirm_duplicate")
+    assert (await _sheets(api)).sheetnames == clean  # decided: no notice left
+    assert (await _reopen(api, line)).status_code == 200
+    assert "Possible duplicates" in (await _sheets(api)).sheetnames
+    await _decide(api, line, "keep_separate")
+    assert (await _sheets(api)).sheetnames == clean
+
+
+async def test_export_works_with_no_data_at_all(db_session, api):
+    assert "Possible duplicates" not in (await _sheets(api)).sheetnames
+
+
+async def _unexplained_bank_money(client):
+    r = await client.get(f"{BASE}/prepaid/unmatched", params={**_dp(), "kind": "bank_credit"})
+    assert r.status_code == 200, r.text
+    return sum((D(x["amount"]) for x in r.json()["data"]), D("0"))
+
+
+async def _links(db):
+    rows = (await db.execute(select(BankCreditLink))).scalars().all()
+    return sorted((link.method, link.amount) for link in rows)
+
+
+async def test_reopening_releases_the_bank_money_the_line_had_taken(db_session, api):
+    line = await _flagged_line(db_session)  # one credit of 1952.80
+    await api.post(f"{BASE}/prepaid/rematch")
+    assert await _unexplained_bank_money(api) == D("976.40")
+    for _ in range(2):  # repeatable
+        await _decide(api, line, "keep_separate")
+        await api.post(f"{BASE}/prepaid/rematch")
+        assert await _unexplained_bank_money(api) == D("0")
+        assert (await _reopen(api, line)).status_code == 200
+        assert await _unexplained_bank_money(api) == D("976.40")
+        assert await _links(db_session) == [("auto", Decimal("976.40"))]
+        assert D((await _totals(api))["bank_settlement"]) == D("976.40")
+    log = (
+        await db_session.execute(
+            select(AuditLog).where(AuditLog.action == "remittance.prepaid.duplicate_reopen")
+        )
+    ).scalars()
+    assert {r.new_value["bank_link_amount_released"] for r in log} == {"976.40"}
+
+
+async def test_reopening_never_changes_a_manual_bank_link(db_session, api):
+    line = await _flagged_line(db_session)
+    credit = (await db_session.execute(select(BankCredit))).scalar_one()
+    db_session.add(
+        BankCreditLink(
+            bank_credit_id=credit.id,
+            module="prepaid",
+            reference="UTR-A",
+            amount=Decimal("1952.80"),
+            method="manual",
+            note="verified on the statement",
+        )
+    )
+    await db_session.commit()
+    await _decide(api, line, "keep_separate")
+    assert (await _reopen(api, line)).status_code == 200
+    assert await _links(db_session) == [("manual", Decimal("1952.80"))]
+    assert D((await _totals(api))["bank_settlement"]) == D("976.40")  # never above counted

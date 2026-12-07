@@ -418,7 +418,23 @@ export interface PossibleDuplicate extends DuplicateSide {
   id: string
   gateway: string
   why: string
+  /** Back in review after someone reopened an earlier decision. */
+  reopened?: boolean
   resembles: DuplicateSide
+}
+
+export interface DuplicateDecision {
+  id: string
+  gateway: string
+  transaction_id: string | null
+  order_ref: string | null
+  reference: string | null
+  amount: string
+  settlement_date: string | null
+  decision: "keep_separate" | "confirm_duplicate"
+  reason: string | null
+  decided_by: string | null
+  decided_at: string | null
 }
 
 export interface SettlementLot {

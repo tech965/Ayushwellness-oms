@@ -52,6 +52,7 @@ from app.models.order import Order
 from app.models.payment import Payment, PaymentTransaction
 from app.models.refund import Refund
 from app.models.remittance_reconciliation import (
+    BankCreditLink,
     GatewaySettlementLine,
     ReconciliationAdjustment,
 )
@@ -101,6 +102,8 @@ from app.services.remittance_common import (
     percentage_item,
     reference_lines,
     reference_positions,
+    reference_totals,
+    review_note,
     round_pct,
     store_upload,
     superseded_upload_line_ids,
@@ -1102,11 +1105,21 @@ class PrepaidRemittanceReconciliationService:
                     "id": line.id,
                     "gateway": _gateway_name(line.gateway),
                     "why": item.reason,
+                    "reopened": item.reopened,
                     **view(line),
                     "resembles": view(item.other),
                 }
             )
         return sorted(rows, key=lambda r: str(r["id"]))
+
+    async def _locked_line(self, line_id: uuid.UUID) -> GatewaySettlementLine:
+        """Row lock, so two people cannot decide or reopen the same line at once."""
+        line = await self.session.get(
+            GatewaySettlementLine, line_id, with_for_update=True, populate_existing=True
+        )
+        if line is None:
+            raise NotFoundError("Settlement line not found.")
+        return line
 
     async def review_duplicate(
         self, line_id: uuid.UUID, *, decision: str, reason: str, user: User
@@ -1115,13 +1128,20 @@ class PrepaidRemittanceReconciliationService:
         again; `confirm_duplicate` leaves it out. The row is kept either way."""
         if decision not in (KEEP_SEPARATE, CONFIRM_DUPLICATE):
             raise ValidationError("Unknown decision.")
+        await self._locked_line(line_id)
         item = (await held_upload_lines(self.session)).get(line_id)
         if item is None or not item.needs_review:
             raise ValidationError("This line is not waiting for duplicate review.")
         line = item.line
         line.raw_row = {
             **(line.raw_row or {}),
-            DUPLICATE_REVIEW_KEY: {"decision": decision, "reason": reason, "by": str(user.id)},
+            DUPLICATE_REVIEW_KEY: {
+                "decision": decision,
+                "reason": reason,
+                "by": str(user.id),
+                "at": datetime.now(UTC).isoformat(),
+                "resembles": str(item.other.id),
+            },
         }
         await audit(
             self.session,
@@ -1129,9 +1149,145 @@ class PrepaidRemittanceReconciliationService:
             "remittance.prepaid.duplicate_review",
             "gateway_settlement_line",
             line.id,
-            new={"decision": decision, "reason": reason, "resembles": str(item.other.id)},
+            previous={"state": "pending_review"},
+            new={"state": decision, "reason": reason, "resembles": str(item.other.id)},
         )
         await self.session.commit()
+
+    async def reopen_duplicate(self, line_id: uuid.UUID, *, reason: str, user: User) -> None:
+        """Undo a review decision: the line returns to review and is left out of
+        totals until it is decided again. The audit log keeps both states."""
+        line = await self._locked_line(line_id)
+        note = review_note(line)
+        if line.source != "upload" or not note.get("decision"):
+            raise ValidationError("This line has no review decision to reopen.")
+        item = (await held_upload_lines(self.session)).get(line_id)
+        if item is not None and item.certain:
+            raise ValidationError(
+                "This line now restates an API-synced line and is excluded automatically."
+            )
+        when = datetime.now(UTC).isoformat()
+        line.raw_row = {
+            **(line.raw_row or {}),
+            DUPLICATE_REVIEW_KEY: {
+                "reopened": True,
+                "reason": reason,
+                "by": str(user.id),
+                "at": when,
+                "resembles": note.get("resembles"),
+            },
+        }
+        released = ZERO
+        if note["decision"] == KEEP_SEPARATE:
+            await self.session.flush()
+            released = await self._release_auto_links(line.settlement_reference)
+        await audit(
+            self.session,
+            user,
+            "remittance.prepaid.duplicate_reopen",
+            "gateway_settlement_line",
+            line.id,
+            previous={
+                "state": note["decision"],
+                "reason": note.get("reason"),
+                "decided_by": note.get("by"),
+                "decided_at": note.get("at"),
+            },
+            new={
+                "state": "pending_review",
+                "reason": reason,
+                "reopened_at": when,
+                "bank_link_amount_released": str(money(released)),
+            },
+        )
+        await self.session.commit()
+
+    async def _release_auto_links(self, reference: str | None) -> Decimal:
+        """After a line stops counting, free bank money that automatic links
+        hold above what its reference now reports -- the reverse of the top-up
+        in `auto_link_bank_credits`. Manual links are never changed."""
+        ref = norm_ref(reference)
+        if not ref:
+            return ZERO
+        counted = (await reference_totals(self.session, MODULE, [ref])).get(ref, ZERO)
+        links = (
+            (
+                await self.session.execute(
+                    select(BankCreditLink)
+                    .where(
+                        BankCreditLink.module == MODULE,
+                        BankCreditLink.reversed_at.is_(None),
+                        func.lower(func.trim(BankCreditLink.reference)) == ref,
+                    )
+                    .order_by(BankCreditLink.created_at.desc(), BankCreditLink.id)
+                    .with_for_update()
+                )
+            )
+            .scalars()
+            .all()
+        )
+        excess = sum((dec(link.amount) for link in links), ZERO) - max(counted, ZERO)
+        released = ZERO
+        for link in links:
+            cut = min(dec(link.amount), excess - released)
+            if link.method == "auto" and cut > 0:
+                link.amount = money(dec(link.amount) - cut)
+                released += cut
+        return released
+
+    async def duplicate_decisions(self, f: Filters) -> list[dict]:
+        """Lines someone has already decided, so a mistake can be found and
+        reopened. Same date and gateway filters as the review queue."""
+        gateway = f.gateway.strip().casefold() if f.gateway else None
+        lines = (
+            (
+                await self.session.execute(
+                    select(GatewaySettlementLine).where(GatewaySettlementLine.source == "upload")
+                )
+            )
+            .scalars()
+            .all()
+        )
+        held = await held_upload_lines(self.session)
+        picked = []
+        for line in lines:
+            note, when = review_note(line), line.settlement_date
+            if not note.get("decision"):
+                continue
+            if line.id in held and held[line.id].certain:
+                continue  # excluded automatically now; nothing to reopen
+            if gateway and _gateway_name(line.gateway).casefold() != gateway:
+                continue
+            if when and ((f.date_from and when < f.date_from) or (f.date_to and when > f.date_to)):
+                continue
+            picked.append((line, note))
+        ids = {uuid.UUID(note["by"]) for _line, note in picked if note.get("by")}
+        names: dict[str, str] = {}
+        if ids:
+            for user_id, name in (
+                await self.session.execute(select(User.id, User.name).where(User.id.in_(ids)))
+            ).all():
+                names[str(user_id)] = name
+        return sorted(
+            (
+                {
+                    "id": line.id,
+                    "gateway": _gateway_name(line.gateway),
+                    "transaction_id": line.gateway_transaction_id,
+                    "order_ref": line.order_ref,
+                    "reference": line.settlement_reference,
+                    "amount": money(dec(line.net_amount)),
+                    "settlement_date": line.settlement_date,
+                    "decision": note["decision"],
+                    "reason": note.get("reason"),
+                    "decided_by": names.get(note.get("by") or ""),
+                    "decided_at": note.get("at"),
+                }
+                for line, note in picked
+            ),
+            key=lambda r: (r["decided_at"] or "", str(r["id"])),
+            reverse=True,
+        )
 
     async def _ids_in_settlement(self, txn_ids: set[str]) -> set[str]:
         """Cashfree payment ids that appear on a settlement line which is
@@ -1536,6 +1692,7 @@ class PrepaidRemittanceReconciliationService:
         kpis["possible_duplicates"] = {
             "count": len(duplicates),
             "amount": money(sum((d["amount"] for d in duplicates), ZERO)),
+            "decided": len(await self.duplicate_decisions(f)),
         }
         kpis["upcoming_settlement"] = await self._upcoming_settlement(f)
         kpis["cod_advances"] = {

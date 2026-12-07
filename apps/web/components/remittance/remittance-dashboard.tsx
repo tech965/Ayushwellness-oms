@@ -1357,11 +1357,14 @@ export function RemittanceDashboard({ module }: Props) {
                   <>
                     <SettlementStages summary={summary} onSelect={selectKpi} />
                     <GatewayCoverage summary={summary} onSelect={selectKpi} />
-                    {Number(summary.kpis.possible_duplicates?.count ?? 0) > 0 && (
+                    {Number(summary.kpis.possible_duplicates?.count ?? 0) +
+                      Number(summary.kpis.possible_duplicates?.decided ?? 0) >
+                      0 && (
                       <PossibleDuplicates
                         filters={filters}
                         count={Number(summary.kpis.possible_duplicates.count)}
                         amount={String(summary.kpis.possible_duplicates.amount)}
+                        decided={Number(summary.kpis.possible_duplicates.decided ?? 0)}
                         canAdjust={canAdjust}
                       />
                     )}

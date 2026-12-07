@@ -21,6 +21,8 @@ import {
   downloadDrilldownExport,
   usePossibleDuplicates,
   useReviewDuplicate,
+  useDuplicateDecisions,
+  useReopenDuplicate,
 } from "@/services/remittance"
 
 const push = vi.fn()
@@ -43,6 +45,8 @@ vi.mock("@/services/remittance", () => ({
   useSettlementLots: vi.fn(),
   usePossibleDuplicates: vi.fn(),
   useReviewDuplicate: vi.fn(),
+  useDuplicateDecisions: vi.fn(),
+  useReopenDuplicate: vi.fn(),
   useRemittanceUploads: vi.fn(),
   useRemittanceSources: vi.fn(),
   useCashfreeSyncStatus: vi.fn(),
@@ -239,6 +243,11 @@ function setup(summary: RemittanceSummary = COD_SUMMARY, records: unknown = unde
   vi.mocked(useBankCredits).mockReturnValue(ok(undefined) as never)
   vi.mocked(useSettlementLots).mockReturnValue(ok(undefined) as never)
   vi.mocked(usePossibleDuplicates).mockReturnValue(ok([]) as never)
+  vi.mocked(useDuplicateDecisions).mockReturnValue(ok([]) as never)
+  vi.mocked(useReopenDuplicate).mockReturnValue({
+    mutateAsync: vi.fn(),
+    isPending: false,
+  } as never)
   vi.mocked(useReviewDuplicate).mockReturnValue({
     mutateAsync: vi.fn(),
     isPending: false,
@@ -969,6 +978,63 @@ describe("Prepaid remittance dashboard", () => {
     expect(notice).toHaveTextContent("800100")
     expect(
       within(notice).queryByRole("button", { name: "Count separately" })
+    ).not.toBeInTheDocument()
+  })
+
+  const DECIDED = {
+    id: "line-7",
+    gateway: "Cashfree",
+    transaction_id: "999999",
+    order_ref: null,
+    reference: "UTR-A",
+    amount: "976.40",
+    settlement_date: "2026-11-22T00:00:00Z",
+    decision: "confirm_duplicate",
+    reason: "looked identical",
+    decided_by: "Asha",
+    decided_at: "2026-11-23T04:30:00Z",
+  }
+
+  const decided = () => {
+    const mutateAsync = vi.fn().mockResolvedValue(undefined)
+    withStages({ possible_duplicates: { count: 0, amount: "0.00", decided: 1 } })
+    vi.mocked(useDuplicateDecisions).mockReturnValue(ok([DECIDED]) as never)
+    vi.mocked(useReopenDuplicate).mockReturnValue({
+      mutateAsync,
+      isPending: false,
+    } as never)
+    return mutateAsync
+  }
+
+  it("reopens a reviewed decision only with a reason", async () => {
+    permissions.add("reconciliation.adjust")
+    const user = userEvent.setup()
+    const mutateAsync = decided()
+    const notice = screen.getByTestId("possible-duplicates")
+    expect(notice).toHaveTextContent("No uploaded lines are waiting")
+    expect(notice).toHaveTextContent("1 reviewed decision.")
+    await user.click(within(notice).getByRole("button", { name: "Review" }))
+    for (const text of ["Duplicate (not counted)", "looked identical", "Asha"]) {
+      expect(notice).toHaveTextContent(text)
+    }
+    const button = within(notice).getByRole("button", { name: "Reopen review" })
+    expect(button).toBeDisabled()
+    const reason = within(notice).getByLabelText("Reason for reopening")
+    await user.type(reason, "   ")
+    expect(button).toBeDisabled()
+    await user.type(reason, "second payment")
+    await user.click(button)
+    expect(mutateAsync).toHaveBeenCalledWith({ id: "line-7", reason: "second payment" })
+  })
+
+  it("does not offer reopening to a read-only user", async () => {
+    const user = userEvent.setup()
+    decided()
+    const notice = screen.getByTestId("possible-duplicates")
+    await user.click(within(notice).getByRole("button", { name: "Review" }))
+    expect(notice).toHaveTextContent("looked identical")
+    expect(
+      within(notice).queryByRole("button", { name: "Reopen review" })
     ).not.toBeInTheDocument()
   })
 
