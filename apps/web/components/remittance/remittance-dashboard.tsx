@@ -66,6 +66,7 @@ import { BankPositionPanel } from "./bank-position"
 import { CashfreeSyncPanel } from "./cashfree-sync-panel"
 import { DrilldownFilters, DrilldownTotals } from "./drilldown-toolbar"
 import { ManualMatchDialog } from "./manual-match-dialog"
+import { PossibleDuplicates } from "./possible-duplicates"
 import { RecordDetailDialog, UnmatchedDetailDialog } from "./record-detail-dialog"
 import { ReconciliationTabs } from "./reconciliation-tabs"
 import { RemittanceReports } from "./remittance-reports"
@@ -174,6 +175,7 @@ const KPI_OF_DRILL: Record<RemittanceModule, Record<string, string>> = {
     unsettled: "unsettled",
     awaiting_bank: "awaiting_bank",
     unsettled_unknown: "unsettled_unknown",
+    gateway_unidentified: "gateway_unidentified",
   },
 }
 
@@ -693,6 +695,45 @@ function prepaidCards(s: RemittanceSummary): KpiCard[] {
       supporting: true,
     },
   ]
+}
+
+/** Prepaid orders nothing ties to a payment gateway. A breakdown of money
+ * already in the totals, never an extra amount and never "Cashfree unsettled".
+ */
+function GatewayCoverage({
+  summary,
+  onSelect,
+}: {
+  summary: RemittanceSummary
+  onSelect: (drill: string, title: string) => void
+}) {
+  const kpi = summary.kpis.gateway_unidentified
+  if (!kpi) return null
+  const count = Number(kpi.count)
+  const others = Number(kpi.other_unmapped_count ?? 0)
+  return (
+    <button
+      type="button"
+      className="hover:border-primary/50 bg-card w-full rounded-lg border p-3 text-left"
+      title={definitionOf("prepaid", "gateway_unidentified")}
+      data-testid="gateway-coverage"
+      onClick={() => onSelect("gateway_unidentified", "Gateway not identified")}
+    >
+      <span className="text-muted-foreground block text-sm font-medium">
+        Gateway not identified
+      </span>
+      <span className="block text-xl font-semibold tabular-nums">
+        {rupees(String(kpi.amount))}
+      </span>
+      <span className="text-muted-foreground block text-xs">
+        {plural(count, "paid prepaid order")} with no Cashfree transaction mapping.
+        Already included in Total Prepaid Collected, so do not add it again. Not counted
+        as Cashfree unsettled.
+        {others > 0 &&
+          ` Also without a mapping, but on a known gateway: ${plural(others, "order")} (${rupees(String(kpi.other_unmapped_amount))}).`}
+      </span>
+    </button>
+  )
 }
 
 /** The stage between "unsettled" and "in the bank", and how expected net is
@@ -1313,7 +1354,18 @@ export function RemittanceDashboard({ module }: Props) {
               {[false, true].map((supporting) => (
                 <React.Fragment key={String(supporting)}>
                 {supporting && !isCod && (
-                  <SettlementStages summary={summary} onSelect={selectKpi} />
+                  <>
+                    <SettlementStages summary={summary} onSelect={selectKpi} />
+                    <GatewayCoverage summary={summary} onSelect={selectKpi} />
+                    {Number(summary.kpis.possible_duplicates?.count ?? 0) > 0 && (
+                      <PossibleDuplicates
+                        filters={filters}
+                        count={Number(summary.kpis.possible_duplicates.count)}
+                        amount={String(summary.kpis.possible_duplicates.amount)}
+                        canAdjust={canAdjust}
+                      />
+                    )}
+                  </>
                 )}
                 <section
                   className="space-y-2"

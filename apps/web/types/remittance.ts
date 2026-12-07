@@ -404,6 +404,23 @@ export interface RemittanceFilters {
   q?: string
 }
 
+export interface DuplicateSide {
+  source: "api" | "upload"
+  transaction_id: string | null
+  order_ref: string | null
+  reference: string | null
+  amount: string
+  settlement_date: string | null
+}
+
+/** An uploaded line held out of totals until someone reviews it. */
+export interface PossibleDuplicate extends DuplicateSide {
+  id: string
+  gateway: string
+  why: string
+  resembles: DuplicateSide
+}
+
 export interface SettlementLot {
   gateway: string
   settlement_id: string

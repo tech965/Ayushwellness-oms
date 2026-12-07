@@ -47,6 +47,8 @@ export const COD_DEFINITIONS = {
 export const PREPAID_DEFINITIONS = {
   unsettled:
     "Cashfree transaction amounts, less completed refunds, on prepaid orders with no completed or unverified settlement line. Only captures since the synced settlement history began are counted; earlier ones are shown as unknown.",
+  gateway_unidentified:
+    "Paid prepaid orders with no Cashfree transaction mapping, no settlement line and only a platform name (Shopify or none) for a gateway. Part of the amount collected, not in addition to it.",
   unsettled_unknown:
     "Captured through Cashfree before the synced settlement history began and on no settlement line. It may or may not have settled.",
   awaiting_bank:

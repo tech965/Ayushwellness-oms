@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -256,6 +256,11 @@ class UploadPreview(BaseModel):
     sample_rows: list[list[str]]
     can_import: bool
     problems: list[str]
+
+
+class DuplicateReviewRequest(BaseModel):
+    decision: Literal["keep_separate", "confirm_duplicate"]
+    reason: str = Field(min_length=3, max_length=255)
 
 
 class ManualMatchRequest(BaseModel):

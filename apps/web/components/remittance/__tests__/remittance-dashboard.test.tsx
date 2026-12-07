@@ -19,6 +19,8 @@ import {
   useRematch,
   useReconciliationDetail,
   downloadDrilldownExport,
+  usePossibleDuplicates,
+  useReviewDuplicate,
 } from "@/services/remittance"
 
 const push = vi.fn()
@@ -39,6 +41,8 @@ vi.mock("@/services/remittance", () => ({
   useRemittanceReport: vi.fn(),
   useBankCredits: vi.fn(),
   useSettlementLots: vi.fn(),
+  usePossibleDuplicates: vi.fn(),
+  useReviewDuplicate: vi.fn(),
   useRemittanceUploads: vi.fn(),
   useRemittanceSources: vi.fn(),
   useCashfreeSyncStatus: vi.fn(),
@@ -234,6 +238,11 @@ function setup(summary: RemittanceSummary = COD_SUMMARY, records: unknown = unde
   vi.mocked(useRemittanceUnmatched).mockReturnValue(ok(undefined) as never)
   vi.mocked(useBankCredits).mockReturnValue(ok(undefined) as never)
   vi.mocked(useSettlementLots).mockReturnValue(ok(undefined) as never)
+  vi.mocked(usePossibleDuplicates).mockReturnValue(ok([]) as never)
+  vi.mocked(useReviewDuplicate).mockReturnValue({
+    mutateAsync: vi.fn(),
+    isPending: false,
+  } as never)
   vi.mocked(useRemittanceUploads).mockReturnValue(ok([]) as never)
   vi.mocked(useRemittanceSources).mockReturnValue(ok({ cod: [], prepaid: [] }) as never)
   vi.mocked(useCashfreeSyncStatus).mockReturnValue(ok(undefined) as never)
@@ -881,6 +890,88 @@ describe("Prepaid remittance dashboard", () => {
     expect(card("Unsettled Amount")).toHaveTextContent("No settlement history synced")
   })
 
+  it("shows orders with no identified gateway as part of the total, not extra", async () => {
+    const user = userEvent.setup()
+    withStages()
+    const coverage = screen.getByRole("button", { name: /^Gateway not identified/ })
+    expect(coverage).toHaveTextContent("₹1,000.00")
+    expect(coverage).toHaveTextContent("2 paid prepaid orders")
+    expect(coverage).toHaveTextContent("do not add it again")
+    expect(coverage).toHaveTextContent("known gateway: 1 order (₹300.00)")
+    // The three primary cards are as before.
+    expect(within(primary()).queryByText("Gateway not identified")).not.toBeInTheDocument()
+    expect(card("Total Prepaid Collected")).toHaveTextContent("₹7,000.00")
+    expect(screen.queryByTestId("possible-duplicates")).not.toBeInTheDocument()
+    await user.click(coverage)
+    expect(lastRecordsArgs()).toMatchObject({ kpi: "gateway_unidentified" })
+  })
+
+  const DUPLICATE = {
+    id: "line-9",
+    gateway: "Cashfree",
+    source: "upload",
+    transaction_id: null,
+    order_ref: null,
+    reference: "UTR-A",
+    amount: "976.40",
+    settlement_date: "2026-11-22T00:00:00Z",
+    why: "Same settlement reference and amount; transaction id missing or different",
+    resembles: {
+      source: "api",
+      transaction_id: "800100",
+      order_ref: "ShAAA",
+      reference: "UTR-A",
+      amount: "976.40",
+      settlement_date: "2026-11-22T00:00:00Z",
+    },
+  }
+
+  const flagged = () => {
+    const mutateAsync = vi.fn().mockResolvedValue(undefined)
+    withStages({ possible_duplicates: { count: 1, amount: "976.40" } })
+    vi.mocked(usePossibleDuplicates).mockReturnValue(ok([DUPLICATE]) as never)
+    vi.mocked(useReviewDuplicate).mockReturnValue({
+      mutateAsync,
+      isPending: false,
+    } as never)
+    return mutateAsync
+  }
+
+  it("flags possible duplicates for review and requires a reason", async () => {
+    permissions.add("reconciliation.adjust")
+    const user = userEvent.setup()
+    const mutateAsync = flagged()
+    const notice = screen.getByTestId("possible-duplicates")
+    expect(notice).toHaveTextContent("1 uploaded line (₹976.40)")
+    expect(notice).toHaveTextContent("Not included in any total")
+    await user.click(within(notice).getByRole("button", { name: "Review" }))
+    expect(notice).toHaveTextContent("Same settlement reference and amount")
+    expect(notice).toHaveTextContent("800100")
+    const count = within(notice).getByRole("button", { name: "Count separately" })
+    expect(count).toBeDisabled()
+    await user.type(
+      within(notice).getByLabelText("Reason for this decision"),
+      "second payment"
+    )
+    await user.click(count)
+    expect(mutateAsync).toHaveBeenCalledWith({
+      id: "line-9",
+      decision: "keep_separate",
+      reason: "second payment",
+    })
+  })
+
+  it("lets a read-only user see possible duplicates but not decide them", async () => {
+    const user = userEvent.setup()
+    flagged()
+    const notice = screen.getByTestId("possible-duplicates")
+    await user.click(within(notice).getByRole("button", { name: "Review" }))
+    expect(notice).toHaveTextContent("800100")
+    expect(
+      within(notice).queryByRole("button", { name: "Count separately" })
+    ).not.toBeInTheDocument()
+  })
+
   it("lists settlements with period, gateway status and bank status", () => {
     setup(PREPAID_SUMMARY)
     const lot = (id: string, status: string, bank_state: string, amount: string) => ({
@@ -1060,6 +1151,12 @@ const STAGE_KPIS = {
     expected_at: null,
   },
   cod_advances: { count: 1, amount: "119.45" },
+  gateway_unidentified: {
+    count: 2,
+    amount: "1000.00",
+    other_unmapped_count: 1,
+    other_unmapped_amount: "300.00",
+  },
 }
 
 const UNMATCHED = {

@@ -62,7 +62,10 @@ from app.services.remittance_common import (
     BANK_EXPORT_COLUMNS,
     BANK_MEASURES,
     BANK_SELECTORS,
+    CONFIRM_DUPLICATE,
+    DUPLICATE_REVIEW_KEY,
     FAILED_LINE_STATES,
+    KEEP_SEPARATE,
     STATUS_LABELS,
     SUCCESS_LINE_STATES,
     TOLERANCE,
@@ -87,6 +90,7 @@ from app.services.remittance_common import (
     evidence_from,
     export_value,
     fmt_dt,
+    held_upload_lines,
     is_successful,
     load_bank_evidence,
     load_ledger,
@@ -148,6 +152,8 @@ SELECTORS = {
     "unsettled": lambda r: r["cashfree_unsettled"] != 0,
     # The same, but captured before the synced settlement history began.
     "unsettled_unknown": lambda r: r["cashfree_unsettled_unknown"] != 0,
+    # Paid, with nothing saying which payment gateway took the money.
+    "gateway_unidentified": lambda r: r["gateway_unidentified"] != 0,
     # Reported settled by the gateway, not yet covered by a bank credit.
     "awaiting_bank": lambda r: r["awaiting_bank"] != 0,
     **BANK_SELECTORS,
@@ -181,6 +187,7 @@ MEASURES = {
         "Captured, settlement status unknown",
         lambda r: r["cashfree_unsettled_unknown"],
     ),
+    "gateway_unidentified": ("Gateway not identified", lambda r: r["gateway_unidentified"]),
     "awaiting_bank": ("Awaiting bank confirmation", lambda r: r["awaiting_bank"]),
     **BANK_MEASURES,
 }
@@ -715,7 +722,10 @@ class PrepaidRemittanceReconciliationService:
         adjustments: dict[uuid.UUID, Decimal] = defaultdict(lambda: ZERO)
         cashfree_txns: dict[uuid.UUID, dict[str, Decimal]] = defaultdict(dict)
         cashfree_txn_owner: dict[str, uuid.UUID] = {}  # txn id -> payment row
-        superseded = await superseded_upload_line_ids(self.session)
+        held = await held_upload_lines(self.session)
+        superseded = set(held)
+        # An order with a line awaiting review is neither settled nor unsettled.
+        under_review = {h.line.matched_order_id for h in held.values() if h.needs_review}
         for part in chunks(order_ids):
             ids = list(part)
             for order_id, payment_id, txn_id, amount in (
@@ -903,7 +913,7 @@ class PrepaidRemittanceReconciliationService:
             open_amount = ZERO
             # A line that names none of these captures (matched by order
             # reference, say) cannot be attributed, so nothing is called open.
-            if captured and not line_ids - set(captures):
+            if captured and order.id not in under_review and not line_ids - set(captures):
                 open_amount = sum(
                     (
                         amount
@@ -950,6 +960,18 @@ class PrepaidRemittanceReconciliationService:
                         ZERO if covered_by_history else open_amount
                     ),
                     "awaiting_bank": money(max(settled - confirmed, ZERO)),
+                    # No Cashfree mapping and only a platform name: the gateway
+                    # is unknown. A breakdown of gross, never an extra amount.
+                    "gateway_unidentified": money(
+                        gross
+                        if captured
+                        and not captures
+                        and not lines
+                        and not unverified
+                        and gateway in ("Shopify", "Not recorded")
+                        else ZERO
+                    ),
+                    "has_cashfree_mapping": bool(captures),
                     "customer_name": order.customer.full_name if order.customer else None,
                     "gateway": gateway,
                     "gateway_transaction_id": ", ".join(txns) or None,
@@ -1045,6 +1067,71 @@ class PrepaidRemittanceReconciliationService:
                 or term in (r["customer_name"] or "").casefold()
             ]
         return sorted(out, key=lambda r: (r["order_datetime"], str(r["order_id"])), reverse=True)
+
+    async def possible_duplicates(self, f: Filters) -> list[dict]:
+        """Uploaded lines held out of totals until someone reviews them, by
+        settlement date (undated ones always listed) and gateway filter."""
+
+        def view(line: GatewaySettlementLine) -> dict[str, Any]:
+            return {
+                "source": line.source,
+                "transaction_id": line.gateway_transaction_id,
+                "order_ref": line.order_ref,
+                "reference": line.settlement_reference,
+                "settlement_id": line.cf_settlement_id,
+                "gross_amount": (
+                    money(dec(line.gross_amount)) if line.gross_amount is not None else None
+                ),
+                "amount": money(dec(line.net_amount)),
+                "settlement_date": line.settlement_date,
+                "transaction_date": line.transaction_date,
+            }
+
+        gateway = f.gateway.strip().casefold() if f.gateway else None
+        rows = []
+        for item in (await held_upload_lines(self.session)).values():
+            line, when = item.line, item.line.settlement_date
+            if not item.needs_review:
+                continue
+            if gateway and _gateway_name(line.gateway).casefold() != gateway:
+                continue
+            if when and ((f.date_from and when < f.date_from) or (f.date_to and when > f.date_to)):
+                continue
+            rows.append(
+                {
+                    "id": line.id,
+                    "gateway": _gateway_name(line.gateway),
+                    "why": item.reason,
+                    **view(line),
+                    "resembles": view(item.other),
+                }
+            )
+        return sorted(rows, key=lambda r: str(r["id"]))
+
+    async def review_duplicate(
+        self, line_id: uuid.UUID, *, decision: str, reason: str, user: User
+    ) -> None:
+        """Record a person's decision on a held line. `keep_separate` counts it
+        again; `confirm_duplicate` leaves it out. The row is kept either way."""
+        if decision not in (KEEP_SEPARATE, CONFIRM_DUPLICATE):
+            raise ValidationError("Unknown decision.")
+        item = (await held_upload_lines(self.session)).get(line_id)
+        if item is None or not item.needs_review:
+            raise ValidationError("This line is not waiting for duplicate review.")
+        line = item.line
+        line.raw_row = {
+            **(line.raw_row or {}),
+            DUPLICATE_REVIEW_KEY: {"decision": decision, "reason": reason, "by": str(user.id)},
+        }
+        await audit(
+            self.session,
+            user,
+            "remittance.prepaid.duplicate_review",
+            "gateway_settlement_line",
+            line.id,
+            new={"decision": decision, "reason": reason, "resembles": str(item.other.id)},
+        )
+        await self.session.commit()
 
     async def _ids_in_settlement(self, txn_ids: set[str]) -> set[str]:
         """Cashfree payment ids that appear on a settlement line which is
@@ -1431,6 +1518,24 @@ class PrepaidRemittanceReconciliationService:
         kpis["awaiting_bank"] = {
             "count": len(awaiting),
             "amount": total(awaiting, "awaiting_bank"),
+        }
+        unidentified = [r for r in records if SELECTORS["gateway_unidentified"](r)]
+        other_unmapped = [
+            r
+            for r in paid
+            if not r["has_cashfree_mapping"] and not SELECTORS["gateway_unidentified"](r)
+        ]
+        kpis["gateway_unidentified"] = {
+            "count": len(unidentified),
+            "amount": total(unidentified, "gateway_unidentified"),
+            # Also without a Cashfree mapping, but the gateway is known.
+            "other_unmapped_count": len(other_unmapped),
+            "other_unmapped_amount": total(other_unmapped, "gross_amount"),
+        }
+        duplicates = await self.possible_duplicates(f)
+        kpis["possible_duplicates"] = {
+            "count": len(duplicates),
+            "amount": money(sum((d["amount"] for d in duplicates), ZERO)),
         }
         kpis["upcoming_settlement"] = await self._upcoming_settlement(f)
         kpis["cod_advances"] = {
@@ -1972,6 +2077,39 @@ class PrepaidRemittanceReconciliationService:
                     round_pct(g["completion_percent"]),
                 ]
             )
+        # Added only when something is flagged, so a normal export is unchanged.
+        duplicates = await self.possible_duplicates(f)
+        if duplicates:
+            held = wb.create_sheet("Possible duplicates")
+            held.append(
+                [
+                    "Gateway",
+                    "Transaction ID",
+                    "Order reference",
+                    "Settlement reference",
+                    "Net amount (not counted)",
+                    "Settlement date",
+                    "Why flagged",
+                    "Resembles: source",
+                    "Resembles: transaction ID",
+                    "Resembles: settlement reference",
+                ]
+            )
+            for d in duplicates:
+                held.append(
+                    [
+                        d["gateway"],
+                        d["transaction_id"],
+                        d["order_ref"],
+                        d["reference"],
+                        float(d["amount"]),
+                        fmt_dt(d["settlement_date"]),
+                        d["why"],
+                        d["resembles"]["source"],
+                        d["resembles"]["transaction_id"],
+                        d["resembles"]["reference"],
+                    ]
+                )
         sd = wb.create_sheet("Settlement-date-wise")
         sd.append(
             [
