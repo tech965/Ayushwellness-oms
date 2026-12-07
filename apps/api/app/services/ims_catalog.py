@@ -169,10 +169,21 @@ UNCLASSIFIED_SKUS: dict[str, str] = {}
 BUNDLE_SKUS = frozenset({"GTDT-BDL1", "SHJT-VJR-1"})
 
 
+def flavour_skus() -> frozenset[str]:
+    """SKUs of the three Herbal Masala flavours."""
+    return frozenset(
+        sku for group in CURATED_CATALOG[HERBAL_MASALA] for sku, _ in group["skus"]
+    )
+
+
 def is_bundle(name: str | None, sku: str | None = None, category: str | None = None) -> bool:
-    """True for a bundle / kit / combo listing: the catalogue's own title rule
-    (`_is_bundle_or_kit`) plus the known bundle SKUs and the Kits & Combos
-    category. SQL form: `ims_service.bundle_condition`."""
+    """True for a listing the IMS does not stock: a bundle / kit / combo (the
+    catalogue's own title rule `_is_bundle_or_kit`, the known bundle SKUs and
+    the Kits & Combos category), or a Herbal Masala listing that is not one of
+    the three flavours (the generic listing and "Bulk Order"). SQL form:
+    `ims_service.bundle_condition`."""
+    if "herbal masala" in (name or "").lower() and (sku or "") not in flavour_skus():
+        return True
     return bool(
         (sku or "").strip().upper() in BUNDLE_SKUS
         or _is_bundle_or_kit(name or "")
