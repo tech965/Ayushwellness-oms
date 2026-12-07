@@ -192,3 +192,11 @@ async def make_authenticated_client():
         )
 
     return _factory
+
+
+@pytest.fixture(autouse=True)
+def _box_inventory_automation_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """OMS box inventory automation is OFF by default in the application. The
+    existing dispatch and RTO tests describe what happens when it is switched on;
+    the tracking-only tests switch it off again, and the default is asserted."""
+    monkeypatch.setattr(settings, "OMS_BOX_INVENTORY_AUTOMATION_ENABLED", True)

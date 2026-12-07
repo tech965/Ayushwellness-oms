@@ -85,6 +85,17 @@ class StockInRequest(BaseModel):
     notes: str | None = Field(default=None, max_length=2000)
 
 
+class SkuCreateRequest(BaseModel):
+    sku: str = Field(min_length=1, max_length=120)
+    name: str = Field(min_length=1, max_length=300)
+    category: str | None = Field(default=None, max_length=255)
+
+
+class SkuStatusRequest(BaseModel):
+    is_active: bool
+    reason: str | None = Field(default=None, max_length=500)
+
+
 class BulkStockLine(BaseModel):
     warehouse_id: uuid.UUID
     item_id: uuid.UUID

@@ -13,8 +13,12 @@ export function formatDate(iso: string): string {
   return format(parseISO(iso), "d MMM yyyy")
 }
 
+/** Date and time in IST, whatever time zone the browser is set to. */
 export function formatDateTime(iso: string): string {
-  return format(parseISO(iso), "d MMM yyyy, h:mm a")
+  const instant = parseISO(iso)
+  // date-fns formats in the browser's zone: shift so that reads as IST.
+  const ist = new Date(instant.getTime() + (instant.getTimezoneOffset() + 330) * 60_000)
+  return format(ist, "d MMM yyyy, h:mm a")
 }
 
 /** A rate over a zero denominator is undefined, not 0%: show "—". A real

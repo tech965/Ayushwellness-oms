@@ -321,8 +321,8 @@ class ShipmentService:
         """
         shipment = await self.get_shipment(shipment_id)
 
-        nimbuspost = source.startswith("nimbuspost")
-        if nimbuspost:
+        courier = source.startswith(("nimbuspost", "shiprocket"))
+        if courier:
             # One writer at a time per shipment (webhook deliveries and the
             # shipment sync), so "check, then insert" cannot race.
             await self.session.execute(
@@ -339,7 +339,7 @@ class ShipmentService:
             ignore_source=NIMBUSPOST_SYNC_SOURCE if source == "nimbuspost_webhook" else None,
         )
         if duplicate is not None:
-            if nimbuspost:
+            if courier:
                 await self.session.commit()  # release the shipment lock
             return duplicate, False
 

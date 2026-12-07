@@ -624,3 +624,31 @@ async def test_api_needs_ims_read_and_writes_nothing(
     assert "rto-products_" in rto.headers["content-disposition"]
     assert await stock_state(world) == before
     assert (await db_session.execute(select(Shipment))).scalars().all() == []
+
+
+async def test_inactive_sku_leaves_the_order_quantities_and_unknown_ones_show_registration(
+    world: World, db_session
+):
+    from app.models.ims_sku import SOURCE_MANUAL, SOURCE_SYNCED, ImsSku
+
+    both = [(PAAN, 4), (ARJUNA, 5), ("MYSTERY", 2)]
+    await load(courier_order("AWL1", "A1", both, delivered=stamp(D)))
+    await shop(shop_order(
+        "AWL1", [(1, PAAN, 4), (2, ARJUNA, 5), (3, "MYSTERY", 2)], [(["A1"], {1: 4, 2: 5, 3: 2})]))
+    before = await stock_state(world)
+    first = await report(world, D, D)
+    assert units(product(first, "Paan Flavour")) == {"Outer": 4}
+    assert first["inactive_skus"] == []
+    assert [(u["sku"], u["registered"]) for u in first["unknown_skus"]] == [("MYSTERY", False)]
+
+    db_session.add_all([
+        ImsSku(sku=PAAN, sku_key=PAAN.casefold(), name="Paan", source=SOURCE_SYNCED, is_active=False),
+        ImsSku(sku="MYSTERY", sku_key="mystery", name="Mystery", source=SOURCE_MANUAL),
+    ])
+    await db_session.commit()
+    after = await report(world, D, D)
+    assert product(after, "Paan Flavour")["units"] == []  # deactivated: out of the totals
+    assert units(product(after, "Arjuna Plus Tablets")) == {"Bottle": 5}  # others unchanged
+    assert after["inactive_skus"] == [{"sku": PAAN, "packs": 4}]  # shown, not lost
+    assert [(u["sku"], u["registered"]) for u in after["unknown_skus"]] == [("MYSTERY", True)]
+    assert await stock_state(world) == before  # no stock or history touched

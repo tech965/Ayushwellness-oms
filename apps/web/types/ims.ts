@@ -303,6 +303,8 @@ export interface LedgerShipment {
   courier_status: string
   courier_event_at: string | null
   source: string
+  sold_skus?: string[]
+  reconciliation?: boolean
 }
 
 export interface NamedLocation {
@@ -465,8 +467,8 @@ export const MOVEMENT_LABELS: Record<string, string> = {
   adjustment_out: "Adjustment (−)",
   damaged: "Damaged",
   missing: "Missing",
-  shipment_out: "Customer shipment (Out for Delivery)",
-  shipment_return_in: "Customer return received",
+  shipment_out: "Auto deduction · Courier pickup",
+  shipment_return_in: "RTO restoration · staff confirmed",
 }
 
 export const ADJUSTMENT_TYPES = [

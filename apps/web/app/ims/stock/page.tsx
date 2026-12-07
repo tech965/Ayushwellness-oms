@@ -26,7 +26,7 @@ import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, Table
 import { Textarea } from "@/components/ui/textarea"
 import { getApiErrorMessage } from "@/lib/api-client"
 import { useAuth } from "@/lib/auth-context"
-import { newIdempotencyKey, useCategoryOptions, useStock, useStockInward } from "@/services/ims"
+import { newIdempotencyKey, useAdjust, useCategoryOptions, useStock, useStockInward } from "@/services/ims"
 import type { ImsItem } from "@/types/ims"
 
 interface StockRow {
@@ -38,6 +38,15 @@ interface StockRow {
 
 const wholeNumber = (v: string) => (/^\d+$/.test(v) ? Number(v) : 0)
 
+/** Why stock is taken out. Each maps to an adjustment type the server always
+ * treats as an outgoing movement, so it can only ever reduce stock. */
+const REMOVE_REASONS = [
+  { value: "damaged", label: "Damaged" },
+  { value: "missing", label: "Missing / lost" },
+  { value: "decrease", label: "Count correction (reduce)" },
+] as const
+type Mode = "add" | "remove"
+
 /** Add stock for one or many products in the catalogue at once -- picking an
  * item resolves (and, if needed, creates) its IMS identity row before the
  * stock-in call, so a product that has never been touched by the IMS is still
@@ -45,6 +54,10 @@ const wholeNumber = (v: string) => (/^\d+$/.test(v) ? Number(v) : 0)
  * list and failed ones stay for a retry. */
 function AddStockDialog({ onClose }: { onClose: () => void }) {
   const inward = useStockInward()
+  const adjust = useAdjust()
+  const [mode, setMode] = React.useState<Mode>("add")
+  const [removeReason, setRemoveReason] = React.useState<string>("")
+  const removing = mode === "remove"
   const [rows, setRows] = React.useState<StockRow[]>([])
   const [pick, setPick] = React.useState(false)
   const [wh, setWh] = React.useState<string>()
@@ -52,7 +65,7 @@ function AddStockDialog({ onClose }: { onClose: () => void }) {
   const [notes, setNotes] = React.useState("")
   const [saving, setSaving] = React.useState(false)
   const [attempted, setAttempted] = React.useState(false)
-  const invalid = !wh || !rows.length || rows.some((r) => wholeNumber(r.quantity) <= 0) || saving
+  const invalid = !wh || !rows.length || rows.some((r) => wholeNumber(r.quantity) <= 0) || (removing && !removeReason) || saving
 
   function addItem(item: ImsItem) {
     if (rows.some((r) => r.item.id === item.id)) {
@@ -73,14 +86,24 @@ function AddStockDialog({ onClose }: { onClose: () => void }) {
     // One at a time, so a failure is tied to its row.
     for (const row of rows) {
       try {
-        const a = await inward.mutateAsync({
-          idempotency_key: row.key,
-          warehouse_id: wh,
-          item_id: row.item.id,
-          quantity: wholeNumber(row.quantity),
-          reason: "Stock received",
-          notes: combinedNotes || null,
-        })
+        const a = removing
+          ? await adjust.mutateAsync({
+              idempotency_key: row.key,
+              warehouse_id: wh,
+              item_id: row.item.id,
+              adjustment_type: removeReason,
+              quantity: wholeNumber(row.quantity),
+              reason: REMOVE_REASONS.find((r) => r.value === removeReason)?.label ?? "Stock removed",
+              notes: combinedNotes || null,
+            })
+          : await inward.mutateAsync({
+              idempotency_key: row.key,
+              warehouse_id: wh,
+              item_id: row.item.id,
+              quantity: wholeNumber(row.quantity),
+              reason: "Stock received",
+              notes: combinedNotes || null,
+            })
         saved.push(a.reference_no)
       } catch (e) {
         failed.push({ ...row, error: getApiErrorMessage(e) })
@@ -89,7 +112,8 @@ function AddStockDialog({ onClose }: { onClose: () => void }) {
     setSaving(false)
     setRows(failed)
     if (saved.length) {
-      toast.success(saved.length === 1 ? `Stock added (${saved[0]}).` : `Stock added for ${saved.length} products.`)
+      const done = removing ? "removed" : "added"
+      toast.success(saved.length === 1 ? `Stock ${done} (${saved[0]}).` : `Stock ${done} for ${saved.length} products.`)
     }
     if (failed.length) toast.error(`${failed.length} of ${rows.length} could not be saved.`)
     else onClose()
@@ -99,10 +123,31 @@ function AddStockDialog({ onClose }: { onClose: () => void }) {
     <Dialog open onOpenChange={(o) => !o && !saving && onClose()}>
       <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-xl">
         <DialogHeader>
-          <DialogTitle>Add stock</DialogTitle>
-          <DialogDescription>Record stock receipts for one or many products. Every addition is kept in the inventory movement history.</DialogDescription>
+          <DialogTitle>{removing ? "Remove stock" : "Add stock"}</DialogTitle>
+          <DialogDescription>
+            {removing
+              ? "Take stock out for one or many products (damaged, missing or a count correction). It can never go below zero, and every removal is kept in the inventory movement history."
+              : "Record stock receipts for one or many products. Every addition is kept in the inventory movement history."}
+          </DialogDescription>
         </DialogHeader>
         <div className="space-y-3">
+          {/* Fixed after a save attempt: a retry repeats the same entries. */}
+          <div role="radiogroup" aria-label="Stock action" className="grid grid-cols-2 gap-1 rounded-md border p-1">
+            {(["add", "remove"] as const).map((m) => (
+              <Button
+                key={m}
+                type="button"
+                role="radio"
+                aria-checked={mode === m}
+                size="sm"
+                variant={mode === m ? "default" : "ghost"}
+                disabled={saving || attempted}
+                onClick={() => setMode(m)}
+              >
+                {m === "add" ? "Add stock" : "Remove stock"}
+              </Button>
+            ))}
+          </div>
           <div className="space-y-1">
             <Label>Warehouse / location</Label>
             {/* Fixed after a save attempt: a retry repeats the same receipt. */}
@@ -148,6 +193,25 @@ function AddStockDialog({ onClose }: { onClose: () => void }) {
               <Plus className="size-4" /> {rows.length ? "Add another product" : "Search product or SKU…"}
             </Button>
           </div>
+          {removing && (
+            <div className="space-y-1">
+              <Label htmlFor="remove-stock-reason">Reason</Label>
+              <select
+                id="remove-stock-reason"
+                className="border-input bg-background h-9 w-full rounded-md border px-3 text-sm"
+                value={removeReason}
+                disabled={saving || attempted}
+                onChange={(e) => setRemoveReason(e.target.value)}
+              >
+                <option value="">Select a reason…</option>
+                {REMOVE_REASONS.map((r) => (
+                  <option key={r.value} value={r.value}>
+                    {r.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
           <div className="space-y-1">
             <Label htmlFor="add-stock-ref">Reference number (optional)</Label>
             <Input id="add-stock-ref" value={reference} onChange={(e) => setReference(e.target.value)} maxLength={120} />
@@ -159,7 +223,15 @@ function AddStockDialog({ onClose }: { onClose: () => void }) {
         </div>
         <DialogFooter>
           <Button disabled={invalid} onClick={save}>
-            {saving ? "Saving…" : rows.length > 1 ? `Save ${rows.length} stock entries` : "Save stock entry"}
+            {saving
+              ? "Saving…"
+              : removing
+                ? rows.length > 1
+                  ? `Remove stock for ${rows.length} products`
+                  : "Remove stock"
+                : rows.length > 1
+                  ? `Save ${rows.length} stock entries`
+                  : "Save stock entry"}
           </Button>
         </DialogFooter>
         <ItemPickerDialog open={pick} onOpenChange={setPick} onPick={addItem} warehouseId={wh} kinds={["finished"]} />

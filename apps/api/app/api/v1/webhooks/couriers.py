@@ -51,6 +51,13 @@ from app.integrations.nimbuspost.normalizer import extract_webhook_identifiers
 from app.integrations.nimbuspost.webhooks import verify_webhook_signature
 from app.models.integration import IntegrationCode
 from app.repositories.integration import IntegrationRepository
+from app.services.courier_activity_service import record_duplicate
+from app.services.courier_recovery_service import (
+    INGESTION_OFF,
+    UNMATCHED,
+    claim,
+    courier_may_retry,
+)
 from app.services.nimbuspost_webhook_service import NimbusPostWebhookService
 from app.services.webhook_service import WebhookService
 
@@ -119,8 +126,18 @@ async def receive_nimbuspost_webhook(
         external_resource_id=resource_id,
     )
     event_id = event.id
-    if not created:
+    # A repeat of a delivery that failed or was interrupted is the courier's
+    # retry. Only the caller that claims it processes it.
+    if not created and not (
+        courier_may_retry(event)
+        and await claim(session, event_id, event.status, event.retry_count)
+    ):
         logger.info("nimbuspost_webhook_duplicate_ignored", webhook_event_id=str(event_id))
+        await record_duplicate(session, event_id, "NimbusPost")
+        return {"success": True}
+    if not settings.COURIER_TRACKING_INGESTION_ENABLED:
+        # Kept for review; nothing is applied.
+        await webhook_service.mark_ignored(event_id, reason=f"{UNMATCHED}{INGESTION_OFF}")
         return {"success": True}
 
     if event_type not in _SUPPORTED_EVENTS:

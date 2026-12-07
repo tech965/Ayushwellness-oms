@@ -152,6 +152,17 @@ class Settings(BaseSettings):
     # at or below this total quantity.
     IMS_DEFAULT_LOW_STOCK_THRESHOLD: int = 10
     IMS_CATALOG_CACHE_SECONDS: int = 300
+    # --- Courier tracking: three separate controls ---
+    # 1. Store and apply courier tracking (webhooks and refresh). Off: webhook
+    #    deliveries are kept for review but nothing is applied.
+    COURIER_TRACKING_INGESTION_ENABLED: bool = True
+    # 2. OMS box inventory: courier tracking deducts dispatched boxes and opens
+    #    RTO records. OFF by default (tracking-only). To restore the earlier
+    #    automatic behaviour, set true on the API AND the worker.
+    OMS_BOX_INVENTORY_AUTOMATION_ENABLED: bool = False
+    # 3. IMS warehouse 402 stock is IMS_SHIPMENT_STOCK_ENABLED below.
+    # Scheduled Shiprocket tracking refresh. Calls Shiprocket; off by default.
+    SHIPROCKET_TRACKING_SCHEDULE_ENABLED: bool = False
     # --- Automatic warehouse 402 stock from Shiprocket shipments ---
     # OFF by default. Stock moves only when ALL of these are satisfied (and
     # SHOPIFY_LIVE_MODE is off, and warehouse 402 is active); otherwise the
@@ -162,6 +173,9 @@ class Settings(BaseSettings):
     # ISO-8601 WITH a time zone, e.g. 2026-12-05T09:00:00+05:30 -- the moment
     # of the physical warehouse 402 count. Blank or invalid keeps it off.
     IMS_SHIPMENT_STOCK_START_AT: str = ""
+    # ISO-8601 WITH a time zone: when the physical count was finished. The start
+    # time may not be earlier than this.
+    IMS_SHIPMENT_STOCK_COUNT_AT: str = ""
     # Reference of the approved physical stock count taken at the start time.
     IMS_SHIPMENT_STOCK_COUNT_REFERENCE: str = ""
     # Set true only after checking SHOPIFY_LIVE_MODE on the API AND the worker.

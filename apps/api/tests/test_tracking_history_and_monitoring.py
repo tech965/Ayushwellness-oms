@@ -283,7 +283,7 @@ async def test_history_import_stores_events_and_missing_dates_only(db_session):
     assert (added, filled) == (6, 1)
     await db_session.refresh(shipment)
     await db_session.refresh(variant)
-    assert shipment.pickup_date == datetime(2025, 6, 2, 10, tzinfo=UTC)
+    assert shipment.pickup_date == datetime(2025, 6, 2, 4, 30, 0, tzinfo=UTC)
     assert shipment.actual_delivery_date == known_delivery
     assert shipment.current_status == ShipmentStatus.DELIVERED  # status untouched
     assert variant.available_quantity == 50  # no OMS stock change

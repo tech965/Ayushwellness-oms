@@ -15,7 +15,7 @@ it doesn't map to a known `ShipmentStatus` enum value (spec §14).
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
 from app.models.enums import PaymentType, ShipmentStatus
@@ -79,6 +79,8 @@ def _parse_datetime(value: str | None) -> datetime | None:
         # stripped, GET /shipments' `created_at` too (e.g. "18th Dec 2025
         # 03:52 PM" -> "18 Dec 2025 03:52 PM").
         "%d %b %Y %I:%M %p",
+        # The `current_timestamp` shape in Shiprocket's published webhook sample.
+        "%d %m %Y %H:%M:%S",
     ):
         try:
             return datetime.strptime(normalized, fmt)
@@ -88,6 +90,24 @@ def _parse_datetime(value: str | None) -> datetime | None:
         return datetime.fromisoformat(normalized.replace("Z", "+00:00"))
     except ValueError:
         return None
+
+
+# The zone of a Shiprocket tracking time that carries none. Shiprocket's public
+# documentation does not state it (checked Dec 2026); this OMS reads it as IST,
+# as the delivery reports already do. Confirm against a live scan before relying
+# on it for stock (docs/inventory/warehouse-402-shipment-stock.md).
+SHIPROCKET_NAIVE_ZONE = timezone(timedelta(hours=5, minutes=30), "IST")
+
+
+def tracking_time(value: str | None) -> datetime | None:
+    """A tracking scan time as an aware UTC instant, whatever time zone this
+    process or its database runs in. A time with its own offset keeps it."""
+    parsed = _parse_datetime(value)
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=SHIPROCKET_NAIVE_ZONE)
+    return parsed.astimezone(UTC)
 
 
 # --- Tracking (pull) ------------------------------------------------------
@@ -115,13 +135,22 @@ class ShiprocketTrackingNormalizer:
     """
 
     def normalize_event(self, raw: dict[str, Any]) -> dict[str, Any]:
-        raw_status = raw.get("status") or raw.get("current_status") or raw.get("activity") or ""
+        # In `GET .../track/awb` scans, `status` is the carrier's own code
+        # (e.g. "X-PPOM") and `sr-status-label` is Shiprocket's meaning. The
+        # label wins whenever it is one this OMS understands.
+        label = str(raw.get("sr-status-label") or "").strip().replace("_", " ")
+        if normalize_shipment_status(label) is not None:
+            raw_status = label
+        else:
+            raw_status = (
+                raw.get("status") or raw.get("current_status") or raw.get("activity") or ""
+            )
         return {
             "external_event_id": (str(raw["id"]) if raw.get("id") is not None else None),
             "status": raw_status,
             "mapped_status": normalize_shipment_status(raw_status),
             "location": raw.get("location"),
-            "event_timestamp": _parse_datetime(raw.get("date") or raw.get("timestamp")),
+            "event_timestamp": tracking_time(raw.get("date") or raw.get("timestamp")),
             "description": raw.get("activity") or raw.get("sr-status-label") or raw_status or None,
             "courier_name": raw.get("courier_name"),
             # Never confirmed present in a sampled `shipment_track_activities`
@@ -237,7 +266,7 @@ class ShiprocketWebhookTrackingNormalizer:
             "status": raw_status or "",
             "mapped_status": normalize_shipment_status(raw_status),
             "location": _first_present(raw, "current_location", "location", "city"),
-            "event_timestamp": _parse_datetime(
+            "event_timestamp": tracking_time(
                 _first_present(raw, "current_timestamp", "updated_at", "status_updated_at", "date")
             ),
             "description": _first_present(raw, "current_status_label", "activity") or raw_status,

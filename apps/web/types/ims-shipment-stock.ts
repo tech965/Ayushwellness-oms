@@ -9,6 +9,12 @@ export type ShipmentStockStatus =
   | "not_eligible"
 
 export interface ShipmentStockActivation {
+  controls?: {
+    courier_tracking_ingestion: boolean
+    oms_box_inventory: boolean
+    warehouse_402_stock: boolean
+  }
+  count_at?: string | null
   active: boolean
   blockers: string[]
   start_at: string | null
@@ -25,6 +31,7 @@ export interface ShipmentStockRow {
   reason_code: string | null
   reason_detail: {
     skus?: string[]
+    statuses?: string[]
     product?: string
     products?: { product: string; available: number; required: number }[]
   } | null
@@ -273,4 +280,103 @@ export interface SkuRule {
     count_unit: string
     approved_at: string | null
   }[]
+}
+
+export interface CourierDelivery {
+  webhook_event_id: string
+  courier: string
+  awb: string | null
+  courier_order: string | null
+  courier_status: string | null
+  received_at: string | null
+  outcome: "matched" | "unmatched" | "failed" | "stale" | "ignored" | "pending"
+  reason: string | null
+  attempts: number
+  automatic_retry: boolean
+  can_link: boolean
+  deliveries?: number
+}
+
+export interface CourierEventRow {
+  shipment_id: string
+  order_number: string | null
+  awb: string | null
+  courier: string
+  status: string
+  meaning: string | null
+  event_at: string | null
+  received_at: string | null
+  stock_status: string | null
+  reason_code: string | null
+}
+
+export interface WaitingParcel {
+  shipment_id: string
+  order_number: string | null
+  awb: string | null
+  courier_status: string
+  stock_status: string | null
+  reason_code: string | null
+}
+
+export interface CourierActivity {
+  counts: {
+    deductions: number
+    restorations: number
+    blocked: number
+    needs_review: number
+    pending_contents: number
+    pending_returns: number
+    unmatched: number
+    failed: number
+    stale: number
+    open_deliveries: number
+    duplicates_7_days: number
+    other_source_events: number
+  }
+  courier_events: CourierEventRow[]
+  webhooks: CourierDelivery[]
+  unmatched: CourierDelivery[]
+  pending_contents: WaitingParcel[]
+  pending_returns: WaitingParcel[]
+  linked: LinkedAwb[]
+  page_size: number
+}
+
+export interface LinkedAwb {
+  shipment_id: string
+  awb: string | null
+  order_number: string | null
+  linked_at: string | null
+  can_unlink: boolean
+}
+
+export interface LinkShipment {
+  shipment_id: string
+  reference: string | null
+  shiprocket_shipment_id: string | null
+  awb: string | null
+  courier_status: string
+  source: string
+  contents: { sku: string; quantity: number }[]
+  contents_confirmed_at: string | null
+  selectable: boolean
+  why_not: string | null
+}
+
+export interface LinkCandidates {
+  awb: string
+  order: { id: string; order_number: string; status: string; cancelled: boolean }
+  order_items: { sku: string; product_name: string; quantity: number }[]
+  shipments: LinkShipment[]
+  can_create_new: boolean
+}
+
+export interface ReplayResult {
+  applied: number
+  unmatched: number
+  failed: number
+  skipped: number
+  reason: string | null
+  shipment_id: string | null
 }

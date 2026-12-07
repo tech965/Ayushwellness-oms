@@ -37,10 +37,21 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.logging import get_logger
 from app.db.session import get_db
-from app.integrations.shiprocket.webhooks import extract_body_token, verify_webhook_token
+from app.integrations.shiprocket.webhooks import (
+    extract_body_token,
+    verify_webhook_token,
+    without_body_token,
+)
 from app.integrations.shopify.live_webhooks import process_live_webhook
 from app.models.integration import IntegrationCode
 from app.repositories.integration import IntegrationRepository
+from app.services.courier_activity_service import record_duplicate
+from app.services.courier_recovery_service import (
+    INGESTION_OFF,
+    UNMATCHED,
+    claim,
+    courier_may_retry,
+)
 from app.services.live_shiprocket import handle_tracking_webhook
 from app.services.shiprocket_webhook_service import ShiprocketWebhookService
 from app.services.webhook_service import WebhookService
@@ -118,6 +129,10 @@ async def receive_shiprocket_tracking_webhook(
         )
         return {"success": True}
 
+    # The shared secret has served its purpose: it is never stored with the
+    # delivery.
+    payload = without_body_token(payload)
+
     integration = await IntegrationRepository(session).get_by_code(IntegrationCode.SHIPROCKET)
     if integration is None:
         raise HTTPException(status_code=404, detail="Shiprocket integration is not configured.")
@@ -143,8 +158,18 @@ async def receive_shiprocket_tracking_webhook(
     # context (`MissingGreenlet`). That masked the real processing error
     # with an unrelated crash and left the `WebhookEvent` stuck PROCESSING.
     event_id = event.id
-    if not created:
+    # A repeat of a delivery that failed or was interrupted is the courier's
+    # retry. Only the caller that claims it processes it.
+    if not created and not (
+        courier_may_retry(event)
+        and await claim(session, event_id, event.status, event.retry_count)
+    ):
         logger.info("shiprocket_webhook_duplicate_ignored", webhook_event_id=str(event_id))
+        await record_duplicate(session, event_id, "Shiprocket")
+        return {"success": True}
+    if not settings.COURIER_TRACKING_INGESTION_ENABLED:
+        # Kept for review; nothing is applied.
+        await webhook_service.mark_ignored(event_id, reason=f"{UNMATCHED}{INGESTION_OFF}")
         return {"success": True}
 
     await webhook_service.mark_processing(event_id)

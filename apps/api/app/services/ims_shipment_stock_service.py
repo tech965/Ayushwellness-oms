@@ -4,11 +4,14 @@ Rules (see docs/inventory/warehouse-402-shipment-stock.md):
 
 * OFF unless `activation_blockers` is empty. While off, the tracking pipeline
   never reaches the database through this module.
-* Deduct once, on a persisted courier OUT FOR DELIVERY event, only the
-  staff-confirmed contents of that AWB, converted by approved SKU rules.
-  All products of a shipment move together or not at all.
-* Delivered without Out for Delivery, NDR and every doubtful case deduct
-  nothing; they are flagged for a person.
+* Deduct once, on a persisted, courier-timed PICKUP event (the courier has
+  taken the parcel; else the first courier-timed Out for Delivery), only the
+  staff-confirmed contents of that AWB, converted by approved SKU rules. All
+  products of a shipment move together or not at all.
+* Out for Delivery with a courier time is the fallback trigger when no pickup
+  scan exists; it can never deduct a second time. In transit or Delivered with
+  neither scan, an unrecognised status and every doubtful case deduct nothing;
+  they are flagged for a person.
 * RTO DELIVERED never restores stock. It only asks warehouse staff to confirm
   what was received; `confirm_return` restores the sellable part, never more
   than was deducted, into warehouse 402.
@@ -83,8 +86,9 @@ from app.models.mixins import SourceSystem
 from app.models.order import Order, OrderItem
 from app.models.product import ProductVariant
 from app.models.shipment import Shipment, ShipmentEvent
-from app.services import ims_catalog
+from app.services import ims_activation_service, ims_catalog
 from app.services.audit_service import AuditService
+from app.services.ims_sku_service import inactive_keys, sku_key
 from app.services.ims_service import IMSService, display_name, group_key, new_reference
 
 logger = get_logger(__name__)
@@ -97,10 +101,11 @@ NIMBUSPOST_EVENT_SOURCES = ("nimbuspost_webhook",)
 STOCK_EVENT_SOURCES = SHIPROCKET_EVENT_SOURCES + NIMBUSPOST_EVENT_SOURCES
 # Written by the historical import; never moves stock (see history_import).
 SHIPROCKET_HISTORY_SOURCE = "shiprocket_history"
-# Shiprocket times arrive without a time zone and are stored as if UTC. They
-# may really be IST, so a time is only PROVEN to be after the start when it
-# still is after subtracting the IST offset. NimbusPost documents `event_time`
-# as UTC, so its times need no margin.
+# Naive Shiprocket times are now read as IST (`tracking_time`), but scans saved
+# earlier hold the IST digits as UTC, and the IST reading is not confirmed by
+# Shiprocket's documentation. So a Shiprocket time is only PROVEN to be after
+# the start when it still is after subtracting the offset. NimbusPost documents
+# `event_time` as UTC, so its times need no margin.
 SHIPROCKET_CLOCK_MARGIN = timedelta(hours=5, minutes=30)
 _COURIER_SOURCE_SYSTEMS = (SourceSystem.SHIPROCKET, SourceSystem.NIMBUSPOST)
 
@@ -115,15 +120,21 @@ _LEFT_WAREHOUSE = frozenset(
         ShipmentStatus.RTO_DELIVERED,
     }
 )
+# Pickup is the preferred proof that the courier has the parcel. A courier-timed
+# Out for Delivery scan is the fallback when the pickup scan never arrived.
+_DEDUCTION_TRIGGERS = frozenset({ShipmentStatus.PICKED_UP, ShipmentStatus.OUT_FOR_DELIVERY})
 _RELEVANT = _LEFT_WAREHOUSE | {ShipmentStatus.CANCELLED}
+# Documented Shiprocket wording that is known NOT to mean the courier has the
+# parcel, but has no OMS status. Anything else unmapped is held for review.
+_KNOWN_BEFORE_PICKUP = frozenset({"OUT FOR PICKUP"})
 ACTION_STATUSES = (STOCK_BLOCKED, STOCK_NEEDS_REVIEW, STOCK_AWAITING_RETURN)
 MAX_UNITS_PER_SALE = 10_000
 
 
 # --------------------------------------------------------------- activation
-def start_at() -> datetime | None:
-    """The configured start time, or None when blank, invalid or without a zone."""
-    raw = (settings.IMS_SHIPMENT_STOCK_START_AT or "").strip()
+def _instant(raw: str | None) -> datetime | None:
+    """A configured ISO-8601 time as UTC; None when blank, invalid or without a zone."""
+    raw = (raw or "").strip()
     if not raw:
         return None
     try:
@@ -131,6 +142,14 @@ def start_at() -> datetime | None:
     except ValueError:
         return None
     return value.astimezone(UTC) if value.tzinfo else None
+
+
+def start_at() -> datetime | None:
+    return _instant(settings.IMS_SHIPMENT_STOCK_START_AT)
+
+
+def count_at() -> datetime | None:
+    return _instant(settings.IMS_SHIPMENT_STOCK_COUNT_AT)
 
 
 def configuration_blockers() -> list[str]:
@@ -144,6 +163,15 @@ def configuration_blockers() -> list[str]:
         )
     elif start_at() > datetime.now(UTC):  # type: ignore[operator]
         blockers.append("The start time is still in the future.")
+    counted = count_at()
+    if counted is None:
+        blockers.append(
+            "No valid physical count time with a time zone (IMS_SHIPMENT_STOCK_COUNT_AT)."
+        )
+    elif counted > datetime.now(UTC):
+        blockers.append("The physical count time is in the future.")
+    elif start_at() is not None and start_at() < counted:  # type: ignore[operator]
+        blockers.append("The start time is earlier than the physical stock count.")
     if not (settings.IMS_SHIPMENT_STOCK_COUNT_REFERENCE or "").strip():
         blockers.append(
             "No warehouse 402 stock count recorded (IMS_SHIPMENT_STOCK_COUNT_REFERENCE)."
@@ -163,6 +191,52 @@ def configuration_blockers() -> list[str]:
 
 def is_configured() -> bool:
     return not configuration_blockers()
+
+
+def own_fingerprint() -> str:
+    """This process's stock settings, to compare with the other process's."""
+    begin, counted = start_at(), count_at()
+    return ims_activation_service.fingerprint(
+        {
+            "enabled": settings.IMS_SHIPMENT_STOCK_ENABLED,
+            "start_at": begin.isoformat() if begin else None,
+            "count_at": counted.isoformat() if counted else None,
+            "count_reference": (settings.IMS_SHIPMENT_STOCK_COUNT_REFERENCE or "").strip(),
+            "tracking_mode_verified": settings.IMS_SHIPMENT_STOCK_TRACKING_MODE_VERIFIED,
+            "shopify_live_mode": settings.SHOPIFY_LIVE_MODE,
+        }
+    )
+
+
+def courier_controls() -> dict[str, Any]:
+    """What THIS process's settings allow, for the startup and worker logs."""
+    return {
+        "process": ims_activation_service.process_role(),
+        "courier_tracking_ingestion": settings.COURIER_TRACKING_INGESTION_ENABLED,
+        "oms_box_inventory": settings.OMS_BOX_INVENTORY_AUTOMATION_ENABLED,
+        "warehouse_402_stock_enabled": settings.IMS_SHIPMENT_STOCK_ENABLED,
+        "shopify_live_mode": settings.SHOPIFY_LIVE_MODE,
+        "scheduled_tracking_refresh": settings.SHIPROCKET_TRACKING_SCHEDULE_ENABLED,
+    }
+
+
+async def publish_own_state(session: AsyncSession) -> None:
+    await ims_activation_service.publish(session, mine=own_fingerprint(), enabled=is_configured())
+
+
+async def activation_gate(session: AsyncSession) -> tuple[list[str], datetime | None]:
+    """(why courier stock may not move, the moment from which it may). Both this
+    process's settings and the other process's report must allow it."""
+    blockers = configuration_blockers()
+    if blockers:
+        return blockers, None
+    await publish_own_state(session)
+    problems, since = await ims_activation_service.agreement(session, own_fingerprint())
+    if problems:
+        return problems, None
+    begin = start_at()
+    assert begin is not None
+    return [], max(begin, since) if since else begin
 
 
 async def warehouse_402(session: AsyncSession) -> Warehouse | None:
@@ -208,8 +282,16 @@ async def activation_status(session: AsyncSession) -> dict[str, Any]:
     warehouse = await warehouse_402(session)
     if warehouse is None:
         blockers.append("Warehouse 402 is missing or inactive in the IMS.")
-    begin = start_at()
+    if not blockers:
+        blockers, _ = await ims_activation_service.agreement(session, own_fingerprint())
+    begin, counted = start_at(), count_at()
     return {
+        "controls": {
+            "courier_tracking_ingestion": settings.COURIER_TRACKING_INGESTION_ENABLED,
+            "oms_box_inventory": settings.OMS_BOX_INVENTORY_AUTOMATION_ENABLED,
+            "warehouse_402_stock": not blockers,
+        },
+        "count_at": counted.isoformat() if counted else None,
         "active": not blockers,
         "blockers": blockers,
         "start_at": begin.isoformat() if begin else None,
@@ -243,6 +325,42 @@ def scan_status(event: ShipmentEvent) -> ShipmentStatus | None:
             return ShipmentStatus.CANCELLED
         return mapped
     return None
+
+
+def _shiprocket_label(event: ShipmentEvent) -> str:
+    """Shiprocket's own meaning of a polled scan (`sr-status-label`), if any."""
+    raw = event.raw_payload if isinstance(event.raw_payload, dict) else {}
+    label = str(raw.get("sr-status-label") or "").strip().replace("_", " ")
+    return "" if label.upper() == "NA" else label
+
+
+def _contradicted_pickup(event: ShipmentEvent) -> bool:
+    """A "picked up" read from the carrier's code while Shiprocket's own label
+    says something this OMS does not understand. Never taken as a pickup."""
+    if event.source not in SHIPROCKET_EVENT_SOURCES:
+        return False
+    label = _shiprocket_label(event)
+    return bool(label) and normalize_shipment_status(label) is None
+
+
+def unrecognised_status(event: ShipmentEvent) -> str | None:
+    """The wording of a courier event whose meaning is unknown, else None.
+    NimbusPost's `UNK`, damaged and lost codes are all unknown to stock."""
+    if event.source not in STOCK_EVENT_SOURCES:
+        return None
+    status = scan_status(event)
+    if status is not None and not (
+        status == ShipmentStatus.PICKED_UP and _contradicted_pickup(event)
+    ):
+        return None
+    if event.source in SHIPROCKET_EVENT_SOURCES:
+        text_ = _shiprocket_label(event) or (event.status or "").strip()
+        if text_.upper() in _KNOWN_BEFORE_PICKUP:
+            return None
+    else:
+        raw = event.raw_payload if isinstance(event.raw_payload, dict) else {}
+        text_ = str(raw.get("status_code") or "").strip() or (event.status or "").strip()
+    return text_[:100] or "(blank)"
 
 
 def is_nimbuspost_shipment(shipment: Shipment, events: list[ShipmentEvent]) -> bool:
@@ -341,7 +459,7 @@ def eligibility(scans: list[_Scan], shipment: Shipment, begin: datetime) -> tupl
         for s in left
     ):
         return "review", "too_close_to_start_time"
-    if not any(s.status == ShipmentStatus.PICKED_UP for s in left):
+    if not any(s.status in _DEDUCTION_TRIGGERS for s in left):
         return "review", "no_reliable_pickup_scan"
     return "ok", ""
 
@@ -354,6 +472,7 @@ class ShipmentStockService:
     def __init__(self, session: AsyncSession, actor: User | None = None) -> None:
         self.session = session
         self.actor = actor
+        self.activated_at: datetime | None = None
         self.ims = IMSService(session, actor)
         self.audit = AuditService(session)
 
@@ -387,6 +506,8 @@ class ShipmentStockService:
         scans = []
         for event in events:
             status = scan_status(event)
+            if status == ShipmentStatus.PICKED_UP and _contradicted_pickup(event):
+                continue
             if status in _RELEVANT:
                 scans.append(_Scan(event, status, _courier_timed(event)))
         return scans
@@ -538,9 +659,18 @@ class ShipmentStockService:
         if not is_configured():
             return None
         try:
+            blocked_by, self.activated_at = await activation_gate(self.session)
+            if blocked_by:
+                logger.warning("ims_shipment_stock_not_confirmed", problems=blocked_by)
+                await self.session.rollback()
+                return None
             shipment = await self._shipment(shipment_id)
             events = await self._events(shipment_id)
-            if not self._scans(events) and await self._state(shipment_id) is None:
+            if (
+                not self._scans(events)
+                and not any(unrecognised_status(e) for e in events)
+                and await self._state(shipment_id) is None
+            ):
                 await self.session.rollback()
                 return None
             state = await self._lock(shipment)
@@ -548,7 +678,8 @@ class ShipmentStockService:
             shipment = await self._shipment(shipment_id)
             events = await self._events(shipment_id)
             scans = self._scans(events)
-            await self._evaluate(state, shipment, scans)
+            unknown = sorted({u for e in events if (u := unrecognised_status(e))})
+            await self._evaluate(state, shipment, scans, unknown)
             state.scan_count = len(scans)
             state.last_evaluated_at = datetime.now(UTC)
             state.awb = shipment.awb
@@ -571,9 +702,19 @@ class ShipmentStockService:
         state.reason_detail = detail
 
     async def _evaluate(
-        self, state: ImsShipmentStock, shipment: Shipment, scans: list[_Scan]
+        self,
+        state: ImsShipmentStock,
+        shipment: Shipment,
+        scans: list[_Scan],
+        unknown: list[str],
     ) -> None:
+        # Only a pickup timed by the courier proves the handover.
+        pickup = _first([s for s in scans if s.courier_timed], ShipmentStatus.PICKED_UP)
         ofd = _first(scans, ShipmentStatus.OUT_FOR_DELIVERY)
+        # Fallback trigger: only a courier-timed Out for Delivery, and only
+        # while no pickup scan exists. A pickup arriving later finds the
+        # deduction already made and moves nothing (see the check below).
+        fallback = _first([s for s in scans if s.courier_timed], ShipmentStatus.OUT_FOR_DELIVERY)
         delivered = _first(scans, ShipmentStatus.DELIVERED)
         returned = _first(scans, ShipmentStatus.RTO_DELIVERED)
         cancelled = (
@@ -610,30 +751,49 @@ class ShipmentStockService:
 
         begin = start_at()
         assert begin is not None  # guaranteed by is_configured()
+        # A parcel that already existed when automation was activated is never
+        # deducted automatically.
+        activated = (self.activated_at or begin).replace(microsecond=0)
+        if shipment.created_at is not None and shipment.created_at < activated:
+            self._set(state, STOCK_NOT_ELIGIBLE, "created_before_activation")
+            return
         verdict, why = eligibility(scans, shipment, begin)
         if verdict == "not_eligible":
             self._set(state, STOCK_NOT_ELIGIBLE, why)
             return
-        if ofd is None:
+        if pickup is None and fallback is not None and verdict == "ok" and not cancelled:
+            await self._deduct(state, shipment, fallback, returned is not None)
+            return
+        if pickup is None:
             if returned:
                 self._set(state, STOCK_NEEDS_REVIEW, "returned_without_deduction")
             elif delivered:
-                self._set(state, STOCK_NEEDS_REVIEW, "delivered_without_out_for_delivery")
+                self._set(state, STOCK_NEEDS_REVIEW, "delivered_without_pickup")
+            elif any(s.status in _LEFT_WAREHOUSE for s in scans):
+                # Signs it left, but no pickup to rely on: never guessed.
+                self._set(state, STOCK_NEEDS_REVIEW, why or "no_reliable_pickup_scan")
             elif cancelled:
                 self._set(state, STOCK_CANCELLED)
+            elif unknown:
+                self._set(
+                    state,
+                    STOCK_NEEDS_REVIEW,
+                    "unrecognised_courier_status",
+                    {"statuses": unknown},
+                )
             else:
                 self._set(state, STOCK_AWAITING_TRIGGER)
             return
         if cancelled:
-            self._set(state, STOCK_NEEDS_REVIEW, "cancelled_with_out_for_delivery")
+            self._set(state, STOCK_NEEDS_REVIEW, "cancelled_after_pickup")
             return
         if verdict != "ok":
             self._set(state, STOCK_NEEDS_REVIEW, why)
             return
-        await self._deduct(state, shipment, ofd, returned is not None)
+        await self._deduct(state, shipment, pickup, returned is not None)
 
     async def _deduct(
-        self, state: ImsShipmentStock, shipment: Shipment, ofd: _Scan, already_returned: bool
+        self, state: ImsShipmentStock, shipment: Shipment, pickup: _Scan, already_returned: bool
     ) -> None:
         allocation = await self._allocation(shipment.id)
         if state.contents_confirmed_at is None or not allocation:
@@ -687,6 +847,17 @@ class ShipmentStockService:
             self._set(state, STOCK_BLOCKED, "mapped_item_inactive", {"skus": unusable})
             return
 
+        # A SKU deactivated in SKU Management takes no new stock movement: neither
+        # the SKU sold nor the stock record it maps to.
+        blocked = await inactive_keys(self.session)
+        deactivated = sorted(
+            {sku for sku in rules if sku_key(sku) in blocked}
+            | {i.sku for i in rule_items.values() if sku_key(i.sku) in blocked}
+        )
+        if deactivated:
+            self._set(state, STOCK_BLOCKED, "sku_deactivated", {"skus": deactivated})
+            return
+
         # One movement per PRODUCT: pack sizes of a product share one stock.
         plan: dict[str, dict[str, Any]] = {}
         for line in allocation:
@@ -728,7 +899,12 @@ class ShipmentStockService:
             )
             return
         for entry in plan.values():
-            entry["members"] = await self.ims._product_items(entry["item"])  # noqa: SLF001
+            # A deactivated pack-size record of the product is never drawn from.
+            entry["members"] = [
+                m
+                for m in await self.ims._product_items(entry["item"])  # noqa: SLF001
+                if sku_key(m.sku) not in blocked
+            ]
         # All balance rows are locked in one call, in one fixed order.
         locked = await self.ims._lock_balances(  # noqa: SLF001
             (warehouse.id, m.id) for entry in plan.values() for m in entry["members"]
@@ -764,8 +940,8 @@ class ShipmentStockService:
                 quantity=entry["quantity"],
                 count_unit=entry["unit"],
                 sku_breakdown=entry["breakdown"],
-                trigger_event_id=ofd.event.id,
-                courier_event_at=ofd.event.event_timestamp,
+                trigger_event_id=pickup.event.id,
+                courier_event_at=pickup.event.event_timestamp,
                 actor_user_id=self.actor.id if self.actor else None,
             )
             self.session.add(movement)
@@ -780,7 +956,12 @@ class ShipmentStockService:
                     item=item,
                     reference_no=reference,
                     occurred_at=now,
-                    notes=self._note("Out for Delivery", shipment),
+                    notes=self._note(
+                        "Courier pickup"
+                        if pickup.status == ShipmentStatus.PICKED_UP
+                        else "Courier out for delivery (no pickup scan)",
+                        shipment,
+                    ),
                     shipment_movement_id=movement.id,
                 )
         state.deducted_at = now
@@ -1734,6 +1915,10 @@ async def sweep(session_factory: Any, *, limit: int = 500) -> dict[str, Any]:
         return {"skipped": "inactive", "evaluated": 0, "failed": 0}
     begin = start_at()
     assert begin is not None
+    async with session_factory() as session:
+        blocked_by, _ = await activation_gate(session)
+    if blocked_by:
+        return {"skipped": "not_confirmed", "evaluated": 0, "failed": 0}
     async with session_factory() as session:
         ids = (
             await session.execute(

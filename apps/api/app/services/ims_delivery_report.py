@@ -127,7 +127,8 @@ REASONS = {
     "contents_unconfirmed": "Parcel contents were not confirmed",
     "no_deduction_recorded": "Contents confirmed, but no stock was deducted",
     "sku_not_approved": "Missing SKU mapping: no approved conversion",
-    "delivered_without_out_for_delivery": "No Out for Delivery scan, so nothing was deducted",
+    "delivered_without_pickup": "No courier pickup scan, so nothing was deducted",
+    "unrecognised_courier_status": "Unrecognised courier status; held for review",
     "returned_without_deduction": "Returned without an earlier deduction",
     "dispatched_before_start": "Left the warehouse before the automation start time",
     "too_close_to_start_time": "Courier time too close to the start time to be proven after it",
@@ -139,7 +140,7 @@ REASONS = {
     "conflicting_count_units": "Conflicting counting units for one product",
     "warehouse_402_unavailable": "Warehouse 402 was unavailable",
     "source_warehouse_unavailable": "The supplying warehouse was unavailable",
-    "cancelled_with_out_for_delivery": "Cancelled and Out for Delivery both reported",
+    "cancelled_after_pickup": "Cancelled and picked up both reported",
     "other_warehouse": "Deduction recorded outside warehouse 402 (excluded)",
 }
 EVENT_LABELS = {"delivered": "Delivered", "courier_rto": "Courier RTO Delivered"}

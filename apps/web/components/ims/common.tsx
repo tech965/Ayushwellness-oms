@@ -29,6 +29,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { getApiErrorMessage } from "@/lib/api-client"
 import { fmt, parseQty } from "@/lib/ims-utils"
 import { cn } from "@/lib/utils"
+import { formatDateTime } from "@/lib/format"
 
 export { fmt, parseQty }
 import { resolveFinishedItem, useCatalogVariantSearch, useItemDetail, useItemSearch, useWarehouses } from "@/services/ims"
@@ -89,6 +90,12 @@ export function LedgerShipmentCell({ shipment }: { shipment: LedgerShipment | nu
       <div className="text-muted-foreground">
         {shipment.courier_status} · Source: {shipment.source}
       </div>
+      {shipment.courier_event_at && (
+        <div className="text-muted-foreground">Courier event: {formatDateTime(shipment.courier_event_at)}</div>
+      )}
+      {Boolean(shipment.sold_skus?.length) && (
+        <div className="text-muted-foreground">Sold SKU: {shipment.sold_skus?.join(", ")}</div>
+      )}
     </div>
   )
 }
@@ -259,6 +266,7 @@ export function ItemPickerDialog({
   warehouseId,
   kinds = ["finished", "packaging"],
   collectQuantity = false,
+  includeInactiveSkus = false,
 }: {
   open: boolean
   onOpenChange: (o: boolean) => void
@@ -266,6 +274,8 @@ export function ItemPickerDialog({
   warehouseId?: string
   kinds?: ("finished" | "packaging")[]
   collectQuantity?: boolean
+  /** Offer deactivated SKUs too (transfers and returns of existing goods). */
+  includeInactiveSkus?: boolean
 }) {
   const [q, setQ] = React.useState("")
   const dq = useDebounced(q)
@@ -273,7 +283,7 @@ export function ItemPickerDialog({
   const [tab, setTab] = React.useState(kinds[0])
   const [armed, setArmed] = React.useState<Armed | null>(null)
   const [qtyInput, setQtyInput] = React.useState("")
-  const finished = useCatalogVariantSearch(dq, open && tab === "finished", warehouseId)
+  const finished = useCatalogVariantSearch(dq, open && tab === "finished", warehouseId, includeInactiveSkus)
   const packaging = useItemSearch(dq, "packaging", warehouseId, open && tab === "packaging")
   const stockLabel = warehouseId ? "in stock here" : "in stock"
 
@@ -428,12 +438,14 @@ export function LinesEditor({
   warehouseId,
   showAvailable = false,
   kinds,
+  includeInactiveSkus,
 }: {
   lines: Line[]
   onChange: (l: Line[]) => void
   warehouseId?: string
   showAvailable?: boolean
   kinds?: ("finished" | "packaging")[]
+  includeInactiveSkus?: boolean
 }) {
   const [open, setOpen] = React.useState(false)
   const ids = lines.map((l) => l.item.id)
@@ -477,6 +489,7 @@ export function LinesEditor({
         <Plus className="size-4" /> Add item
       </Button>
       <ItemPickerDialog
+        includeInactiveSkus={includeInactiveSkus}
         open={open}
         onOpenChange={setOpen}
         warehouseId={warehouseId}

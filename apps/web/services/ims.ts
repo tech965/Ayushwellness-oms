@@ -118,11 +118,11 @@ export function useCategoryOptions() {
     queryFn: () => get<{ items: string[] }>("/filters/categories").then((d) => d.items),
   })
 }
-export function useCatalogVariantSearch(q: string, enabled = true, warehouseId?: string) {
+export function useCatalogVariantSearch(q: string, enabled = true, warehouseId?: string, includeInactive = false) {
   return useQuery({
-    queryKey: ["ims", "catalog", "variants", q, warehouseId],
+    queryKey: ["ims", "catalog", "variants", q, warehouseId, includeInactive],
     queryFn: () =>
-      get<{ items: CatalogVariantHit[] }>("/catalog/variants", { q, limit: 50, warehouse_id: warehouseId }).then(
+      get<{ items: CatalogVariantHit[] }>("/catalog/variants", { q, limit: 50, warehouse_id: warehouseId, include_inactive: includeInactive || undefined }).then(
         (d) => d.items
       ),
     enabled,

@@ -3,8 +3,11 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { apiClient } from "@/lib/api-client"
 import type { ApiResponse } from "@/types/api"
 import type {
+  CourierActivity,
   CourierAlerts,
   CourierSetup,
+  LinkCandidates,
+  ReplayResult,
   RtoDecision,
   RtoList,
   RtoReceipt,
@@ -151,6 +154,45 @@ export const useReceiveRto = (shipmentId: string) =>
 export const useReconcileRto = (receiptId: string) =>
   useStockMutation((body: { decision: RtoDecision; note: string }) =>
     send<RtoReceipt>("post", `/rto-receipts/${receiptId}/reconcile`, { ...body, confirmed: true })
+  )
+
+export const useCourierActivity = (pages: { unmatched_page: number; contents_page: number; returns_page: number }) =>
+  useQuery({
+    queryKey: ["ims", "shipment-stock", "activity", pages],
+    queryFn: () => get<CourierActivity>("/activity", pages),
+    placeholderData: (p) => p,
+    refetchInterval: 60_000,
+    retry: false,
+  })
+
+export const useRetryDelivery = () =>
+  useStockMutation((webhookEventId: string) =>
+    send<ReplayResult>("post", `/webhooks/${webhookEventId}/retry`)
+  )
+
+export const useDismissDelivery = () =>
+  useStockMutation((input: { webhookEventId: string; reason: string }) =>
+    send<{ dismissed: number }>("post", `/webhooks/${input.webhookEventId}/dismiss`, { reason: input.reason })
+  )
+
+export const useLinkCandidates = (webhookEventId: string, orderNumber: string) =>
+  useQuery({
+    queryKey: ["ims", "shipment-stock", "link-candidates", webhookEventId, orderNumber],
+    queryFn: () =>
+      get<LinkCandidates>(`/webhooks/${webhookEventId}/link-candidates`, { order_number: orderNumber }),
+    enabled: orderNumber.length > 0,
+    retry: false,
+  })
+
+export const useLinkAwb = () =>
+  useStockMutation(
+    ({ webhookEventId, ...body }: { webhookEventId: string; order_number: string; shipment_id?: string; new_parcel?: boolean }) =>
+      send<ReplayResult>("post", `/webhooks/${webhookEventId}/link`, { ...body, confirmed: true })
+  )
+
+export const useUnlinkAwb = () =>
+  useStockMutation((input: { shipmentId: string; reason: string }) =>
+    send<{ oms_box_inventory_was_reduced: boolean }>("post", `/shipments/${input.shipmentId}/unlink`, { reason: input.reason })
   )
 
 export const useSkuRules = () =>

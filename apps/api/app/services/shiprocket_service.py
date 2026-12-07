@@ -26,6 +26,7 @@ from app.integrations.shiprocket.normalizer import TRACKING_NORMALIZER, extract_
 from app.integrations.shiprocket.sync import (
     _DISPATCHED_STATUSES,
     RTO_STATUS_FROM_SHIPMENT_STATUS,
+    is_older_than_stored,
     milestone_timestamp_updates,
 )
 from app.models.auth import User
@@ -805,6 +806,8 @@ class ShiprocketOperationsService:
     ) -> Shipment:
         if settings.SHOPIFY_LIVE_MODE and await _is_live_ref(self.session, shipment_id):
             return await LiveShiprocketService(self.session).refresh(shipment_id, actor=actor)
+        if not settings.COURIER_TRACKING_INGESTION_ENABLED:
+            raise ConflictError("Courier tracking ingestion is switched off.")
         shipment = await self._get_shipment(shipment_id)
         if not shipment.awb:
             raise ConflictError("Shipment has no AWB yet — assign one first.")
@@ -816,6 +819,9 @@ class ShiprocketOperationsService:
             normalized = TRACKING_NORMALIZER.normalize_event(raw_event)
             if normalized["event_timestamp"] is None:
                 continue
+            older = await is_older_than_stored(
+                self.session, shipment.id, normalized["event_timestamp"]
+            )
             await self.shipment_service.add_tracking_event(
                 shipment.id,
                 external_event_id=normalized["external_event_id"],
@@ -827,7 +833,7 @@ class ShiprocketOperationsService:
                 source="shiprocket",
                 raw_payload=normalized["raw_payload"],
             )
-            if normalized["mapped_status"] is not None:
+            if normalized["mapped_status"] is not None and not older:
                 milestone_updates = milestone_timestamp_updates(
                     shipment,
                     mapped_status=normalized["mapped_status"],

@@ -81,6 +81,7 @@ from app.services.ims_delivery_sources import (
 from app.services.ims_service import day_range_utc, display_name, group_key
 from app.services.ims_shipment_stock_service import warehouse_402
 from app.services.ims_shopify_delivered import SKU_UNITS
+from app.services.ims_sku_service import inactive_keys, registry
 
 REASONS = {
     "unmatched_order": "AWB and order number not found in Shopify or OMS orders",
@@ -636,6 +637,9 @@ class DeliveredProducts:
         warehouse = await warehouse_402(self.session)
         self.warehouse_id = warehouse.id if warehouse else uuid.UUID(int=0)
         master = await ProductMaster.load(self.session)
+        inactive = await inactive_keys(self.session)
+        registered = await registry(self.session)
+        inactive_skus: dict[str, Counter] = defaultdict(Counter)
 
         parcels: dict[uuid.UUID, Parcel] = {}
         awbs: set[str] = set()
@@ -742,6 +746,11 @@ class DeliveredProducts:
                     per_pack = int(part.get("units_per_sale") or int(part["units"]) // sold)
                     bag.converted[(part["sku"], unit, per_pack, BY_DEDUCTION)] += sold
             for line in c.lines:
+                if line.sku and line.sku.casefold() in inactive:
+                    # Deactivated in SKU Management: out of the active totals, but
+                    # listed so the packs are not lost.
+                    inactive_skus[line.sku].update(packs=line.quantity)
+                    continue
                 found = rules.get(line.sku)
                 if found:
                     for rule in found:
@@ -1068,10 +1077,15 @@ class DeliveredProducts:
                     "name": names.get(sku),
                     "quantity": v["packs"],
                     "rto_quantity": v["rto_packs"],
+                    "registered": (sku or "").casefold() in registered,
                 }
                 for sku, v in sorted(
                     unknown_skus.items(), key=lambda x: (-x[1]["packs"], x[0])
                 )
+            ],
+            "inactive_skus": [
+                {"sku": sku, "packs": v["packs"]}
+                for sku, v in sorted(inactive_skus.items(), key=lambda x: (-x[1]["packs"], x[0]))
             ],
             "delivered": {
                 "units": [

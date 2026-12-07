@@ -13,6 +13,7 @@ from app.models.ims_shipment_stock import ImsShipmentMovement, ImsShipmentStock
 from app.models.inventory_architecture import Warehouse
 from app.models.order import Order, OrderItem
 from app.models.shipment import Shipment
+from app.services import ims_activation_service
 from app.services.ims_service import IMSService
 from app.services.ims_shipment_stock_service import ShipmentStockService
 from app.services.shiprocket_webhook_service import ShiprocketWebhookService
@@ -25,14 +26,25 @@ START = datetime.now(UTC).replace(microsecond=0) - timedelta(days=10)
 def activate(monkeypatch) -> None:
     monkeypatch.setattr(settings, "IMS_SHIPMENT_STOCK_ENABLED", True)
     monkeypatch.setattr(settings, "IMS_SHIPMENT_STOCK_START_AT", START.isoformat())
+    monkeypatch.setattr(
+        settings, "IMS_SHIPMENT_STOCK_COUNT_AT", (START - timedelta(hours=1)).isoformat()
+    )
+
+    async def agreed(session, mine):
+        return [], None
+
+    # One test process stands for an API and a worker that agree. The real
+    # cross-process check is tested in test_ims_activation.py.
+    monkeypatch.setattr(ims_activation_service, "agreement", agreed)
     monkeypatch.setattr(settings, "IMS_SHIPMENT_STOCK_COUNT_REFERENCE", "TEST-COUNT-1")
     monkeypatch.setattr(settings, "IMS_SHIPMENT_STOCK_TRACKING_MODE_VERIFIED", True)
     monkeypatch.setattr(settings, "SHOPIFY_LIVE_MODE", False)
 
 
 def courier_time(hours_after_start: float) -> str:
-    """A courier-style timestamp (no time zone), after the start."""
-    return (START + timedelta(hours=hours_after_start)).strftime("%Y-%m-%d %H:%M:%S")
+    """A courier-style timestamp (IST wall clock, no zone), after the start."""
+    moment = START + timedelta(hours=hours_after_start, minutes=330)
+    return moment.strftime("%Y-%m-%d %H:%M:%S")
 
 
 class World:

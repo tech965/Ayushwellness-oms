@@ -8,12 +8,31 @@ The screen is **Inventory (IMS) → Shipment Stock** (`/ims/shipment-stock`).
 
 ## What the system does
 
+## Courier time zones
+
+All courier instants are stored and compared in UTC; screens show IST.
+
+| Source | Time field | Zone used | Evidence |
+|---|---|---|---|
+| NimbusPost webhook | `event_time`, `edd` | UTC | NimbusPost documents UTC |
+| NimbusPost API | ISO date-times | UTC | NimbusPost documents UTC |
+| Shiprocket tracking and webhook | `date`, `timestamp`, `current_timestamp`, `updated_at` | **IST when no offset is given** | **Not confirmed.** Shiprocket's public sample carries no zone. IST matches the existing Shiprocket report code and the OMS's India business day. An explicit offset is always honoured. |
+| Shiprocket order list (report) | order, delivery and RTO dates | IST | Existing report convention |
+| Delhivery | none on this branch | not assessed | No Delhivery source on this branch |
+
+**Before enabling stock automation,** compare one live Shiprocket scan with the
+time shown in the Shiprocket dashboard to confirm IST. Scans saved before this
+convention hold IST digits as UTC (5h30 late); they are left unchanged, a replay
+of one is still recognised, and correcting them needs separate approval. The
+5h30 safety margin at the automation start time is kept.
+
 ## Event mapping
 
 | Meaning | Shiprocket status text | NimbusPost `status_code` |
 |---|---|---|
-| Picked up (proof it left) | `PICKED UP`, `SHIPPED` | `PKD` |
-| **Out for Delivery: deduct** | `OUT FOR DELIVERY` | `OFD` |
+| **Picked up by the courier: deduct** | `PICKED UP`, `SHIPPED` | `PKD` |
+| In transit | `IN TRANSIT` | `IT`, `RAD` |
+| Out for Delivery | `OUT FOR DELIVERY` | `OFD` |
 | Delivered | `DELIVERED` | `DL` |
 | NDR | `UNDELIVERED`, `NDR` | `EX` |
 | RTO not complete: no change | `RTO INITIATED`, `RTO IN TRANSIT`, `RTO` | `RT`, `RT-IT`, `RT-OFD`, `RT-UD` |
@@ -21,12 +40,24 @@ The screen is **Inventory (IMS) → Shipment Stock** (`/ims/shipment-stock`).
 | Cancelled | `CANCELLED`, `CANCELED` | `CAN`, or an `order.updated` "cancelled" |
 | Recorded only, never moves stock | anything else | `PP`, `PF`, `PEX`, `DG`, `LT`, unknown codes |
 
-NimbusPost's free-text status is ignored; only its code counts.
+NimbusPost's free-text status is ignored; only its code counts. Its codes and
+meanings follow the NimbusPost Partner API v2 reference (checked 5 December
+2026), where `PKD` is "Courier collected the parcel". Shiprocket's help centre
+describes Picked Up as a successful pickup and Shipped as reaching the courier
+hub after it; Shiprocket's exact webhook wording is **not confirmed** and must be
+checked on real events.
+
+**Unrecognised wording** (any other Shiprocket status except `OUT FOR PICKUP`;
+NimbusPost `UNK`, `DG`, `LT` or a new code) never moves stock. With no pickup
+scan, the parcel is flagged *unrecognised_courier_status* until a real pickup
+arrives. A Shiprocket polled scan whose own label is unrecognised is never read
+as a pickup from the carrier's code.
 
 | What happens | Effect on warehouse 402 |
 |---|---|
-| The courier reports **Out for Delivery** and every check passes | The confirmed parcel contents are deducted, once |
-| Delivered without an Out for Delivery scan | Nothing. Flagged for manual review |
+| The courier reports **pickup** and every check passes | The confirmed parcel contents are deducted, once |
+| **Out for Delivery** with a courier time, and no pickup scan | The confirmed contents are deducted, once (fallback trigger, rules `2026-12-06.1`). A pickup scan arriving later, or repeated scans, deduct nothing more |
+| In transit or Delivered with neither a pickup nor an Out for Delivery scan | Nothing. Flagged for manual review |
 | NDR (undelivered) alone | Nothing |
 | RTO initiated or in transit | Nothing |
 | **RTO Delivered** | Nothing yet. The shipment waits for staff to verify the parcel |
@@ -95,7 +126,7 @@ approve SKU conversions.
 
 Changing or revoking a conversion affects later deductions only.
 
-### Verify AWB contents (before the parcel goes out for delivery, if possible)
+### Verify AWB contents (before the courier picks the parcel up, if possible)
 
 1. Find the shipment under **Needs action**, or search by AWB or order number in
    **Find any Shiprocket shipment**. Select it.
@@ -109,7 +140,7 @@ Changing or revoking a conversion affects later deductions only.
 4. Tick **I checked that these quantities are what is in this parcel** and select
    **Confirm contents**.
 
-If you confirm after Out for Delivery, the deduction happens then. Contents are
+If you confirm after the pickup scan, the deduction happens then. Contents are
 locked once stock has been deducted. If you find a mistake after that, tell the
 inventory manager, who corrects it with an IMS stock adjustment.
 
@@ -135,14 +166,14 @@ own box figures.
 If you will correct a flagged parcel's stock by hand, **first** open it and select
 **Mark as handled manually**, with a note. This permanently stops automation for
 that AWB, so a late scan cannot deduct it a second time. Then make the IMS stock
-adjustment. Without this step, a late Out for Delivery scan can still deduct it.
+adjustment. Without this step, a late pickup scan can still deduct it.
 
 | Message | What to do |
 |---|---|
 | Confirm what is in this parcel | Verify the AWB contents |
 | SKUs have no approved conversion | Ask the inventory manager to approve them |
 | Not enough stock | Check the physical stock and any unrecorded stock-in. Nothing was deducted |
-| Delivered, but no Out for Delivery scan | Check, then mark as manual and adjust, or leave it |
+| Delivered, but no courier pickup scan | Check, then mark as manual and adjust, or leave it |
 | No pickup scan proves it left after the start | Check when it left. If it was after the stock count, mark as manual and adjust |
 | Cancelled after stock was deducted | Find the parcel. If it is back, add it with an IMS adjustment |
 | Returned without an earlier deduction | NimbusPost: record the receipt (below). Shiprocket: count the parcel and adjust only if the stock figure is wrong |
@@ -214,6 +245,13 @@ back-filled, and its downgrade refuses once any shipment has a recorded warehous
 Run it **before** the new API code serves the Shipment Stock screen or any IMS
 history page: the ledger model now reads the new column.
 
+`f7a2c9e4b1d8` (after the activation state) adds only `shipment_return_awbs`.
+Until it is applied, return AWBs are not recorded and their return legs stay
+unmatched.
+
+Deploying a change to the stock rules (the pickup trigger is one) starts a new
+activation: parcels created before it are not deducted automatically.
+
 ## Activation (do not skip)
 
 Each item needs a named person to confirm it.
@@ -283,10 +321,14 @@ stored as `shiprocket_history`, which stock automation ignores. Re-running it
 adds nothing. It is a dry run unless `--apply --confirm-database <name>` is
 given. **Running it on production needs separate approval.**
 
-**NimbusPost return AWB.** A return-leg update sent under its own AWB is matched
-to the original shipment through the return AWB already recorded on that
-shipment's NimbusPost RTO. It is never matched by guess, and it never replaces
-the shipment's own AWB.
+**NimbusPost return AWB.** The courier's `rto_awb` (webhook or shipment sync) is
+recorded against the original shipment (`shipment_return_awbs`), with or without
+an OMS box RTO record. A return-leg update under that AWB then belongs to the
+original parcel. A leg not declared earlier is accepted only when it carries the
+parcel's NimbusPost order id **and** names its own AWB as `rto_awb`. Otherwise it
+is held (*return_awb_unverified*; *ambiguous_return_awb* when two parcels claim
+it; *awb_differs_after_pickup*) and can be retried from Activity once the courier
+has declared it. The shipment's own AWB is never replaced after pickup.
 
 **Shipment Stock → Courier health** shows setup checks (secrets reported as set
 or not set, never shown) and alerts: NimbusPost damaged (`DG`) and lost (`LT`)
@@ -308,7 +350,7 @@ parcels, and unfinished NimbusPost shipments with no update for
   arrive under a separate `rto_awb`, a split order's return may not match.
 - NimbusPost `DG` (damaged) and `LT` (lost) change no stock; they are listed under Courier health.
 
-- Parcels that never get Out for Delivery (lost, or returned in transit) stay in
+- Parcels that never get a pickup scan stay in
   the 402 figure until someone adjusts it (or reconciles a NimbusPost return).
 - The system cannot detect that a manual IMS return or adjustment was about a
   particular returned parcel; the reconciliation screen only lists them.
@@ -319,3 +361,68 @@ parcels, and unfinished NimbusPost shipments with no update for
 - A re-shipment can be confirmed only after the first AWB's return is confirmed
   or it was cancelled without a deduction. A replacement sent without either
   cannot be allocated and must be handled by hand.
+
+## Three separate controls
+
+| Setting | Default | Effect when false |
+|---|---|---|
+| `COURIER_TRACKING_INGESTION_ENABLED` | true | Webhooks are stored for review but not applied; tracking refresh is refused |
+| `OMS_BOX_INVENTORY_AUTOMATION_ENABLED` | **false** (before this change it was always on) | Courier tracking deducts no OMS boxes and opens no RTO record; a return cannot restock without a recorded dispatch |
+| `IMS_SHIPMENT_STOCK_ENABLED` | false | No warehouse stock moves |
+
+**Tracking-only operation** is the default. Set both values explicitly to false
+on the API **and** the worker anyway. Each process logs `courier_controls` with
+its own values on start (API) and every 5 minutes (worker).
+
+Deploying with the default stops the automatic box deduction and RTO creation the
+OMS did before. To keep that behaviour, set
+`OMS_BOX_INVENTORY_AUTOMATION_ENABLED=true` on both.
+
+## Activating warehouse stock
+
+Set on both the API and the worker: the four settings above plus
+`IMS_SHIPMENT_STOCK_COUNT_AT` (when the physical count finished, with a time
+zone). The start time may not be earlier than the count time or in the future.
+
+Each process reports its own settings to `ims_stock_activation_state`
+(migration `e5b1d7f3a9c4`) on start and every 5 minutes. Stock moves only while
+both have reported within 15 minutes the same enabled settings and stock rules
+version. A parcel that existed before activation is never deducted
+automatically. Switching off and on again, or changing a setting, starts a new
+activation.
+
+An API host that suspends idle processes stops reporting, and the worker then
+moves nothing: run the API as a long-lived process or expect that.
+
+## Courier activity and review
+
+**IMS → Courier Stock Automation → Activity** works while the automation is off.
+It lists stored courier events, parcels whose contents still need confirming,
+deducted parcels reported RTO Delivered, unmatched, failed and interrupted
+webhook deliveries, staff links, and repeat deliveries ignored in the last 7
+days. Raw processing errors are not shown.
+
+* **Retry** (`ims.stock.write`) applies the deliveries of that AWB that need
+  review, oldest first.
+* **Link to parcel** (`ims.manage`, Shiprocket only): staff type the order
+  number, see each shipment with its AWB and contents, and choose one or say it
+  is a new parcel. Any earlier contents confirmation of that shipment is removed.
+* **Unlink** (`ims.manage`): removes a staff link before any warehouse stock has
+  moved. Scans are kept, marked so they no longer count. OMS box inventory, if it
+  was reduced, must be corrected separately.
+* **Dismiss** (`ims.manage`): removes deliveries from the list; they are kept.
+* Interrupted deliveries (stuck over 5 minutes) are reprocessed by the worker or
+  by a courier repeat, at most 5 attempts.
+* An older scan arriving late is stored but never moves status backwards.
+* In the polled tracking feed, `sr-status-label` is the status; `status` there
+  is the carrier's own code.
+* `SHIPROCKET_TRACKING_SCHEDULE_ENABLED` (default false) refreshes tracking every
+  30 minutes. It calls Shiprocket.
+
+## Database migrations
+
+`b6d8f0a2c4e6` -> `d2f6b8a1c4e7` (SKU registry) and `a1f4c7e9b3d8` (order
+recovery) -> `c3a7e9f1b5d2` (merge) -> `e5b1d7f3a9c4` (activation state) ->
+`f7a2c9e4b1d8` (courier return AWBs, one new table).
+`a1f4c7e9b3d8` is copied unchanged from `main`; its application code arrives
+with the merge of `main`.

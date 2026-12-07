@@ -21,7 +21,11 @@ from app.dependencies.auth import require_permission
 from app.models.auth import User
 from app.schemas import ims_shipment_stock as s
 from app.schemas.response import ApiResponse
-from app.services import courier_monitoring_service
+from app.services import (
+    courier_activity_service,
+    courier_link_service,
+    courier_monitoring_service,
+)
 from app.services.ims_rto_receipt_service import RtoReceiptService
 from app.services.ims_shipment_stock_service import ShipmentStockService, activation_status
 
@@ -38,6 +42,94 @@ async def status(
     _: User = Depends(require_permission(READ)),
 ) -> ApiResponse[dict]:
     return ApiResponse(data=await activation_status(session))
+
+
+@router.get("/activity", response_model=ApiResponse[dict])
+async def activity(
+    unmatched_page: int = Query(default=1, ge=1),
+    contents_page: int = Query(default=1, ge=1),
+    returns_page: int = Query(default=1, ge=1),
+    session: AsyncSession = Depends(get_db),
+    _: User = Depends(require_permission(READ)),
+) -> ApiResponse[dict]:
+    """Recent courier events, deliveries needing review, work waiting for staff
+    and ignored repeats. Read-only."""
+    return ApiResponse(
+        data=await courier_activity_service.activity(
+            session,
+            unmatched_page=unmatched_page,
+            contents_page=contents_page,
+            returns_page=returns_page,
+        )
+    )
+
+
+@router.post("/webhooks/{webhook_event_id}/retry", response_model=ApiResponse[dict])
+async def retry_webhook(
+    webhook_event_id: uuid.UUID,
+    session: AsyncSession = Depends(get_db),
+    user: User = Depends(require_permission(WRITE)),
+) -> ApiResponse[dict]:
+    """Apply the stored deliveries of this AWB that still need review."""
+    data = await courier_activity_service.replay(session, webhook_event_id, user)
+    return ApiResponse(data=data)
+
+
+@router.post("/webhooks/{webhook_event_id}/dismiss", response_model=ApiResponse[dict])
+async def dismiss_webhook(
+    webhook_event_id: uuid.UUID,
+    body: s.ReasonRequest,
+    session: AsyncSession = Depends(get_db),
+    user: User = Depends(require_permission(MANAGE)),
+) -> ApiResponse[dict]:
+    data = await courier_activity_service.dismiss(session, webhook_event_id, body.reason, user)
+    return ApiResponse(data=data)
+
+
+@router.get("/webhooks/{webhook_event_id}/link-candidates", response_model=ApiResponse[dict])
+async def link_candidates(
+    webhook_event_id: uuid.UUID,
+    order_number: str = Query(min_length=1, max_length=100),
+    session: AsyncSession = Depends(get_db),
+    _: User = Depends(require_permission(MANAGE)),
+) -> ApiResponse[dict]:
+    """The order's shipments and their contents, for staff to choose one."""
+    data = await courier_link_service.candidates(session, webhook_event_id, order_number)
+    return ApiResponse(data=data)
+
+
+@router.post("/webhooks/{webhook_event_id}/link", response_model=ApiResponse[dict])
+async def link_awb(
+    webhook_event_id: uuid.UUID,
+    body: s.LinkAwbRequest,
+    session: AsyncSession = Depends(get_db),
+    user: User = Depends(require_permission(MANAGE)),
+) -> ApiResponse[dict]:
+    """Staff choose the shipment an unmatched Shiprocket AWB belongs to. No stock
+    moves: the parcel contents must then be confirmed."""
+    if not body.confirmed:
+        raise ValidationError("Confirm that you checked this AWB belongs to that parcel.")
+    data = await courier_link_service.link(
+        session,
+        webhook_event_id,
+        body.order_number,
+        shipment_id=body.shipment_id,
+        new_parcel=body.new_parcel,
+        actor=user,
+    )
+    return ApiResponse(data=data)
+
+
+@router.post("/shipments/{shipment_id}/unlink", response_model=ApiResponse[dict])
+async def unlink_awb(
+    shipment_id: uuid.UUID,
+    body: s.ReasonRequest,
+    session: AsyncSession = Depends(get_db),
+    user: User = Depends(require_permission(MANAGE)),
+) -> ApiResponse[dict]:
+    """Remove a staff link. Refused once warehouse stock has moved."""
+    data = await courier_link_service.unlink(session, shipment_id, body.reason, user)
+    return ApiResponse(data=data)
 
 
 @router.get("/shipments", response_model=ApiResponse[dict])

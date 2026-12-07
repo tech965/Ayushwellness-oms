@@ -63,9 +63,9 @@ async def service(w: World) -> RtoReceiptService:
 
 async def returned_parcel(w: World, *lines: tuple[str, int]):
     """A NimbusPost parcel with confirmed contents that the courier brought back
-    without ever reporting Out for Delivery, so nothing was deducted."""
+    without ever reporting a pickup, so nothing was deducted."""
     shipment_id, awb, order_id = await nimbus_parcel(w, *lines)
-    await travel(w, awb, "PKD", "RT", "RT-DL")
+    await travel(w, awb, "IT", "RT", "RT-DL")
     return shipment_id, awb, order_id
 
 
@@ -145,7 +145,7 @@ async def test_receipt_works_while_automation_is_off(world: World, monkeypatch):
 
 async def test_no_receipt_without_courier_rto_delivered(world: World):
     shipment_id, awb, _ = await nimbus_parcel(world)
-    await travel(world, awb, "PKD", "RT", "RT-IT", "RT-OFD", "RT-UD")
+    await travel(world, awb, "IT", "RT", "RT-IT", "RT-OFD", "RT-UD")
     block = await (await service(world)).shipment_block(shipment_id)
 
     assert block["can_receive"] is False and block["expected"] == []
@@ -165,7 +165,7 @@ async def test_receipt_needs_confirmed_contents_and_approved_conversions(world: 
     world.db.add(shipment)
     await world.db.commit()
     shipment_id = shipment.id
-    await travel(world, "NPNEW1", "PKD", "RT-DL")
+    await travel(world, "NPNEW1", "IT", "RT-DL")
     line = [{"product_key": "x", "expected_quantity": 6, "sellable_quantity": 6,
              "damaged_quantity": 0}]
 
@@ -315,7 +315,7 @@ async def test_late_scans_after_a_receipt_never_deduct(world: World, monkeypatch
     await receive(world, shipment_id, {"SKU-A": (6, 0)})
     activate(monkeypatch)
 
-    await send(world.db, awb, "OFD", 25)  # arrives late
+    await send(world.db, awb, "PKD", 23)  # arrives late
     await send(world.db, awb, "DL", 26)
     await ShipmentStockService(world.db).reconcile(shipment_id)
     await sweep(_TestSessionLocal)
@@ -348,7 +348,7 @@ async def test_a_manually_handled_return_can_still_be_received(world: World):
     world.db.add(shipment)
     await world.db.commit()
     shipment_id = shipment.id
-    await travel(world, "NPMAN1", "PKD", "RT-DL")
+    await travel(world, "NPMAN1", "IT", "RT-DL")
     await ShipmentStockService(world.db, await world.user()).mark_handled_manually(
         shipment_id, "stock corrected by hand")
     before = await stock_picture(world)
@@ -412,7 +412,7 @@ def twin(code: str, hours: float) -> dict:
     status text and the same second."""
     base = START + timedelta(hours=hours)
     text = {"OFD": "out for delivery", "RT-DL": "rto delivered", "PKD": "picked",
-            "LT": "lost"}[code]
+            "LT": "lost", "PP": "pending pickup"}[code]
     return {"timestamp": base.strftime("%Y-%m-%dT%H:%M:%S.000Z"), "status": text,
             "status_code": code, "location": "Hub", "remark": text}
 
@@ -439,24 +439,24 @@ async def test_both_arrival_orders_deduct_and_dispatch_exactly_once(
     await world.db.commit()
     variant_id = variant.id
     shipment_id, awb, order_id = await nimbus_parcel(world)
-    await send(world.db, awb, "PKD", 24)
-    scans = [twin("PKD", 24), twin("OFD", 48)]
+    await send(world.db, awb, "PP", 24)
+    scans = [twin("PP", 24), twin("PKD", 48)]
 
     if order_of_arrival == "sync first":
         await synced(world, order_id, awb, scans, "in transit")
         assert await world.balance("SKU-A") == 100  # the sync alone moves no stock
         for _ in range(3):  # the webhook, then replays
-            await send(world.db, awb, "OFD", 48)
+            await send(world.db, awb, "PKD", 48)
     else:
         for _ in range(3):
-            await send(world.db, awb, "OFD", 48)
+            await send(world.db, awb, "PKD", 48)
         await synced(world, order_id, awb, scans, "in transit")
     await ShipmentStockService(world.db).reconcile(shipment_id)
     await sweep(_TestSessionLocal)
 
     stored = await sources(world, shipment_id)
-    assert stored.count("nimbuspost_webhook:OFD") == 1
-    assert stored.count("nimbuspost_sync:OFD") == (1 if order_of_arrival == "sync first" else 0)
+    assert stored.count("nimbuspost_webhook:PKD") == 1
+    assert stored.count("nimbuspost_sync:PKD") == (1 if order_of_arrival == "sync first" else 0)
     assert await world.balance("SKU-A") == 94
     assert len(await world.movements(shipment_id)) == 1
     dispatches = await count(
@@ -710,3 +710,27 @@ async def test_paused_report_does_not_call_a_received_parcel_awaiting(world: Wor
     assert (after["shipments"]["awaiting_receipt"],
             after["shipments"]["rto_received_without_deduction"]) == (0, 1)
     load_workbook(BytesIO(to_xlsx(after)))
+
+
+async def test_a_reconciled_return_is_labelled_in_history_and_export_filters_apply(world: World):
+    from app.services import ims_reports
+    from app.services.ims_service import IMSService
+
+    shipment_id, _, _ = await returned_parcel(world)
+    receipt = await receive(world, shipment_id, {"SKU-A": (3, 2)})
+    await (await service(world)).reconcile(
+        uuid.UUID(receipt["receipt_id"]), "still_in_stock", "checked the count sheet"
+    )
+    ims = IMSService(world.db, await world.user())
+    rows = (await ims.list_ledger(page_size=100))["items"]
+    labelled = [r for r in rows if r["shipment"] and r["shipment"].get("reconciliation")]
+    assert labelled and all(r["shipment"]["order_number"] for r in labelled)
+    assert all(r["shipment"]["awb"] for r in labelled)
+
+    kind = labelled[0]["movement_type"]
+    report = await ims_reports.build_report(ims, "inventory_history", movement_type=kind)
+    types = {row[1] for row in report["rows"]}
+    assert types and all("RTO return reconciliation" in t for t in types)
+    reference = labelled[0]["reference_no"]
+    only = await ims_reports.build_report(ims, "inventory_history", reference_no=reference)
+    assert {row[9] for row in only["rows"]} == {reference}

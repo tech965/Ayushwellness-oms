@@ -213,9 +213,9 @@ async def test_delivered_without_a_deduction_counts_only_verified_contents(world
     _, unconfirmed = await world.parcel(quantity=2, confirm=False)
     await dispatch(world, unconfirmed)
     await event(world, unconfirmed, "DELIVERED", at(D))
-    # No Out for Delivery scan, but staff confirmed the contents: verified.
+    # No pickup scan, but staff confirmed the contents: verified.
     _, no_ofd = await world.parcel(quantity=3)
-    await event(world, no_ofd, "PICKED UP", at(D - timedelta(days=1)))
+    await event(world, no_ofd, "IN TRANSIT", at(D - timedelta(days=1)))
     await event(world, no_ofd, "DELIVERED", at(D))
     # Unmapped SKU.
     await world.item("SKU-X", stock=10)

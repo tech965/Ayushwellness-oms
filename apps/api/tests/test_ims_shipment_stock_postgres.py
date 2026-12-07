@@ -92,9 +92,8 @@ async def _assert_ledger_matches_balances(db: AsyncSession) -> None:
 @pytest.mark.parametrize("round_", range(3))
 async def test_simultaneous_duplicate_webhooks_deduct_once(world: World, round_):
     shipment_id, awb = await world.parcel(quantity=7)
-    await world.webhook(awb, "PICKED UP", 24)
 
-    results = await _together(*[_deliver(awb, OFD, 48) for _ in range(10)])
+    results = await _together(*[_deliver(awb, "PICKED UP", 48) for _ in range(10)])
 
     await _reconcile(shipment_id)  # what the retry worker would do
     assert await world.balance("SKU-A") == 93, results
@@ -117,13 +116,13 @@ async def test_simultaneous_nimbuspost_webhooks_deduct_once(world: World, round_
     world.db.add(shipment)
     await world.db.commit()
     await world.confirm(shipment.id, {rows["SKU-A"]: 7})
-    await NimbusPostWebhookService(world.db).apply_tracking_webhook(payload(awb, "PKD", 24))
+    await NimbusPostWebhookService(world.db).apply_tracking_webhook(payload(awb, "PP", 24))
     shipment_id = shipment.id
 
     async def deliver():
         async with _Session() as session:
             await NimbusPostWebhookService(session).apply_tracking_webhook(
-                payload(awb, "OFD", 48))
+                payload(awb, "PKD", 48))
 
     results = await _together(*[deliver() for _ in range(10)])
 
@@ -154,10 +153,7 @@ async def test_simultaneous_reconciles_of_one_shipment_deduct_once(world: World)
 
 async def test_competing_shipments_never_overdraw_402(world: World):
     parcels = [await world.parcel(quantity=30) for _ in range(6)]  # 180 wanted, 100 held
-    for _, awb in parcels:
-        await world.webhook(awb, "PICKED UP", 24)
-
-    await _together(*[_deliver(awb, OFD, 48) for _, awb in parcels])
+    await _together(*[_deliver(awb, "PICKED UP", 48) for _, awb in parcels])
     for shipment_id, _ in parcels:
         await _reconcile(shipment_id)
 
@@ -177,10 +173,9 @@ async def test_opposite_product_orders_do_not_deadlock(world: World):
         order_id, rows = await world.order(*(lines if n % 2 else lines[::-1]))
         shipment_id, awb = await world.shipment(order_id)
         await world.confirm(shipment_id, dict.fromkeys(rows.values(), 1))
-        await world.webhook(awb, "PICKED UP", 24)
         parcels.append((shipment_id, awb))
 
-    results = await _together(*[_deliver(awb, OFD, 48) for _, awb in parcels])
+    results = await _together(*[_deliver(awb, "PICKED UP", 48) for _, awb in parcels])
 
     assert not [r for r in results if isinstance(r, Exception)], results
     assert (await world.balance("SKU-A"), await world.balance("SKU-B")) == (92, 92)

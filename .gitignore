@@ -30,6 +30,8 @@ htmlcov/
 # --- Databases ---
 *.sqlite3
 *.db
+# Database copies can hold real customer data: never commit them.
+*.db.bak*
 
 # --- Logs ---
 *.log

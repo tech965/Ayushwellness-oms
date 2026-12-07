@@ -6,7 +6,11 @@ from datetime import datetime
 from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.orm import selectinload
 
-from app.core.timezone import to_ist
+from app.core.timezone import IST_OFFSET, to_ist
+from app.integrations.shiprocket.normalizer import (
+    TRACKING_NORMALIZER,
+    WEBHOOK_TRACKING_NORMALIZER,
+)
 from app.models.order import Order
 from app.models.shipment import Shipment, ShipmentEvent
 from app.repositories.base import AppendOnlyRepository, BaseRepository
@@ -208,9 +212,41 @@ class ShipmentEventRepository(AppendOnlyRepository[ShipmentEvent]):
             )
         if ignore_source is not None:
             stmt = stmt.where(ShipmentEvent.source != ignore_source)
+        # A scan withdrawn by unlinking an AWB does not block storing it again.
+        stmt = stmt.where(ShipmentEvent.source.not_like("unlinked:%"))
         # One scan can be stored once by each NimbusPost path, so more than one
         # row may match.
         result = await self.session.execute(
             stmt.order_by(ShipmentEvent.created_at, ShipmentEvent.id).limit(1)
         )
-        return result.scalars().first()
+        found = result.scalars().first()
+        if found is None and not external_event_id and event_timestamp.tzinfo is not None:
+            found = await self._stored_before_zone_fix(shipment_id, status, event_timestamp)
+        return found
+
+    async def _stored_before_zone_fix(
+        self, shipment_id: uuid.UUID, status: str, instant: datetime
+    ) -> ShipmentEvent | None:
+        """Shiprocket scans saved before naive times were read as IST hold the
+        wall-clock digits as UTC (5h30 later). Recognise a replay of one by
+        reading its original text again, so it is not stored twice. The old row
+        is left as it is."""
+        rows = (
+            await self.session.execute(
+                select(ShipmentEvent)
+                .where(
+                    ShipmentEvent.shipment_id == shipment_id,
+                    ShipmentEvent.status == status,
+                    ShipmentEvent.source.like("shiprocket%"),
+                    ShipmentEvent.event_timestamp > instant,
+                    ShipmentEvent.event_timestamp <= instant + IST_OFFSET,
+                )
+                .order_by(ShipmentEvent.created_at, ShipmentEvent.id)
+            )
+        ).scalars()
+        for row in rows:
+            raw = row.raw_payload if isinstance(row.raw_payload, dict) else {}
+            for normalizer in (TRACKING_NORMALIZER, WEBHOOK_TRACKING_NORMALIZER):
+                if normalizer.normalize_event(raw)["event_timestamp"] == instant:
+                    return row
+        return None

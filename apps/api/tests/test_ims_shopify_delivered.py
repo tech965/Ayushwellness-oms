@@ -533,7 +533,7 @@ async def test_excel_has_the_two_sheets_and_changes_no_stock(db_session):
     data = await report(db_session, full=True)
     book = load_workbook(BytesIO(to_xlsx(data)))
 
-    assert book.sheetnames == ["Delivered Products", "Data Exceptions"]
+    assert book.sheetnames == ["Delivered Products", "Other SKUs", "Data Exceptions"]
     delivered = [list(r) for r in book["Delivered Products"].iter_rows(values_only=True)]
     assert delivered[0] == [
         "IMS Category", "IMS Product / Flavour", "Delivered Quantity", "Reporting Unit",
@@ -585,7 +585,7 @@ async def test_api_serves_shopify_deliveries_next_to_rto_and_needs_ims_read(
     assert export.status_code == 200
     assert "delivered-products_" in export.headers["content-disposition"]
     book = load_workbook(BytesIO(export.content))
-    assert book.sheetnames == ["Delivered Products", "Data Exceptions"]
+    assert book.sheetnames == ["Delivered Products", "Other SKUs", "Data Exceptions"]
     assert [c.value for c in book["Delivered Products"][2]][:4] == [
         "Herbal Masala", "Paan Flavour", 4, "Outer"]
     assert await db_session.scalar(ledger) == before

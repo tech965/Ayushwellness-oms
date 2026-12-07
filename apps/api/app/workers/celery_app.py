@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from celery import Celery
 from celery.schedules import crontab
-from celery.signals import worker_process_init
+from celery.signals import celeryd_init, worker_process_init
 
 from app.core.config import settings
 from app.core.logging import get_logger
@@ -85,6 +85,8 @@ celery_app = Celery(
         "app.tasks.shiprocket_wallet_sync",
         "app.tasks.whatsapp_tasks",
         "app.tasks.ims_shipment_stock",
+        "app.tasks.courier_recovery",
+        "app.tasks.ims_reconciliation",
         # Provider-specific task modules are added here as needed, e.g.:
         # "app.tasks.delay_detection",
     ],
@@ -243,6 +245,28 @@ celery_app.conf.update(
             "task": "ims.reconcile_shipment_stock",
             "schedule": 600.0,
         },
+        # Reprocesses courier webhooks interrupted part way.
+        "recover-courier-deliveries": {
+            "task": "couriers.recover_deliveries",
+            "schedule": 300.0,
+        },
+        # The worker's own report of its stock settings (see
+        # app.services.ims_activation_service).
+        "ims-activation-heartbeat": {
+            "task": "ims.activation_heartbeat",
+            "schedule": 300.0,
+        },
+        # Read-only daily check of warehouse 402 stock against its ledger. Logs
+        # findings; never changes stock. 02:00 UTC = 07:30 IST.
+        "reconcile-warehouse-stock-daily": {
+            "task": "ims.reconcile_warehouse_stock_daily",
+            "schedule": crontab(hour=2, minute=0),
+        },
+        # Returns at once unless SHIPROCKET_TRACKING_SCHEDULE_ENABLED is set.
+        "scheduled-shiprocket-tracking": {
+            "task": "shiprocket.scheduled_tracking",
+            "schedule": 1800.0,
+        },
         "reap-stale-sync-jobs": {
             "task": "sync.reap_stale",
             "schedule": 600.0,
@@ -273,3 +297,12 @@ celery_app.conf.update(
         },
     },
 )
+
+
+@celeryd_init.connect
+@worker_process_init.connect
+def _mark_worker_process(**_: object) -> None:
+    """Only a real worker reports itself as the worker; the API also imports this."""
+    from app.services.ims_activation_service import set_process_role
+
+    set_process_role("worker")

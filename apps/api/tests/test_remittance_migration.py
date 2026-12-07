@@ -60,7 +60,16 @@ def _sqlite_friendly(module):
 
 def test_single_alembic_head_and_revision_chain():
     script = ScriptDirectory.from_config(Config(str(API_ROOT / "alembic.ini")))
-    assert script.get_heads() == ["b6d8f0a2c4e6"]  # one head: order-created index (cohort report)
+    assert script.get_heads() == ["f7a2c9e4b1d8"]  # one head: courier return AWBs
+    assert script.get_revision("f7a2c9e4b1d8").down_revision == "e5b1d7f3a9c4"
+    assert script.get_revision("e5b1d7f3a9c4").down_revision == "c3a7e9f1b5d2"
+    # The merge of the two branches that both followed b6d8f0a2c4e6.
+    assert set(script.get_revision("c3a7e9f1b5d2").down_revision) == {
+        "a1f4c7e9b3d8",
+        "d2f6b8a1c4e7",
+    }
+    assert script.get_revision("a1f4c7e9b3d8").down_revision == "b6d8f0a2c4e6"
+    assert script.get_revision("d2f6b8a1c4e7").down_revision == "b6d8f0a2c4e6"
     assert script.get_revision("b6d8f0a2c4e6").down_revision == "a3c5e7b9d1f2"
     assert script.get_revision("a3c5e7b9d1f2").down_revision == "f1a9c7d3b5e2"
     assert script.get_revision("f1a9c7d3b5e2").down_revision == "e8b2d4f6a1c3"

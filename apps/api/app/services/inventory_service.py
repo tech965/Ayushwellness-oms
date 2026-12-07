@@ -66,6 +66,7 @@ from typing import Any, NamedTuple
 from sqlalchemy import select  # pyright: ignore[reportMissingImports]
 from sqlalchemy.exc import IntegrityError  # pyright: ignore[reportMissingImports]
 
+from app.core.config import settings
 from app.core.exceptions import NotFoundError, ValidationError
 from app.core.logging import get_logger
 from app.models.auth import User
@@ -441,6 +442,8 @@ class InventoryService:
         a half-applied version of each other: whichever gets here first
         is fully visible (committed) to the other before it proceeds.
         """
+        if not settings.OMS_BOX_INVENTORY_AUTOMATION_ENABLED:
+            return
         order = await self.orders.get_for_update(order_id)
         order_is_cancelled = order is not None and order.status == OrderStatus.CANCELLED
         if items is None:

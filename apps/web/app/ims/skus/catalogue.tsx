@@ -5,7 +5,6 @@ import { useRouter } from "next/navigation"
 
 import { fmt, Pager, SimpleSelect, useDebounced } from "@/components/ims/common"
 import { DataTable, type DataTableColumn } from "@/components/shared/data-table"
-import { PageHeader } from "@/components/shared/page-header"
 import { ProductThumbnail } from "@/components/shared/product-thumbnail"
 import { QueryStates } from "@/components/shared/query-states"
 import { Badge } from "@/components/ui/badge"
@@ -15,7 +14,7 @@ import type { CatalogProduct, CatalogVariant } from "@/types/ims"
 
 type Row = CatalogVariant & { product: CatalogProduct }
 
-export default function ImsSkusPage() {
+export default function CatalogueVariants() {
   const router = useRouter()
   const [q, setQ] = React.useState("")
   const [category, setCategory] = React.useState<string>()
@@ -52,7 +51,6 @@ export default function ImsSkusPage() {
 
   return (
     <div className="space-y-4">
-      <PageHeader title="SKUs" description="Every Shopify variant; inventory is tracked per variant." />
       <div className="flex flex-wrap gap-3">
         <Input className="w-64" placeholder="Search SKU, product, barcode…" value={q} onChange={(e) => { setQ(e.target.value); setPage(1) }} />
         <div className="w-48">

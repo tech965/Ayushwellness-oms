@@ -44,12 +44,13 @@ import {
   useShipmentStockList,
   useSkuRules,
 } from "@/services/ims-shipment-stock"
+import { ActivityTab } from "./activity"
 import { RtoReturnsTab, RtoSection } from "./rto-returns"
 import type { ImsItem } from "@/types/ims"
 import type { CourierAlert, SetupCheck, ShipmentStockDetail, ShipmentStockRow, SkuRule } from "@/types/ims-shipment-stock"
 
 const STATUS_LABEL: Record<string, string> = {
-  awaiting_trigger: "Waiting for Out for Delivery",
+  awaiting_trigger: "Waiting for courier pickup",
   blocked: "Blocked",
   needs_review: "Needs manual review",
   deducted: "Stock deducted",
@@ -66,17 +67,22 @@ const REASON_TEXT: Record<string, string> = {
   allocation_exceeds_order: "The confirmed quantities exceed what the order still has. Confirm them again.",
   order_changed_reconfirm_contents: "The order's items changed. Confirm the contents again.",
   mapped_item_inactive: "A mapped inventory item is inactive.",
+  sku_deactivated: "These SKUs are deactivated in SKU Management.",
   conflicting_count_units: "The same product is mapped with two different counting units.",
   warehouse_402_unavailable: "Warehouse 402 is missing or inactive.",
   source_warehouse_unavailable: "The warehouse chosen as the supplier is missing or inactive.",
-  delivered_without_out_for_delivery:
-    "Delivered, but no Out for Delivery scan was received. Nothing was deducted automatically.",
+  delivered_without_pickup:
+    "Delivered, but no courier pickup scan was received. Nothing was deducted automatically.",
+  unrecognised_courier_status:
+    "The courier sent a status the system does not recognise. Nothing was deducted.",
   returned_without_deduction: "Returned without an earlier deduction. Check the physical stock by hand.",
   cancelled_after_deduction: "Cancelled after stock was deducted. Nothing was restored automatically.",
-  cancelled_with_out_for_delivery: "Cancelled but also Out for Delivery. Nothing was deducted.",
+  cancelled_after_pickup: "Picked up and also cancelled. Nothing was deducted.",
   no_reliable_pickup_scan: "No pickup scan with a courier time proves it left after the start time.",
   too_close_to_start_time: "Picked up too close to the start time to be sure it was after it.",
   dispatched_before_start: "It left the warehouse before the start time.",
+  created_before_activation:
+    "The parcel existed before automation was activated. Handle its stock by hand.",
   handled_manually: "Staff handle this parcel's stock by hand. Automation will not touch it.",
   received_without_deduction:
     "Received back without a deduction. Automation will not touch it; see the receipt for its stock reconciliation.",
@@ -91,6 +97,7 @@ function reasonDetail(row: ShipmentStockRow): string | null {
   const d = row.reason_detail
   if (!d) return null
   if (d.skus) return d.skus.join(", ")
+  if (d.statuses) return d.statuses.join(", ")
   if (d.products)
     return d.products.map((p) => `${p.product}: needs ${p.required}, has ${p.available}`).join("; ")
   return d.product ?? null
@@ -327,7 +334,8 @@ function ReturnForm({ detail }: { detail: ShipmentStockDetail }) {
             <TableHead className="text-right">Deducted</TableHead>
             <TableHead className="w-28">Sellable</TableHead>
             <TableHead className="w-28">Damaged</TableHead>
-            <TableHead className="text-right">Not received</TableHead>
+            <TableHead className="text-right">Received</TableHead>
+            <TableHead className="text-right">Missing</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -352,6 +360,11 @@ function ReturnForm({ detail }: { detail: ShipmentStockDetail }) {
                   value={values[m.movement_id].damaged}
                   onChange={(e) => set(m.movement_id, "damaged", e.target.value)}
                 />
+              </TableCell>
+              <TableCell className="text-right tabular-nums">
+                {sellable === null || damaged === null || sellable + damaged > m.quantity
+                  ? "—"
+                  : fmt(sellable + damaged)}
               </TableCell>
               <TableCell className="text-right tabular-nums">
                 {sellable === null || damaged === null || sellable + damaged > m.quantity
@@ -520,7 +533,7 @@ function ShipmentDialog({ shipmentId, onClose }: { shipmentId: string; onClose: 
 }
 
 const EVENT_LABEL: Record<string, string> = {
-  shipment_out: "Deducted (Out for Delivery)",
+  shipment_out: "Deducted (courier pickup)",
   shipment_return_in: "Restored (return received)",
 }
 const TRIGGER_LABEL: Record<string, string> = {
@@ -974,15 +987,15 @@ export default function ShipmentStockPage() {
   return (
     <div className="space-y-4">
       <PageHeader
-        title="Shipment Stock"
-        description="Warehouse 402 stock for Shiprocket and NimbusPost customer shipments: parcel contents, returns, blocked items and movement history."
+        title="Courier Stock Automation"
+        description="Warehouse 402 stock for Shiprocket and NimbusPost customer shipments: courier events, parcel contents, returns, blocked items and movement history."
       />
       {activation.isError && (
         <p role="alert" className="text-destructive text-sm">{getApiErrorMessage(activation.error)}</p>
       )}
       {status && !status.active && (
         <div role="status" className="rounded-md border border-amber-500/50 bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
-          <p className="font-medium">Automatic stock updates are OFF. No shipment changes stock.</p>
+          <p className="font-medium">Automatic warehouse 402 updates are OFF. No shipment changes warehouse stock.</p>
           <ul className="list-disc pl-5">
             {status.blockers.map((b) => <li key={b}>{b}</li>)}
           </ul>
@@ -996,14 +1009,31 @@ export default function ShipmentStockPage() {
           {status.stock_count_reference}.
         </p>
       )}
-      <Tabs defaultValue="shipments">
+      {status?.controls && (
+        <ul aria-label="Courier controls" className="flex flex-wrap gap-2 text-sm">
+          {(
+            [
+              ["Courier tracking", status.controls.courier_tracking_ingestion],
+              ["OMS box inventory automation", status.controls.oms_box_inventory],
+              ["Warehouse 402 stock automation", status.controls.warehouse_402_stock],
+            ] as const
+          ).map(([label, on]) => (
+            <li key={label} className="bg-card rounded-md border px-3 py-1">
+              {label}: <strong>{on ? "ON" : "OFF"}</strong>
+            </li>
+          ))}
+        </ul>
+      )}
+      <Tabs defaultValue="activity">
         <TabsList>
+          <TabsTrigger value="activity">Activity</TabsTrigger>
           <TabsTrigger value="shipments">Shipments</TabsTrigger>
           <TabsTrigger value="returns">NimbusPost returns</TabsTrigger>
           <TabsTrigger value="skus">SKU conversions</TabsTrigger>
           <TabsTrigger value="history">Movement history</TabsTrigger>
           <TabsTrigger value="health">Courier health</TabsTrigger>
         </TabsList>
+        <TabsContent value="activity"><ActivityTab onOpen={setOpen} reasonText={REASON_TEXT} statusLabel={STATUS_LABEL} /></TabsContent>
         <TabsContent value="shipments"><ShipmentsTab onOpen={setOpen} /></TabsContent>
         <TabsContent value="returns"><RtoReturnsTab onOpen={setOpen} /></TabsContent>
         <TabsContent value="skus"><SkuRulesTab /></TabsContent>

@@ -269,6 +269,17 @@ async def _upsert_shipment(session: AsyncSession, data: dict[str, Any]) -> tuple
         else None
     )
 
+    if existing is None and source_system == SourceSystem.SHIPROCKET and data.get("awb"):
+        # A parcel recorded from its AWB alone (webhook or staff link) is the
+        # same parcel: key it by the Shiprocket id now that it is known.
+        keyed_by_awb = await ShipmentRepository(session).get_by_source_external_id(
+            source_system=source_system, external_id=data["awb"]
+        )
+        if keyed_by_awb is not None and not keyed_by_awb.shiprocket_shipment_id and external_id:
+            keyed_by_awb.external_id = external_id
+            await session.flush()
+            existing = keyed_by_awb
+
     if existing is not None:
         data.pop("channel_order_id", None)  # not needed -- order_id is already known
         data.pop("shiprocket_order_id", None)

@@ -37,6 +37,11 @@ def extract_body_token(payload: dict[str, Any]) -> str | None:
     return None
 
 
+def without_body_token(payload: dict[str, Any]) -> dict[str, Any]:
+    """The payload without any field that can carry the shared secret."""
+    return {k: v for k, v in payload.items() if k not in _BODY_TOKEN_KEYS}
+
+
 def verify_webhook_token(*, header_token: str | None, body_token: str | None, secret: str) -> bool:
     """Constant-time compare against `secret`, tried against whichever of
     `header_token`/`body_token` is present. Returns False (never raises)
