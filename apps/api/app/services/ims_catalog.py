@@ -163,6 +163,22 @@ CURATED_CATALOG: dict[str, list[dict[str, Any]]] = {
 # the same "don't guess, ask" treatment.
 UNCLASSIFIED_SKUS: dict[str, str] = {}
 
+# Bundles and kits are not products of the IMS: they are not in the curated
+# catalogue and are not stocked as such, so they are left out of the stock
+# overview, pickers, dashboard and history (their rows stay in the database).
+BUNDLE_SKUS = frozenset({"GTDT-BDL1", "SHJT-VJR-1"})
+
+
+def is_bundle(name: str | None, sku: str | None = None, category: str | None = None) -> bool:
+    """True for a bundle / kit / combo listing: the catalogue's own title rule
+    (`_is_bundle_or_kit`) plus the known bundle SKUs and the Kits & Combos
+    category. SQL form: `ims_service.bundle_condition`."""
+    return bool(
+        (sku or "").strip().upper() in BUNDLE_SKUS
+        or _is_bundle_or_kit(name or "")
+        or "combo" in (category or "").lower()
+    )
+
 
 # ------------------------------------------------------------ product grouping
 # Stock is stored per Shopify variant, but the IMS shows and counts it per

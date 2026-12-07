@@ -75,6 +75,7 @@ function ProductStockDialog({
   // Stock is counted per product, so no pack size is asked for: new stock is
   // recorded against the product's first one.
   const selected: PackagingOption | undefined = options[0]
+  const availableHere = warehouse ? (group.by_warehouse[warehouse] ?? 0) : 0
   const n = /^\d+$/.test(qty) ? Number(qty) : 0
   const invalid = !selected || !warehouse || n <= 0 || adjust.isPending || resolving
 
@@ -138,6 +139,14 @@ function ProductStockDialog({
           <div className="space-y-1">
             <Label htmlFor="product-stock-qty">Quantity</Label>
             <Input id="product-stock-qty" type="number" min={1} step={1} value={qty} onChange={(e) => setQty(e.target.value)} />
+            {txnType === "reduce" && warehouse && (
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="text-muted-foreground">In this warehouse now: {fmt(availableHere)}</span>
+                <Button type="button" variant="outline" size="sm" disabled={availableHere <= 0} onClick={() => setQty(String(availableHere))}>
+                  Remove all ({fmt(availableHere)})
+                </Button>
+              </div>
+            )}
           </div>
           <div className="space-y-1">
             <Label htmlFor="product-stock-reason">Reason / remarks</Label>

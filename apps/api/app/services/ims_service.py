@@ -126,6 +126,19 @@ def display_name(item: ImsItem) -> str:
     return ims_catalog.product_name(item.name, item.sku)
 
 
+def bundle_condition() -> Any:
+    """SQL form of `ims_catalog.is_bundle` on `ImsItem`: bundles, kits and
+    combos, which the IMS does not stock or report."""
+    name = ImsItem.name
+    return or_(
+        name.ilike("%bundle%"),
+        name.ilike("%combo%"),
+        name.ilike("%kit%"),
+        func.coalesce(ImsItem.category, "").ilike("%combo%"),
+        func.upper(func.coalesce(ImsItem.sku, "")).in_(ims_catalog.BUNDLE_SKUS),
+    )
+
+
 def group_key(item: ImsItem) -> str:
     """Items sharing this key are one product with one stock quantity."""
     if item.kind != KIND_FINISHED:
@@ -421,17 +434,24 @@ class IMSService:
                     "added to it. Reactivate it first."
                 )
 
-    async def _product_items(self, item: ImsItem) -> list[ImsItem]:
-        """Every stock record of `item`'s product, `item` itself first."""
+    async def _product_items(self, item: ImsItem, *, include_inactive: bool = False) -> list[ImsItem]:
+        """Every stock record of `item`'s product, `item` itself first.
+
+        Inactive records are left out by default (courier stock never moves
+        through them). A manual removal asks for them too: stock held on an
+        inactive record is still shown on the Categories page, so it must be
+        removable. Active records are always used first."""
         if item.kind != KIND_FINISHED:
             return [item]
-        rows = (
-            await self.session.execute(
-                select(ImsItem).where(ImsItem.kind == KIND_FINISHED, ImsItem.is_active.is_(True))
-            )
-        ).scalars()
+        stmt = select(ImsItem).where(ImsItem.kind == KIND_FINISHED)
+        if not include_inactive:
+            stmt = stmt.where(ImsItem.is_active.is_(True))
+        rows = (await self.session.execute(stmt)).scalars()
         others = [i for i in rows if i.id != item.id and group_key(i) == group_key(item)]
-        return [item, *sorted(others, key=lambda i: (ims_catalog.pack_rank(i.sku), i.name))]
+        return [
+            item,
+            *sorted(others, key=lambda i: (not i.is_active, ims_catalog.pack_rank(i.sku), i.name)),
+        ]
 
     def _draw(
         self, locked: dict, warehouse_id: uuid.UUID, members: list[ImsItem], qty: int
@@ -925,7 +945,12 @@ class IMSService:
         warehouse_id: uuid.UUID | None = None,
         limit: int = 30,
     ) -> list[dict[str, Any]]:
-        stmt = select(ImsItem).where(ImsItem.is_active.is_(True)).order_by(ImsItem.name).limit(limit)
+        stmt = (
+            select(ImsItem)
+            .where(ImsItem.is_active.is_(True), ~bundle_condition())
+            .order_by(ImsItem.name)
+            .limit(limit)
+        )
         if kind:
             stmt = stmt.where(ImsItem.kind == kind)
         if q and q.strip():
@@ -949,7 +974,7 @@ class IMSService:
     ) -> dict[str, Any]:
         """One row per product (or packaging unit), with its quantity in every
         IMS warehouse."""
-        stmt = select(ImsItem)
+        stmt = select(ImsItem).where(~bundle_condition())
         if not include_inactive:
             stmt = stmt.where(ImsItem.is_active.is_(True))
         if kind:
@@ -1035,6 +1060,8 @@ class IMSService:
             if choice["product_key"] in listed_keys:
                 continue
             if category and choice["category"] != category:
+                continue
+            if ims_catalog.is_bundle(choice["label"], choice["sku"], choice["category"]):
                 continue
             rows.append({
                 "id": f"catalog:{choice['variant_id']}", "kind": KIND_FINISHED,
@@ -1152,7 +1179,11 @@ class IMSService:
                 if replay is None:
                     raise
                 return {**await self._adjustment_dict(replay), "replayed": True}
-            members = [item] if direction == "in" else await self._product_items(item)
+            members = (
+                [item]
+                if direction == "in"
+                else await self._product_items(item, include_inactive=True)
+            )
             locked = await self._lock_balances([(wh.id, i.id) for i in members])
             parts = [(item, qty)] if direction == "in" else self._draw(locked, wh.id, members, qty)
             now = datetime.now(UTC)
@@ -1602,7 +1633,7 @@ class IMSService:
         self, *, warehouse_id=None, item_id=None, adjustment_type=None,  # noqa: ANN001
         date_from: date | None = None, date_to: date | None = None, page=1, page_size=25,
     ) -> dict[str, Any]:
-        conds = []
+        conds = [ImsAdjustment.item_id.not_in(select(ImsItem.id).where(bundle_condition()))]
         if warehouse_id:
             conds.append(ImsAdjustment.warehouse_id == warehouse_id)
         if item_id:
@@ -1816,7 +1847,7 @@ class IMSService:
         self, *, warehouse_id, item_id, movement_type, q, category, reference_no,  # noqa: ANN001
         date_from: date | None, date_to: date | None,
     ) -> list:
-        conds = []
+        conds = [ImsLedger.item_id.not_in(select(ImsItem.id).where(bundle_condition()))]
         if warehouse_id:
             conds.append(ImsLedger.warehouse_id == warehouse_id)
         if item_id:
@@ -2040,6 +2071,7 @@ class IMSService:
         stmt = (
             select(ImsLedger.warehouse_id, ImsLedger.item_id, func.sum(ImsLedger.quantity_delta))
             .join(ImsItem, ImsItem.id == ImsLedger.item_id)
+            .where(~bundle_condition())
             .group_by(ImsLedger.warehouse_id, ImsLedger.item_id)
         )
         if as_of is not None:
@@ -2328,6 +2360,8 @@ class IMSService:
                 continue
             if category and choice["category"] != category:
                 continue
+            if ims_catalog.is_bundle(choice["label"], choice["sku"], choice["category"]):
+                continue
             item = {
                 "id": f"catalog:{choice['variant_id']}", "kind": KIND_FINISHED,
                 "name": choice["label"], "product_key": choice["product_key"],
@@ -2350,7 +2384,7 @@ class IMSService:
         date_to = date_to or today
         date_from = date_from or (date_to - timedelta(days=6))
 
-        item_stmt = select(ImsItem).where(ImsItem.is_active.is_(True))
+        item_stmt = select(ImsItem).where(ImsItem.is_active.is_(True), ~bundle_condition())
         if category:
             item_stmt = item_stmt.where(ImsItem.category == category)
         if q and q.strip():
@@ -2499,7 +2533,9 @@ class IMSService:
 
     async def categories(self) -> list[str]:
         rows = await self.session.execute(
-            select(ImsItem.category).where(ImsItem.category.is_not(None)).distinct()
+            select(ImsItem.category)
+            .where(ImsItem.category.is_not(None), ~bundle_condition())
+            .distinct()
         )
         return sorted(r[0] for r in rows.all())
 
