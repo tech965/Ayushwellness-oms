@@ -45,7 +45,7 @@ const TXN_TYPES = [
  * `adjustment_type`/`direction` sent to `/stock/adjustments` -- no
  * backend schema change) -- it exists only so the reason/remarks field
  * records WHY the stock was added, distinguishing an initial opening
- * balance from routine restocking in Inventory History without a new
+ * balance from routine restocking in the stock ledger without a new
  * ledger concept. */
 function adjustmentTypeFor(txnType: string): "increase" | "decrease" {
   return txnType === "reduce" ? "decrease" : "increase"
@@ -118,7 +118,7 @@ function ProductStockDialog({
       <DialogContent onClick={(e) => e.stopPropagation()}>
         <DialogHeader>
           <DialogTitle>Add / reduce stock</DialogTitle>
-          <DialogDescription>Every change is recorded in Inventory History with product, warehouse, type, quantity, reason and timestamp.</DialogDescription>
+          <DialogDescription>Every change is recorded with product, warehouse, type, quantity, reason and timestamp.</DialogDescription>
         </DialogHeader>
         <div className="space-y-3">
           <div className="space-y-1">
@@ -229,49 +229,6 @@ function ProductRow({ group, locations }: { group: CategoryOverviewGroup; locati
   )
 }
 
-/** Adds the listed categories and everything they leave out, so this page's
- * warehouse totals match the Dashboard, Stock Overview and History. */
-function WarehouseTotals({ data }: { data: CategoriesOverview }) {
-  const listed = (id: string) =>
-    data.items.reduce((sum, e) => sum + e.groups.reduce((n, g) => n + (g.by_warehouse[id] ?? 0), 0), 0)
-  const listedTotal = data.items.reduce((sum, e) => sum + e.total_stock, 0)
-  const rows = [
-    { label: "In the categories above", at: listed, total: listedTotal },
-    { label: "Other products (kits, bundles and uncategorised)", at: (id: string) => data.other_stock.by_warehouse[id] ?? 0, total: data.other_stock.total },
-    { label: "All finished stock", at: (id: string) => listed(id) + (data.other_stock.by_warehouse[id] ?? 0), total: listedTotal + data.other_stock.total },
-  ]
-  return (
-    <div className="bg-card overflow-x-auto rounded-lg border">
-      <Table>
-        <TableHeader>
-          <TableRow>
-            <TableHead>Warehouse totals</TableHead>
-            {data.locations.map((l) => (
-              <TableHead key={l.id} className="text-right">
-                {locationHeading(l)}
-              </TableHead>
-            ))}
-            <TableHead className="text-right">Total Stock</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {rows.map((row, i) => (
-            <TableRow key={row.label} className={i === rows.length - 1 ? "font-semibold" : undefined}>
-              <TableCell>{row.label}</TableCell>
-              {data.locations.map((l) => (
-                <TableCell key={l.id} className="text-right tabular-nums">
-                  {fmt(row.at(l.id))}
-                </TableCell>
-              ))}
-              <TableCell className="text-right tabular-nums">{fmt(row.total)}</TableCell>
-            </TableRow>
-          ))}
-        </TableBody>
-      </Table>
-    </div>
-  )
-}
-
 function CategorySection({ entry, locations }: { entry: CategoryOverviewEntry; locations: NamedLocation[] }) {
   const [open, setOpen] = React.useState(false)
   return (
@@ -329,7 +286,6 @@ export default function ImsCategoriesPage() {
             {d.items.map((entry) => (
               <CategorySection key={entry.category} entry={entry} locations={d.locations} />
             ))}
-            <WarehouseTotals data={d} />
             {d.unclassified.length > 0 && (
               <div className="bg-muted/20 rounded-lg border border-dashed p-4">
                 <p className="text-sm font-medium">Not in Herbal Masala, Ayurvedic or Nutraceutical</p>

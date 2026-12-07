@@ -172,7 +172,7 @@ class ImsSkuService:
         return code
 
     async def _catalogue(self) -> dict[str, tuple[dict[str, Any], dict[str, Any]]]:
-        snap = await ims_catalog.get_catalog(self.session)
+        snap = await ims_catalog.get_catalog(self.session, include_manual=False)
         found: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
         for product in ims_catalog.filter_products(snap.products, status="active"):
             for variant in product["variants"]:
@@ -210,6 +210,14 @@ class ImsSkuService:
                 updated_by=self.actor.id if self.actor else None,
             )
         else:
+            if ims_catalog.is_bundle(label, code):
+                raise ValidationError(
+                    "Bundles, kits, combos and new Herbal Masala listings are not stocked "
+                    "in the IMS, so a product with this name would be hidden."
+                )
+            taken = ims_catalog.product_choices([p for p, _ in (await self._catalogue()).values()])
+            if any(c["label"].casefold() == label.casefold() for c in taken):
+                raise ConflictError(f"{label} is already a product. Pick it in Add / Remove stock.")
             row = ImsSku(
                 sku=code,
                 sku_key=sku_key(code),

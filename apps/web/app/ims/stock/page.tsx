@@ -15,7 +15,7 @@ import {
   WarehouseBadge,
   WarehouseSelect,
 } from "@/components/ims/common"
-import { BulkStockDialog } from "@/components/ims/bulk-stock-dialog"
+import { AddProductDialog } from "@/components/ims/add-product-dialog"
 import { PageHeader } from "@/components/shared/page-header"
 import { QueryStates } from "@/components/shared/query-states"
 import { Button } from "@/components/ui/button"
@@ -126,8 +126,8 @@ function AddStockDialog({ onClose }: { onClose: () => void }) {
           <DialogTitle>{removing ? "Remove stock" : "Add stock"}</DialogTitle>
           <DialogDescription>
             {removing
-              ? "Take stock out for one or many products (damaged, missing or a count correction). It can never go below zero, and every removal is kept in the inventory movement history."
-              : "Record stock receipts for one or many products. Every addition is kept in the inventory movement history."}
+              ? "Take stock out for one or many products (damaged, missing or a count correction). It can never go below zero, and every removal is recorded."
+              : "Record stock receipts for one or many products. Every addition is recorded."}
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-3">
@@ -184,7 +184,7 @@ function AddStockDialog({ onClose }: { onClose: () => void }) {
                 </div>
                 {r.error && (
                   <p role="alert" className="text-destructive text-xs">
-                    {r.error} Save again to retry. Before removing and re-adding it, check Inventory History.
+                    {r.error} Save again to retry. Before removing and re-adding it, check the stock shown.
                   </p>
                 )}
               </div>
@@ -258,7 +258,7 @@ export default function ImsStockPage() {
   const [includeInactive, setIncludeInactive] = React.useState(false)
   const [page, setPage] = React.useState(1)
   const [addOpen, setAddOpen] = React.useState(false)
-  const [bulkOpen, setBulkOpen] = React.useState(false)
+  const [productOpen, setProductOpen] = React.useState(false)
   const dq = useDebounced(q)
   const reset = () => setPage(1)
   const query = useStock({ q: dq, warehouse_id: warehouse, kind, category, status, include_inactive: includeInactive, page, page_size: 25 })
@@ -268,16 +268,14 @@ export default function ImsStockPage() {
     <div className="space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <PageHeader title="Stock Overview" description="Current stock per item and warehouse." />
-        {hasPermission("ims.stock.write") && (
-          <div className="flex flex-wrap gap-2">
-            <Button variant="outline" onClick={() => setBulkOpen(true)}>
-              <Plus className="size-4" /> Bulk add stock
+        <div className="flex flex-wrap gap-2">
+          {hasPermission("ims.manage") && (
+            <Button variant="outline" onClick={() => setProductOpen(true)}>
+              <Plus className="size-4" /> Add product
             </Button>
-            <Button onClick={() => setAddOpen(true)}>
-              <Plus className="size-4" /> Add stock
-            </Button>
-          </div>
-        )}
+          )}
+          {hasPermission("ims.stock.write") && <Button onClick={() => setAddOpen(true)}>Add / Remove stock</Button>}
+        </div>
       </div>
       <div className="flex flex-wrap items-center gap-3">
         <Input className="w-64" placeholder="Search product…" value={q} onChange={(e) => { setQ(e.target.value); reset() }} />
@@ -360,7 +358,7 @@ export default function ImsStockPage() {
         )}
       </QueryStates>
       {addOpen && <AddStockDialog onClose={() => setAddOpen(false)} />}
-      {bulkOpen && <BulkStockDialog onClose={() => setBulkOpen(false)} />}
+      {productOpen && <AddProductDialog onClose={() => setProductOpen(false)} />}
     </div>
   )
 }

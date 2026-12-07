@@ -181,7 +181,7 @@ export function BalanceTrend({ data, unit }: { data: ImsAnalytics; unit: string 
           </dl>
           <p className="text-muted-foreground text-xs">
             Closing = opening + inward − outward + adjustments ({fmt(t.adjustments_in ?? 0)} added, {fmt(t.adjustments_out ?? 0)} removed) + transfers ({fmt(t.transfers_in ?? 0)} in, {fmt(t.transfers_out ?? 0)} out) + opening loads ({fmt(t.opening_loaded ?? 0)}).
-            {balance.history && ` Inventory History for these products: ${fmt(balance.history.inward)} in, ${fmt(balance.history.outward)} out (all movement types).`}
+            {balance.history && ` Recorded stock movements for these products: ${fmt(balance.history.inward)} in, ${fmt(balance.history.outward)} out (all movement types).`}
           </p>
           <Legend
             items={[

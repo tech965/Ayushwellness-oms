@@ -46,7 +46,7 @@ describe("Add stock for several products", () => {
   it("saves each row and keeps only the failed one, retried with the same key", async () => {
     const user = userEvent.setup()
     renderWithProviders(<ImsStockPage />)
-    await user.click(screen.getByRole("button", { name: /^add stock$/i }))
+    await user.click(screen.getByRole("button", { name: "Add / Remove stock" }))
     await user.click(screen.getByRole("button", { name: "Pick warehouse" }))
     await user.click(screen.getByRole("button", { name: /search product or sku/i }))
     await user.click(screen.getByRole("button", { name: "Choose product" }))
@@ -70,7 +70,7 @@ describe("Add stock for several products", () => {
 
   async function openRemove(user: ReturnType<typeof userEvent.setup>) {
     renderWithProviders(<ImsStockPage />)
-    await user.click(screen.getByRole("button", { name: /^add stock$/i }))
+    await user.click(screen.getByRole("button", { name: "Add / Remove stock" }))
     await user.click(screen.getByRole("radio", { name: "Remove stock" }))
     await user.click(screen.getByRole("button", { name: "Pick warehouse" }))
     await user.click(screen.getByRole("button", { name: /search product or sku/i }))

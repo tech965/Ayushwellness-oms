@@ -250,12 +250,6 @@ export function ActivityTab({
               </div>
             ))}
           </dl>
-          <p className="text-sm">
-            <Link href="/ims/history" className="text-primary underline-offset-2 hover:underline">
-              Open Inventory History
-            </Link>{" "}
-            to see every deduction and restoration beside manual entries and transfers.
-          </p>
 
           <Section
             title="Courier deliveries needing review"
