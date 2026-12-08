@@ -19,6 +19,10 @@ import {
   useRematch,
   useReconciliationDetail,
   downloadDrilldownExport,
+  usePossibleDuplicates,
+  useReviewDuplicate,
+  useDuplicateDecisions,
+  useReopenDuplicate,
 } from "@/services/remittance"
 
 const push = vi.fn()
@@ -39,6 +43,10 @@ vi.mock("@/services/remittance", () => ({
   useRemittanceReport: vi.fn(),
   useBankCredits: vi.fn(),
   useSettlementLots: vi.fn(),
+  usePossibleDuplicates: vi.fn(),
+  useReviewDuplicate: vi.fn(),
+  useDuplicateDecisions: vi.fn(),
+  useReopenDuplicate: vi.fn(),
   useRemittanceUploads: vi.fn(),
   useRemittanceSources: vi.fn(),
   useCashfreeSyncStatus: vi.fn(),
@@ -234,6 +242,16 @@ function setup(summary: RemittanceSummary = COD_SUMMARY, records: unknown = unde
   vi.mocked(useRemittanceUnmatched).mockReturnValue(ok(undefined) as never)
   vi.mocked(useBankCredits).mockReturnValue(ok(undefined) as never)
   vi.mocked(useSettlementLots).mockReturnValue(ok(undefined) as never)
+  vi.mocked(usePossibleDuplicates).mockReturnValue(ok([]) as never)
+  vi.mocked(useDuplicateDecisions).mockReturnValue(ok([]) as never)
+  vi.mocked(useReopenDuplicate).mockReturnValue({
+    mutateAsync: vi.fn(),
+    isPending: false,
+  } as never)
+  vi.mocked(useReviewDuplicate).mockReturnValue({
+    mutateAsync: vi.fn(),
+    isPending: false,
+  } as never)
   vi.mocked(useRemittanceUploads).mockReturnValue(ok([]) as never)
   vi.mocked(useRemittanceSources).mockReturnValue(ok({ cod: [], prepaid: [] }) as never)
   vi.mocked(useCashfreeSyncStatus).mockReturnValue(ok(undefined) as never)
@@ -813,77 +831,286 @@ describe("Prepaid remittance dashboard", () => {
     ).toBeInTheDocument()
   })
 
-  it("shows exactly the three primary prepaid cards, plus the detailed/supporting figures", () => {
+  const withStages = (kpis: Record<string, unknown> = {}) => {
+    const summary = {
+      ...PREPAID_SUMMARY,
+      kpis: { ...PREPAID_SUMMARY.kpis, ...STAGE_KPIS, ...kpis },
+    } as RemittanceSummary
+    setup(summary)
     renderWithProviders(<RemittanceDashboard module="prepaid" />)
-    expect(cardLabels("kpi-grid")).toEqual([
-      "Total Prepaid Collected",
+  }
+  const primary = () => screen.getByTestId("kpi-grid")
+
+  it("shows the three money-position cards and the seven supporting figures", () => {
+    withStages()
+    for (const label of [
+      "Unsettled Amount",
+      "Upcoming Settlement",
       "Settlement Received in Bank",
-      "Pending Settlement",
-    ])
+    ]) {
+      expect(within(primary()).getByText(label)).toBeInTheDocument()
+    }
     expect(cardLabels("kpi-grid-supporting")).toEqual([
-      "Total Settlement Received",
+      "Total Prepaid Collected",
+      "Gateway-Reported Settlement",
       "Settlement Not Yet Reported",
       "Gateway Charges",
-      "GST",
+      "GST on Gateway Charges",
       "Refunds",
-      "Settlement Difference",
       "Unmatched Transactions",
-      "Reconciled Transactions",
+    ])
+    for (const removed of [
+      "Settlement Difference",
+      "Reconciliation Completion",
       "Unmatched Bank Credits",
       "Total Prepaid Orders",
-      "Expected Net Settlement",
-      "Reconciliation Completion",
-    ])
+    ]) {
+      expect(screen.queryByText(removed)).not.toBeInTheDocument()
+    }
+    expect(card("Unsettled Amount")).toHaveTextContent("₹1,500.00")
+    expect(card("Unsettled Amount")).toHaveTextContent("plus ₹250.00 with status unknown")
+    expect(
+      screen.getByRole("button", { name: /^Settlement status unknown/ })
+    ).toHaveTextContent("₹250.00")
+    expect(primary()).toHaveTextContent("₹700.00")
+    expect(primary()).toHaveTextContent("Expected date and time: Not available")
+    expect(card("Settlement Received in Bank")).toHaveTextContent("₹976.40")
+    expect(screen.getByTestId("settlement-stages")).toHaveTextContent("₹3,552.80")
+    expect(card("Total Prepaid Collected")).toHaveTextContent("7 paid of 9 prepaid orders")
+    expect(card("Unmatched Transactions")).toHaveTextContent(
+      "includes 1 COD advance line (₹119.45)"
+    )
+  })
+
+  it("says Not available instead of estimating a missing upcoming settlement", () => {
+    withStages({
+      upcoming_settlement: { count: 0, amount: null, available: false, initiated_on: null },
+      unsettled: {
+        count: 0,
+        amount: "0.00",
+        available: false,
+        coverage_from: null,
+        unknown_count: 0,
+        unknown_amount: "0.00",
+      },
+    })
+    // Neither card shows a zero in place of missing data.
+    expect(within(primary()).getAllByText("Not available")).toHaveLength(2)
+    expect(card("Unsettled Amount")).toHaveTextContent("No settlement history synced")
+  })
+
+  it("shows orders with no identified gateway as part of the total, not extra", async () => {
+    const user = userEvent.setup()
+    withStages()
+    const coverage = screen.getByRole("button", { name: /^Gateway not identified/ })
+    expect(coverage).toHaveTextContent("₹1,000.00")
+    expect(coverage).toHaveTextContent("2 paid prepaid orders")
+    expect(coverage).toHaveTextContent("do not add it again")
+    expect(coverage).toHaveTextContent("known gateway: 1 order (₹300.00)")
+    // The three primary cards are as before.
+    expect(within(primary()).queryByText("Gateway not identified")).not.toBeInTheDocument()
     expect(card("Total Prepaid Collected")).toHaveTextContent("₹7,000.00")
-    expect(card("Gateway Charges")).toHaveTextContent("1.1% of gross")
-    expect(card("Refunds")).toHaveTextContent("20.0% of gross")
-    // Headline = gateway-reported; the bank figure is shown separately.
-    expect(
-      card("Total Settlement Received").querySelector("p.text-3xl")
-    ).toHaveTextContent("₹4,529.20")
-    expect(card("Total Settlement Received")).toHaveTextContent(
-      "Prepaid bank confirmed ₹976.40"
+    expect(screen.queryByTestId("possible-duplicates")).not.toBeInTheDocument()
+    await user.click(coverage)
+    expect(lastRecordsArgs()).toMatchObject({ kpi: "gateway_unidentified" })
+  })
+
+  const DUPLICATE = {
+    id: "line-9",
+    gateway: "Cashfree",
+    source: "upload",
+    transaction_id: null,
+    order_ref: null,
+    reference: "UTR-A",
+    amount: "976.40",
+    settlement_date: "2026-11-22T00:00:00Z",
+    why: "Same settlement reference and amount; transaction id missing or different",
+    resembles: {
+      source: "api",
+      transaction_id: "800100",
+      order_ref: "ShAAA",
+      reference: "UTR-A",
+      amount: "976.40",
+      settlement_date: "2026-11-22T00:00:00Z",
+    },
+  }
+
+  const flagged = () => {
+    const mutateAsync = vi.fn().mockResolvedValue(undefined)
+    withStages({ possible_duplicates: { count: 1, amount: "976.40" } })
+    vi.mocked(usePossibleDuplicates).mockReturnValue(ok([DUPLICATE]) as never)
+    vi.mocked(useReviewDuplicate).mockReturnValue({
+      mutateAsync,
+      isPending: false,
+    } as never)
+    return mutateAsync
+  }
+
+  it("flags possible duplicates for review and requires a reason", async () => {
+    permissions.add("reconciliation.adjust")
+    const user = userEvent.setup()
+    const mutateAsync = flagged()
+    const notice = screen.getByTestId("possible-duplicates")
+    expect(notice).toHaveTextContent("1 uploaded line (₹976.40)")
+    expect(notice).toHaveTextContent("Not included in any total")
+    await user.click(within(notice).getByRole("button", { name: "Review" }))
+    expect(notice).toHaveTextContent("Same settlement reference and amount")
+    expect(notice).toHaveTextContent("800100")
+    const count = within(notice).getByRole("button", { name: "Count separately" })
+    expect(count).toBeDisabled()
+    await user.type(
+      within(notice).getByLabelText("Reason for this decision"),
+      "second payment"
     )
-    // "Settlement Received in Bank" is bank-statement-confirmed money only --
-    // never a gateway "success" status alone.
+    await user.click(count)
+    expect(mutateAsync).toHaveBeenCalledWith({
+      id: "line-9",
+      decision: "keep_separate",
+      reason: "second payment",
+    })
+  })
+
+  it("lets a read-only user see possible duplicates but not decide them", async () => {
+    const user = userEvent.setup()
+    flagged()
+    const notice = screen.getByTestId("possible-duplicates")
+    await user.click(within(notice).getByRole("button", { name: "Review" }))
+    expect(notice).toHaveTextContent("800100")
     expect(
-      card("Settlement Received in Bank").querySelector("p.text-3xl")
-    ).toHaveTextContent("₹976.40")
-    expect(card("Settlement Received in Bank")).toHaveTextContent(
-      "Bank-statement-confirmed credits only"
-    )
-    expect(card("Settlement Difference")).toHaveTextContent(
-      "Expected net − Total Settlement Received"
-    )
-    expect(card("Unmatched Transactions")).toHaveTextContent("₹300.00 gateway-reported")
-    expect(card("Unmatched Bank Credits")).toHaveTextContent("₹555.00")
-    // "Pending Settlement" is outstanding expected settlement -- expected net
-    // minus bank-confirmed, never merely "no settlement line reported yet".
+      within(notice).queryByRole("button", { name: "Count separately" })
+    ).not.toBeInTheDocument()
+  })
+
+  const DECIDED = {
+    id: "line-7",
+    gateway: "Cashfree",
+    transaction_id: "999999",
+    order_ref: null,
+    reference: "UTR-A",
+    amount: "976.40",
+    settlement_date: "2026-11-22T00:00:00Z",
+    decision: "confirm_duplicate",
+    reason: "looked identical",
+    decided_by: "Asha",
+    decided_at: "2026-11-23T04:30:00Z",
+  }
+
+  const decided = () => {
+    const mutateAsync = vi.fn().mockResolvedValue(undefined)
+    withStages({ possible_duplicates: { count: 0, amount: "0.00", decided: 1 } })
+    vi.mocked(useDuplicateDecisions).mockReturnValue(ok([DECIDED]) as never)
+    vi.mocked(useReopenDuplicate).mockReturnValue({
+      mutateAsync,
+      isPending: false,
+    } as never)
+    return mutateAsync
+  }
+
+  it("reopens a reviewed decision only with a reason", async () => {
+    permissions.add("reconciliation.adjust")
+    const user = userEvent.setup()
+    const mutateAsync = decided()
+    const notice = screen.getByTestId("possible-duplicates")
+    expect(notice).toHaveTextContent("No uploaded lines are waiting")
+    expect(notice).toHaveTextContent("1 reviewed decision.")
+    await user.click(within(notice).getByRole("button", { name: "Review" }))
+    for (const text of ["Duplicate (not counted)", "looked identical", "Asha"]) {
+      expect(notice).toHaveTextContent(text)
+    }
+    const button = within(notice).getByRole("button", { name: "Reopen review" })
+    expect(button).toBeDisabled()
+    const reason = within(notice).getByLabelText("Reason for reopening")
+    await user.type(reason, "   ")
+    expect(button).toBeDisabled()
+    await user.type(reason, "second payment")
+    await user.click(button)
+    expect(mutateAsync).toHaveBeenCalledWith({ id: "line-7", reason: "second payment" })
+  })
+
+  it("does not offer reopening to a read-only user", async () => {
+    const user = userEvent.setup()
+    decided()
+    const notice = screen.getByTestId("possible-duplicates")
+    await user.click(within(notice).getByRole("button", { name: "Review" }))
+    expect(notice).toHaveTextContent("looked identical")
     expect(
-      card("Pending Settlement").querySelector("p.text-3xl")
-    ).toHaveTextContent("₹4,529.20")
-    expect(card("Pending Settlement")).toHaveTextContent("Outstanding expected settlement")
+      within(notice).queryByRole("button", { name: "Reopen review" })
+    ).not.toBeInTheDocument()
+  })
+
+  it("lists settlements with period, gateway status and bank status", () => {
+    setup(PREPAID_SUMMARY)
+    const lot = (id: string, status: string, bank_state: string, amount: string) => ({
+      gateway: "Cashfree",
+      settlement_id: id,
+      utr: `UTR-${id}`,
+      status,
+      processed_on: "2026-11-22T06:00:00Z",
+      initiated_on: "2026-11-22T04:00:00Z",
+      period_from: "2026-11-19T20:00:00Z",
+      period_to: "2026-11-21T04:00:00Z",
+      payment_lines: 3,
+      payment_amount: "1000.00",
+      charges: "20.00",
+      gst: "3.60",
+      amount_settled: amount,
+      bank_credited: "0.00",
+      bank_state,
+    })
+    vi.mocked(useSettlementLots).mockReturnValue(
+      ok({
+        data: [
+          lot("A", "SUCCESS", "unlinked", "976.40"),
+          lot("B", "SUCCESS", "linked", "500.00"),
+          lot("C", "PENDING", "unlinked", "0.00"),
+        ],
+        meta: META,
+      }) as never
+    )
+    renderWithProviders(<RemittanceDashboard module="prepaid" />)
+    const table = screen.getByTestId("settlement-table")
+    for (const text of [
+      "Initiated date",
+      "Transaction period",
+      "UTR / settlement reference",
+      "Settlement amount",
+      "Gateway status",
+      "Bank reconciliation status",
+      "20 Nov 2026 – 21 Nov 2026", // IST dates
+      "Awaiting bank confirmation",
+      "Confirmed in bank",
+      "Not yet due",
+      "Not available",
+    ]) {
+      expect(table).toHaveTextContent(text)
+    }
   })
 
   it.each([
-    ["Total Prepaid Orders", "orders"],
+    ["Unsettled Amount", "unsettled"],
     ["Total Prepaid Collected", "gross"],
     ["Gateway Charges", "charges"],
-    ["GST", "gst"],
+    ["GST on Gateway Charges", "gst"],
     ["Refunds", "refunds"],
-    ["Expected Net Settlement", "expected_net"],
-    ["Total Settlement Received", "reported_settlement"],
+    ["Gateway-Reported Settlement", "reported_settlement"],
     ["Settlement Received in Bank", "bank_settlement"],
-    ["Settlement Difference", "difference"],
     ["Settlement Not Yet Reported", "pending"],
-    ["Pending Settlement", "bank_remaining"],
-    ["Reconciled Transactions", "reconciled"],
-    ["Reconciliation Completion", "reconciled"],
   ])("clicking %s lists the %s records", async (label, kpi) => {
     const user = userEvent.setup()
     renderWithProviders(<RemittanceDashboard module="prepaid" />)
     await user.click(card(label))
     expect(lastRecordsArgs()).toMatchObject({ module: "prepaid", kpi, enabled: true })
+  })
+
+  it.each([
+    [/^Settlement status unknown/, "unsettled_unknown"],
+    [/^Gateway-settled, awaiting bank confirmation/, "awaiting_bank"],
+    [/^Expected net settlement/, "expected_net"],
+  ])("the %s figure opens the %s records", async (name, kpi) => {
+    const user = userEvent.setup()
+    renderWithProviders(<RemittanceDashboard module="prepaid" />)
+    await user.click(screen.getByRole("button", { name }))
+    expect(lastRecordsArgs()).toMatchObject({ kpi, enabled: true })
   })
 
   it("uses gateway wording and the gateway filter key", async () => {
@@ -943,7 +1170,7 @@ describe("Prepaid remittance dashboard", () => {
     })
     vi.mocked(useRemittanceReport).mockReturnValue(ok(PREPAID_SUMMARY.gateways) as never)
     renderWithProviders(<RemittanceDashboard module="prepaid" />)
-    await user.click(card("Reconciled Transactions"))
+    await user.click(card("Gateway-Reported Settlement"))
     const list = screen.getByTestId("record-drilldown")
     for (const header of [
       "Payment / fulfilment",
@@ -969,6 +1196,34 @@ describe("Prepaid remittance dashboard", () => {
     expect(within(list).getByText("Matched")).toBeInTheDocument()
   })
 })
+
+const STAGE_KPIS = {
+  unsettled: {
+    count: 2,
+    amount: "1500.00",
+    available: true,
+    coverage_from: "2026-11-20T00:00:00Z",
+    unknown_count: 1,
+    unknown_amount: "250.00",
+  },
+  awaiting_bank: { count: 4, amount: "3552.80" },
+  unsettled_unknown: { count: 1, amount: "250.00" },
+  upcoming_settlement: {
+    count: 1,
+    amount: "700.00",
+    available: true,
+    status: "PENDING",
+    initiated_on: "2026-11-25T04:30:00Z",
+    expected_at: null,
+  },
+  cod_advances: { count: 1, amount: "119.45" },
+  gateway_unidentified: {
+    count: 2,
+    amount: "1000.00",
+    other_unmapped_count: 1,
+    other_unmapped_amount: "300.00",
+  },
+}
 
 const UNMATCHED = {
   data: [
@@ -1241,7 +1496,6 @@ describe("reported and bank-confirmed stay separate", () => {
     ["cod", "Unmatched Remittances", "remittance_line"],
     ["cod", "Unmatched Bank Credits", "bank_credit"],
     ["prepaid", "Unmatched Transactions", "gateway_line"],
-    ["prepaid", "Unmatched Bank Credits", "bank_credit"],
   ] as const)("%s: %s lists only %s rows", async (module, label, kind) => {
     setup(module === "cod" ? COD_SUMMARY : PREPAID_SUMMARY)
     const user = userEvent.setup()
@@ -1259,9 +1513,8 @@ describe("reported and bank-confirmed stay separate", () => {
   })
 
   it.each([
-    ["Total Settlement Received", "4529.20", "5", "Not proof of a bank credit"],
+    ["Gateway-Reported Settlement", "4529.20", "5", "Not proof of a bank credit"],
     ["Settlement Received in Bank", "976.40", "1", "covered by actual bank credits"],
-    ["Settlement Difference", "976.40", "3", "− Total Settlement Received"],
   ])(
     "%s drilldown shows its definition and checks its own card",
     async (label, amount, count, meaning) => {
@@ -1322,49 +1575,23 @@ describe("bank confirmation, adjustments and unverified statuses", () => {
     kpis: { ...PREPAID_SUMMARY.kpis, ...POSITION_KPIS },
   }
 
-  it("shows expected, confirmed, remaining and Partially Confirmed", () => {
+  it("shows evidence split and Partially Confirmed, with no combined pending figure", () => {
     setup(withPosition)
     renderWithProviders(<RemittanceDashboard module="prepaid" />)
     const panel = screen.getByTestId("bank-position")
     for (const text of [
-      "Total expected",
-      "₹5,505.60",
-      "Amount bank confirmed",
-      "₹976.40",
-      "Remaining amount",
-      "₹4,529.20",
       "Partially Confirmed",
       "2 orders",
       "Statement-matched ₹576.40 · Manually verified ₹400.00",
     ]) {
       expect(panel).toHaveTextContent(text)
     }
-  })
-
-  it("keeps the headline difference and shows adjustments beside it", () => {
-    setup(withPosition)
-    renderWithProviders(<RemittanceDashboard module="prepaid" />)
-    expect(card("Settlement Difference").querySelector("p.text-3xl")).toHaveTextContent(
-      "₹976.40"
-    )
-    const panel = screen.getByTestId("adjustment-position")
-    expect(panel).toHaveTextContent("Settlement Difference (headline)₹976.40")
-    expect(panel).toHaveTextContent("+₹76.40")
-    expect(panel).toHaveTextContent("Difference less adjustments₹900.00")
-    expect(panel).toHaveTextContent("The headline never includes adjustments")
-  })
-
-  it("adds no KPI cards: the grids are unchanged", () => {
-    setup(withPosition)
-    renderWithProviders(<RemittanceDashboard module="prepaid" />)
-    expect(cardLabels("kpi-grid")).toHaveLength(3)
-    expect(cardLabels("kpi-grid-supporting")).toHaveLength(12)
+    expect(panel).not.toHaveTextContent("Remaining amount")
+    expect(screen.getByTestId("adjustment-position")).toHaveTextContent("+₹76.40")
+    expect(screen.queryByText(/Settlement Difference/)).not.toBeInTheDocument()
   })
 
   it.each([
-    [/^Total expected/, "expected_net"],
-    [/^Amount bank confirmed/, "bank_settlement"],
-    [/^Remaining amount/, "bank_remaining"],
     [/^Partially Confirmed/, "partially_confirmed"],
     [/^Manual adjustments/, "adjusted"],
     [/^Unverified lines/, "unverified"],

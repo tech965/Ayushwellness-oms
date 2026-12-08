@@ -46,6 +46,8 @@ from app.schemas.remittance_reconciliation import (
     CrfLineBankLinkRequest,
     CrfTransactionRow,
     DrilldownResponse,
+    DuplicateReopenRequest,
+    DuplicateReviewRequest,
     ManualMatchRequest,
     PrepaidRecordRow,
     SettlementFileRow,
@@ -820,6 +822,52 @@ async def prepaid_manual_match(
     svc = prepaid_mod.PrepaidRemittanceReconciliationService(session)
     await svc.manual_match(line_id, payload.order_id, user)
     return ApiResponse(data={"matched": True})
+
+
+@prepaid.get("/possible-duplicates", response_model=ApiResponse[list[dict]])
+async def prepaid_possible_duplicates(
+    f: prepaid_mod.Filters = Depends(_prepaid_filters),
+    session: AsyncSession = Depends(get_db),
+    _: User = Depends(require_permission("reconciliation.read")),
+) -> ApiResponse[list[dict]]:
+    rows = await prepaid_mod.PrepaidRemittanceReconciliationService(session).possible_duplicates(f)
+    return ApiResponse(data=rows)
+
+
+@prepaid.post("/lines/{line_id}/duplicate-review", response_model=ApiResponse[dict])
+async def prepaid_duplicate_review(
+    line_id: uuid.UUID,
+    payload: DuplicateReviewRequest,
+    session: AsyncSession = Depends(get_db),
+    user: User = Depends(require_permission("reconciliation.adjust")),
+) -> ApiResponse[dict]:
+    await prepaid_mod.PrepaidRemittanceReconciliationService(session).review_duplicate(
+        line_id, decision=payload.decision, reason=payload.reason, user=user
+    )
+    return ApiResponse(data={"decision": payload.decision})
+
+
+@prepaid.get("/duplicate-decisions", response_model=ApiResponse[list[dict]])
+async def prepaid_duplicate_decisions(
+    f: prepaid_mod.Filters = Depends(_prepaid_filters),
+    session: AsyncSession = Depends(get_db),
+    _: User = Depends(require_permission("reconciliation.read")),
+) -> ApiResponse[list[dict]]:
+    rows = await prepaid_mod.PrepaidRemittanceReconciliationService(session).duplicate_decisions(f)
+    return ApiResponse(data=rows)
+
+
+@prepaid.post("/lines/{line_id}/duplicate-reopen", response_model=ApiResponse[dict])
+async def prepaid_duplicate_reopen(
+    line_id: uuid.UUID,
+    payload: DuplicateReopenRequest,
+    session: AsyncSession = Depends(get_db),
+    user: User = Depends(require_permission("reconciliation.adjust")),
+) -> ApiResponse[dict]:
+    await prepaid_mod.PrepaidRemittanceReconciliationService(session).reopen_duplicate(
+        line_id, reason=payload.reason, user=user
+    )
+    return ApiResponse(data={"state": "pending_review"})
 
 
 @prepaid.post("/lines/{line_id}/unmatch", response_model=ApiResponse[dict])

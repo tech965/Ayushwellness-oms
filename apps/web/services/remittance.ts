@@ -14,8 +14,10 @@ import type {
   CodRecord,
   CrfTransactionRow,
   DrillTotals,
+  DuplicateDecision,
   ReconciliationDetail,
   MatchLookup,
+  PossibleDuplicate,
   PrepaidRecord,
   RemittanceFilters,
   RemittanceModule,
@@ -212,6 +214,63 @@ export function useBankCredits(
     },
     enabled,
     placeholderData: keepPreviousData,
+  })
+}
+
+export function usePossibleDuplicates(filters: RemittanceFilters, enabled = true) {
+  return useQuery({
+    queryKey: ["remittance", "prepaid", "possible-duplicates", filters],
+    queryFn: async (): Promise<PossibleDuplicate[]> => {
+      const response = await apiClient.get<ApiResponse<PossibleDuplicate[]>>(
+        `${ROOT}/prepaid/possible-duplicates`,
+        { params: clean(filters) }
+      )
+      return response.data.data ?? []
+    },
+    enabled,
+  })
+}
+
+export function useReviewDuplicate() {
+  const invalidate = useInvalidate()
+  return useMutation({
+    mutationFn: async (input: {
+      id: string
+      decision: "keep_separate" | "confirm_duplicate"
+      reason: string
+    }) => {
+      await apiClient.post(`${ROOT}/prepaid/lines/${input.id}/duplicate-review`, {
+        decision: input.decision,
+        reason: input.reason,
+      })
+    },
+    onSuccess: () => void invalidate(),
+  })
+}
+
+export function useDuplicateDecisions(filters: RemittanceFilters, enabled = true) {
+  return useQuery({
+    queryKey: ["remittance", "prepaid", "duplicate-decisions", filters],
+    queryFn: async (): Promise<DuplicateDecision[]> => {
+      const response = await apiClient.get<ApiResponse<DuplicateDecision[]>>(
+        `${ROOT}/prepaid/duplicate-decisions`,
+        { params: clean(filters) }
+      )
+      return response.data.data ?? []
+    },
+    enabled,
+  })
+}
+
+export function useReopenDuplicate() {
+  const invalidate = useInvalidate()
+  return useMutation({
+    mutationFn: async (input: { id: string; reason: string }) => {
+      await apiClient.post(`${ROOT}/prepaid/lines/${input.id}/duplicate-reopen`, {
+        reason: input.reason,
+      })
+    },
+    onSuccess: () => void invalidate(),
   })
 }
 

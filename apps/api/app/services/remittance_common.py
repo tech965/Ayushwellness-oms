@@ -37,7 +37,7 @@ from io import BytesIO
 from typing import Any
 
 from openpyxl import Workbook
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import ConflictError
@@ -481,6 +481,221 @@ def allocate_to_lines(
     return out
 
 
+# --- uploaded lines that may repeat money already counted -----------------
+
+DUPLICATE_REVIEW_KEY = "duplicate_review"
+KEEP_SEPARATE = "keep_separate"
+CONFIRM_DUPLICATE = "confirm_duplicate"
+_PAISA = Decimal("0.01")
+
+
+@dataclass
+class HeldLine:
+    """An uploaded gateway line left out of totals, and why. The row itself is
+    never changed or deleted."""
+
+    line: GatewaySettlementLine
+    other: GatewaySettlementLine  # the record it repeats or resembles
+    certain: bool
+    reason: str
+    decision: str | None = None
+    reopened: bool = False
+
+    @property
+    def needs_review(self) -> bool:
+        return not self.certain and self.decision is None
+
+
+def review_note(line: GatewaySettlementLine) -> dict[str, Any]:
+    note = (line.raw_row or {}).get(DUPLICATE_REVIEW_KEY)
+    return note if isinstance(note, dict) else {}
+
+
+def review_decision(line: GatewaySettlementLine) -> str | None:
+    return review_note(line).get("decision")
+
+
+def _payment_like(line: GatewaySettlementLine) -> bool:
+    event = (line.event_type or "").strip().upper()
+    return event in ("", "PAYMENT") and is_successful(line.line_status)
+
+
+def _same(a: Any, b: Any) -> bool:
+    return a is not None and a == b
+
+
+def _clash(a: Any, b: Any) -> bool:
+    """Both known and different."""
+    return a is not None and b is not None and a != b
+
+
+def _near(a: datetime | None, b: datetime | None) -> bool:
+    """Within one IST calendar day of each other."""
+    if a is None or b is None:
+        return False
+    return abs(((a.astimezone(UTC) + IST).date() - (b.astimezone(UTC) + IST).date()).days) <= 1
+
+
+def _order_ref(line: GatewaySettlementLine) -> str | None:
+    return norm_ref((line.order_ref or "").lstrip("#"))
+
+
+def _certain_restatement(upload: GatewaySettlementLine, api: GatewaySettlementLine) -> bool:
+    """Same settlement reference and same transaction id (or, when the report
+    has none, the same matched order). The amounts need not be equal: a report
+    may net a refund into one row."""
+    if not _same(norm_ref(upload.settlement_reference), norm_ref(api.settlement_reference)):
+        return False
+    if upload.gateway_transaction_id is None:
+        return _same(upload.matched_order_id, api.matched_order_id)
+    return upload.gateway_transaction_id == api.gateway_transaction_id
+
+
+def _resemblance(line: GatewaySettlementLine, other: GatewaySettlementLine) -> str | None:
+    """Why `line` may be the same money as `other`, or None. An amount match is
+    always required; one identifier, or the dates, must point the same way."""
+    net = abs(dec(line.net_amount) - dec(other.net_amount)) <= _PAISA
+    gross = _same(line.gross_amount, other.gross_amount)
+    if not (net or gross):
+        return None
+    if _same(line.gateway_transaction_id, other.gateway_transaction_id):
+        return "Same transaction id and amount; settlement reference missing or different"
+    if _clash(line.matched_order_id, other.matched_order_id):
+        return None  # two known, different orders: two payments
+    same_order = _same(line.matched_order_id, other.matched_order_id) or _same(
+        _order_ref(line), _order_ref(other)
+    )
+    dated = line.settlement_date is not None and other.settlement_date is not None
+    if same_order and (not dated or _near(line.settlement_date, other.settlement_date)):
+        return "Same order and amount; transaction id missing or different"
+    if net and _same(norm_ref(line.settlement_reference), norm_ref(other.settlement_reference)):
+        return "Same settlement reference and amount; transaction id missing or different"
+    period_ok = (
+        line.transaction_date is None
+        or other.transaction_date is None
+        or _near(line.transaction_date, other.transaction_date)
+    )
+    if (
+        net
+        and line.gateway_transaction_id is None
+        and _near(line.settlement_date, other.settlement_date)
+        and period_ok
+    ):
+        return "Same amount, settlement date and transaction period; no transaction id"
+    return None
+
+
+class _Index:
+    """Candidate records by amount, so each upload is compared with few rows."""
+
+    def __init__(self) -> None:
+        self.by_key: dict[tuple, list[GatewaySettlementLine]] = defaultdict(list)
+
+    def _keys(self, line: GatewaySettlementLine) -> list[tuple]:
+        gateway = line.gateway.strip().lower()
+        keys = [(gateway, "net", money(dec(line.net_amount)))]
+        if line.gross_amount is not None:
+            keys.append((gateway, "gross", money(dec(line.gross_amount))))
+        if line.gateway_transaction_id:
+            keys.append((gateway, "txn", line.gateway_transaction_id))
+        if line.matched_order_id:
+            keys.append((gateway, "order", line.matched_order_id))
+        return keys
+
+    def add(self, line: GatewaySettlementLine) -> None:
+        for key in self._keys(line):
+            self.by_key[key].append(line)
+
+    def candidates(self, line: GatewaySettlementLine) -> list[GatewaySettlementLine]:
+        found = {c.id: c for key in self._keys(line) for c in self.by_key.get(key, [])}
+        return sorted(found.values(), key=lambda c: str(c.id))
+
+
+async def held_upload_lines(session: AsyncSession) -> dict[Any, HeldLine]:
+    """Uploaded lines that repeat, or may repeat, an API-synced line or a line
+    from an earlier uploaded file. The API and each report build different
+    de-duplication keys, so without this the same money would count twice.
+    Certain restatements are simply not counted; resemblances are not counted
+    until a person decides (`keep_separate` counts the line again)."""
+    uploads = [
+        line
+        for line in (
+            await session.execute(
+                select(GatewaySettlementLine)
+                .where(GatewaySettlementLine.source == "upload")
+                .order_by(GatewaySettlementLine.created_at, GatewaySettlementLine.id)
+            )
+        )
+        .scalars()
+        .all()
+        if _payment_like(line)
+    ]
+    if not uploads:
+        return {}
+    api_index = _Index()
+    seen: set[Any] = set()
+    for part in chunks(uploads, 200):
+        txns = [u.gateway_transaction_id for u in part if u.gateway_transaction_id]
+        orders = [u.matched_order_id for u in part if u.matched_order_id]
+        grosses = [u.gross_amount for u in part if u.gross_amount is not None]
+        rows = await session.execute(
+            select(GatewaySettlementLine).where(
+                GatewaySettlementLine.source == "api",
+                GatewaySettlementLine.event_type == "PAYMENT",
+                or_(
+                    GatewaySettlementLine.net_amount.in_([u.net_amount for u in part]),
+                    GatewaySettlementLine.gross_amount.in_(grosses),
+                    GatewaySettlementLine.gateway_transaction_id.in_(txns),
+                    GatewaySettlementLine.matched_order_id.in_(orders),
+                ),
+            )
+        )
+        for api in rows.scalars().all():
+            if api.id not in seen and is_successful(api.line_status):
+                seen.add(api.id)
+                api_index.add(api)
+
+    held: dict[Any, HeldLine] = {}
+    earlier = _Index()
+    for upload in uploads:
+        decision = review_decision(upload)
+        found: HeldLine | None = None
+        candidates = api_index.candidates(upload)
+        for api in candidates:
+            if _certain_restatement(upload, api):
+                found = HeldLine(upload, api, True, "Restates an API-synced line")
+                break
+        if found is None and decision != KEEP_SEPARATE:
+            others = [*candidates]
+            # Rows of one file are taken as distinct; only another file can repeat one.
+            others += [o for o in earlier.candidates(upload) if o.file_id != upload.file_id]
+            for other in others:
+                reason = _resemblance(upload, other)
+                if reason:
+                    found = HeldLine(upload, other, False, reason, decision)
+                    break
+        note = review_note(upload)
+        if note.get("reopened"):
+            # A reopened line waits for a new decision even if nothing else
+            # would flag it now.
+            if found is None:
+                other = None
+                if note.get("resembles"):
+                    other = await session.get(GatewaySettlementLine, uuid.UUID(note["resembles"]))
+                found = HeldLine(upload, other or upload, False, "Reopened for review")
+            found.reopened = True
+        if found is None:
+            earlier.add(upload)
+        else:
+            held[upload.id] = found
+    return held
+
+
+async def superseded_upload_line_ids(session: AsyncSession) -> set[Any]:
+    """Every uploaded line currently left out of totals (see `held_upload_lines`)."""
+    return set(await held_upload_lines(session))
+
+
 async def reference_lines(
     session: AsyncSession, module: str, references: Iterable[str | None]
 ) -> list[tuple[Any, str, Decimal]]:
@@ -500,6 +715,7 @@ async def reference_lines(
             GatewaySettlementLine.settlement_date,
         )
         status_col = GatewaySettlementLine.line_status
+    skip = await superseded_upload_line_ids(session) if status_col is not None else set()
     out: list[tuple[Any, str, Decimal]] = []
     for part in chunks(wanted):
         columns = [model.id, ref_col, amount_col]
@@ -511,7 +727,7 @@ async def reference_lines(
             .order_by(date_col, model.created_at, model.id)
         )
         for row in rows.all():
-            if status_col is not None and not is_successful(row[3]):
+            if status_col is not None and (row[0] in skip or not is_successful(row[3])):
                 continue
             out.append((row[0], row[1], dec(row[2])))
     return out

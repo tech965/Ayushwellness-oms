@@ -38,7 +38,6 @@ import {
   useRemittanceSources,
   useRemittanceUnmatched,
   useRemittanceUploads,
-  useSettlementLots,
 } from "@/services/remittance"
 import type {
   BankCreditRow,
@@ -241,15 +240,8 @@ export function RemittanceReports({
   const [creditPage, setCreditPage] = React.useState(1)
   const [unmatchedPage, setUnmatchedPage] = React.useState(1)
   const [unmatchedKind, setUnmatchedKind] = React.useState<string | undefined>(undefined)
-  const [lotPage, setLotPage] = React.useState(1)
   const [linking, setLinking] = React.useState<BankCreditRow | null>(null)
 
-  const base = {
-    date_from: filters.date_from,
-    date_to: filters.date_to,
-    status: undefined,
-  }
-  const partnerFilters = { ...base, [isCod ? "partner" : "gateway"]: undefined }
   const rows = useRemittanceReport<PartnerRow & GatewayRow>(
     module,
     isCod ? "partners" : "gateways",
@@ -277,7 +269,6 @@ export function RemittanceReports({
     10,
     tab === "unmatched"
   )
-  const lots = useSettlementLots(partnerFilters, lotPage, 10, !isCod && tab === "lots")
   const uploads = useRemittanceUploads(module, tab === "files")
   const sources = useRemittanceSources()
 
@@ -302,7 +293,6 @@ export function RemittanceReports({
           </TabsTrigger>
           <TabsTrigger value="bank">Bank credit matching</TabsTrigger>
           <TabsTrigger value="unmatched">Unmatched report</TabsTrigger>
-          {!isCod && <TabsTrigger value="lots">Cashfree settlement lots</TabsTrigger>}
           <TabsTrigger value="files">Files &amp; sources</TabsTrigger>
         </TabsList>
 
@@ -790,83 +780,6 @@ export function RemittanceReports({
             )}
           </QueryStates>
         </TabsContent>
-
-        {!isCod && (
-          <TabsContent value="lots" className="min-w-0 space-y-2">
-            <p className="text-muted-foreground text-xs">
-              Settlement lots already fetched through the Cashfree integration, with
-              whether a bank credit has been linked to each UTR.
-            </p>
-            <QueryStates
-              isLoading={lots.isLoading}
-              isError={lots.isError}
-              error={lots.error}
-              data={lots.data}
-              onRetry={() => lots.refetch()}
-              isEmpty={(d) => d.data.length === 0}
-              emptyTitle="No Cashfree settlement lots synced"
-              emptyDescription="Sync settlements from the Payments page, or upload a settlement report."
-            >
-              {(result) => (
-                <>
-                  <div className="bg-card overflow-x-auto rounded-lg border">
-                    <Table>
-                      <TableHeader>
-                        <TableRow>
-                          <Head right={false}>Settlement</Head>
-                          <Head right={false}>UTR</Head>
-                          <Head right={false}>Processed</Head>
-                          <Head>Payments</Head>
-                          <Head>Charges</Head>
-                          <Head>GST</Head>
-                          <Head>Settled</Head>
-                          <Head>Bank credited</Head>
-                          <Head right={false}>Bank</Head>
-                        </TableRow>
-                      </TableHeader>
-                      <TableBody>
-                        {result.data.map((l) => (
-                          <TableRow key={l.settlement_id}>
-                            <TableCell>{l.settlement_id}</TableCell>
-                            <TableCell>{l.utr ?? "—"}</TableCell>
-                            <TableCell>
-                              {l.processed_on ? formatDate(l.processed_on) : "—"}
-                            </TableCell>
-                            <TableCell className="text-right tabular-nums">
-                              {rupees(l.payment_amount)}
-                            </TableCell>
-                            <TableCell className="text-right tabular-nums">
-                              {rupees(l.charges)}
-                            </TableCell>
-                            <TableCell className="text-right tabular-nums">
-                              {rupees(l.gst)}
-                            </TableCell>
-                            <TableCell className="text-right tabular-nums">
-                              {rupees(l.amount_settled)}
-                            </TableCell>
-                            <TableCell className="text-right tabular-nums">
-                              {rupees(l.bank_credited)}
-                            </TableCell>
-                            <TableCell>
-                              <Badge variant="outline">
-                                {l.bank_state === "linked"
-                                  ? "Linked"
-                                  : l.bank_state === "partially_linked"
-                                    ? "Partly linked"
-                                    : "Not linked"}
-                              </Badge>
-                            </TableCell>
-                          </TableRow>
-                        ))}
-                      </TableBody>
-                    </Table>
-                  </div>
-                  <PaginationBar meta={result.meta} onPageChange={setLotPage} />
-                </>
-              )}
-            </QueryStates>
-          </TabsContent>
-        )}
 
         <TabsContent value="files" className="min-w-0 space-y-4">
           <div className="grid gap-2 sm:grid-cols-2">

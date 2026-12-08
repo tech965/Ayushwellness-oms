@@ -25,7 +25,7 @@ import {
 } from "@/components/ui/select"
 import { getApiErrorMessage } from "@/lib/api-client"
 import { useAuth } from "@/lib/auth-context"
-import { formatDate } from "@/lib/format"
+import { formatDate, formatDateTime } from "@/lib/format"
 import { formatPercent } from "@/lib/percent"
 import { definitionOf } from "@/lib/remittance-definitions"
 import {
@@ -66,9 +66,11 @@ import { BankPositionPanel } from "./bank-position"
 import { CashfreeSyncPanel } from "./cashfree-sync-panel"
 import { DrilldownFilters, DrilldownTotals } from "./drilldown-toolbar"
 import { ManualMatchDialog } from "./manual-match-dialog"
+import { PossibleDuplicates } from "./possible-duplicates"
 import { RecordDetailDialog, UnmatchedDetailDialog } from "./record-detail-dialog"
 import { ReconciliationTabs } from "./reconciliation-tabs"
 import { RemittanceReports } from "./remittance-reports"
+import { SettlementTable } from "./settlement-table"
 import { UploadDialog, type UploadKind } from "./upload-dialog"
 
 const ALL = "__all__"
@@ -98,6 +100,8 @@ interface KpiCard {
   drill: string
   /** The secondary row of figures (still clickable). */
   supporting?: boolean
+  /** No order list behind it: rendered as a plain card. */
+  static?: boolean
   accent: "blue" | "green" | "orange" | "violet" | "amber" | "red" | "slate"
 }
 
@@ -168,6 +172,10 @@ const KPI_OF_DRILL: Record<RemittanceModule, Record<string, string>> = {
     partially_confirmed: "partially_confirmed",
     adjusted: "adjusted",
     unverified: "unverified",
+    unsettled: "unsettled",
+    awaiting_bank: "awaiting_bank",
+    unsettled_unknown: "unsettled_unknown",
+    gateway_unidentified: "gateway_unidentified",
   },
 }
 
@@ -551,48 +559,83 @@ function CrfAmountSection({
   )
 }
 
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`
+
 function prepaidCards(s: RemittanceSummary): KpiCard[] {
   const paid = Number(s.denominators.paid_orders)
+  const orders = Number(s.denominators.prepaid_orders)
   const gross = String(s.denominators.gross_collection)
-  const expectedNet = String(s.denominators.expected_net)
   const count = (k: string) => Number(num(s, k, "count"))
   const amt = (k: string) => String(num(s, k, "amount"))
+
+  const unsettled = s.kpis.unsettled
+  const since = unsettled?.coverage_from
+    ? formatDateTime(String(unsettled.coverage_from)).split(",")[0]
+    : null
+  const unknown = Number(unsettled?.unknown_amount ?? 0)
+  const unknownNote =
+    unknown > 0
+      ? ` · plus ${rupees(String(unsettled?.unknown_amount))} with status unknown (below)`
+      : ""
+  const upcoming = s.kpis.upcoming_settlement
+  const advances = Number(s.kpis.cod_advances?.count ?? 0)
+
   return [
-    // --- Primary KPIs: exactly three ---------------------------------
+    // --- Primary cards: where the money is ---------------------------
     {
-      key: "gross",
-      label: "Total Prepaid Collected",
-      value: rupees(gross),
-      detail: `${count("gross_collection")} paid orders`,
-      description: "Captured payments recorded for these orders",
-      drill: "gross",
-      accent: "violet",
+      key: "unsettled",
+      label: "Unsettled Amount",
+      value: unsettled?.available ? rupees(amt("unsettled")) : "Not available",
+      detail: since
+        ? `${plural(count("unsettled"), "order")} captured since ${since}${unknownNote}`
+        : `No settlement history synced${unknownNote}`,
+      description:
+        "Captured through Cashfree and in no completed settlement. Money already settled by the gateway is not included",
+      drill: "unsettled",
+      accent: "amber",
+    },
+    {
+      key: "upcoming",
+      label: "Upcoming Settlement",
+      value: upcoming?.available ? rupees(String(upcoming.amount)) : "Not available",
+      detail: `Expected date and time: Not available${
+        upcoming?.initiated_on
+          ? ` · initiated ${formatDateTime(String(upcoming.initiated_on))}`
+          : ""
+      }`,
+      description:
+        "Cashfree's next settlement that is not yet completed; its money still counts as unsettled. The date range does not apply",
+      drill: "upcoming",
+      accent: "blue",
+      static: true,
     },
     {
       key: "bank",
       label: "Settlement Received in Bank",
       value: rupees(amt("bank_settlement")),
-      detail: `${count("bank_settlement")} orders · ${share(amt("bank_settlement"), amt("reported_settlement"))} of settlement received`,
-      description: `Bank-statement-confirmed credits only -- a gateway "success" alone is never counted: ${evidenceSplit(s, "bank_settlement")}`,
+      detail: `${plural(count("bank_settlement"), "order")} · ${evidenceSplit(s, "bank_settlement")}`,
+      description:
+        'Actual bank credits matched to settlement references. A gateway "success" alone is never counted',
       drill: "bank_settlement",
       accent: "green",
     },
+    // --- Supporting figures ------------------------------------------
     {
-      key: "outstanding",
-      label: "Pending Settlement",
-      value: rupees(amt("bank_remaining")),
-      detail: `${count("bank_remaining")} orders · ${share(amt("bank_remaining"), expectedNet)} of expected net`,
-      description: "Outstanding expected settlement not yet bank-confirmed -- expected net minus the amount bank-confirmed, per order and never below zero. Not merely orders with no settlement reported at all",
-      drill: "bank_remaining",
-      accent: "amber",
+      key: "gross",
+      label: "Total Prepaid Collected",
+      value: rupees(gross),
+      detail: `${paid} paid of ${orders} prepaid orders`,
+      description: "Captured payments recorded for these orders",
+      drill: "gross",
+      accent: "violet",
+      supporting: true,
     },
-    // --- Detailed figures: moved into the supporting / reports views -
     {
       key: "received",
-      label: "Total Settlement Received",
+      label: "Gateway-Reported Settlement",
       value: rupees(amt("reported_settlement")),
-      detail: `${count("reported_settlement")} orders · Prepaid bank confirmed ${rupees(amt("bank_settlement"))}`,
-      description: "Successful net settlement reported by the gateway. Not bank proof",
+      detail: `${plural(count("reported_settlement"), "order")} · ${count("reconciled")} fully reconciled`,
+      description: "Net amount the gateway reports settled. Not bank proof",
       drill: "reported_settlement",
       accent: "green",
       supporting: true,
@@ -601,8 +644,8 @@ function prepaidCards(s: RemittanceSummary): KpiCard[] {
       key: "pending",
       label: "Settlement Not Yet Reported",
       value: rupees(amt("pending")),
-      detail: `${count("pending")} orders · ${share(count("pending"), paid)} of paid orders`,
-      description: "Paid, with no successful gateway-reported settlement yet",
+      detail: `${plural(count("pending"), "order")} · ${share(count("pending"), paid)} of paid orders`,
+      description: "Gross paid on any gateway with no successful settlement reported yet",
       drill: "pending",
       accent: "red",
       supporting: true,
@@ -611,7 +654,7 @@ function prepaidCards(s: RemittanceSummary): KpiCard[] {
       key: "charges",
       label: "Gateway Charges",
       value: rupees(amt("gateway_charges")),
-      detail: `${count("gateway_charges")} orders · ${share(amt("gateway_charges"), gross)} of gross`,
+      detail: `${plural(count("gateway_charges"), "order")} · ${share(amt("gateway_charges"), gross)} of gross`,
       description: "From Cashfree settlements / uploaded reports",
       drill: "charges",
       accent: "orange",
@@ -619,10 +662,10 @@ function prepaidCards(s: RemittanceSummary): KpiCard[] {
     },
     {
       key: "gst",
-      label: "GST",
+      label: "GST on Gateway Charges",
       value: rupees(amt("gst")),
-      detail: `${count("gst")} orders · ${share(amt("gst"), gross)} of gross`,
-      description: "GST on gateway charges",
+      detail: `${plural(count("gst"), "order")} · ${share(amt("gst"), gross)} of gross`,
+      description: "As reported by the gateway",
       drill: "gst",
       accent: "orange",
       supporting: true,
@@ -631,66 +674,142 @@ function prepaidCards(s: RemittanceSummary): KpiCard[] {
       key: "refunds",
       label: "Refunds",
       value: rupees(amt("refunds")),
-      detail: `${count("refunds")} orders · ${share(amt("refunds"), gross)} of gross`,
+      detail: `${plural(count("refunds"), "order")} · ${share(amt("refunds"), gross)} of gross`,
       description: "Completed refunds on these orders",
       drill: "refunds",
       accent: "red",
       supporting: true,
     },
     {
-      key: "difference",
-      label: "Settlement Difference",
-      value: rupees(amt("settlement_difference")),
-      detail: `${count("settlement_difference")} orders · ${share(Math.abs(Number(amt("settlement_difference"))), expectedNet)} of expected`,
-      description: "Expected net − Total Settlement Received",
-      drill: "difference",
-      accent: "amber",
-      supporting: true,
-    },
-    {
       key: "unmatched",
       label: "Unmatched Transactions",
       value: String(count("unmatched")),
-      detail: `${rupees(amt("unmatched"))} gateway-reported`,
-      description: "Settlement lines with no prepaid order",
+      detail: `${rupees(amt("unmatched"))} gateway-reported${
+        advances > 0
+          ? ` · includes ${advances} COD advance ${advances === 1 ? "line" : "lines"} (${rupees(amt("cod_advances"))})`
+          : ""
+      }`,
+      description: "Settlement lines with no prepaid order (by settlement date)",
       drill: "unmatched",
       accent: "orange",
       supporting: true,
     },
-    {
-      key: "reconciled",
-      label: "Reconciled Transactions",
-      value: String(count("reconciled")),
-      detail: `${rupees(amt("reconciled"))} expected net`,
-      description: "Settlement received equals expected net and is bank-confirmed",
-      drill: "reconciled",
-      accent: "green",
-      supporting: true,
-    },
-    unmatchedCreditsCard(s),
-    {
-      key: "orders",
-      label: "Total Prepaid Orders",
-      value: Number(s.denominators.prepaid_orders).toLocaleString("en-IN"),
-      detail: `${paid} with a captured payment`,
-      description: "All prepaid orders in the period",
-      drill: "orders",
-      accent: "blue",
-      supporting: true,
-    },
-    {
-      key: "expected",
-      label: "Expected Net Settlement",
-      value: rupees(expectedNet),
-      detail: `${count("expected_net")} paid orders`,
-      description: "Gross − charges − GST − refunds",
-      drill: "expected_net",
-      accent: "blue",
-      supporting: true,
-    },
-    completionCard(s, "Fully reconciled ÷ paid prepaid orders"),
   ]
 }
+
+/** Prepaid orders nothing ties to a payment gateway. A breakdown of money
+ * already in the totals, never an extra amount and never "Cashfree unsettled".
+ */
+function GatewayCoverage({
+  summary,
+  onSelect,
+}: {
+  summary: RemittanceSummary
+  onSelect: (drill: string, title: string) => void
+}) {
+  const kpi = summary.kpis.gateway_unidentified
+  if (!kpi) return null
+  const count = Number(kpi.count)
+  const others = Number(kpi.other_unmapped_count ?? 0)
+  return (
+    <button
+      type="button"
+      className="hover:border-primary/50 bg-card w-full rounded-lg border p-3 text-left"
+      title={definitionOf("prepaid", "gateway_unidentified")}
+      data-testid="gateway-coverage"
+      onClick={() => onSelect("gateway_unidentified", "Gateway not identified")}
+    >
+      <span className="text-muted-foreground block text-sm font-medium">
+        Gateway not identified
+      </span>
+      <span className="block text-xl font-semibold tabular-nums">
+        {rupees(String(kpi.amount))}
+      </span>
+      <span className="text-muted-foreground block text-xs">
+        {plural(count, "paid prepaid order")} with no Cashfree transaction mapping.
+        Already included in Total Prepaid Collected, so do not add it again. Not counted
+        as Cashfree unsettled.
+        {others > 0 &&
+          ` Also without a mapping, but on a known gateway: ${plural(others, "order")} (${rupees(String(kpi.other_unmapped_amount))}).`}
+      </span>
+    </button>
+  )
+}
+
+/** The stage between "unsettled" and "in the bank", and how expected net is
+ * built. Kept apart so no single "pending" figure mixes the two.
+ */
+function SettlementStages({
+  summary,
+  onSelect,
+}: {
+  summary: RemittanceSummary
+  onSelect: (drill: string, title: string) => void
+}) {
+  const amt = (k: string) => rupees(String(num(summary, k, "amount")))
+  const item = "hover:border-primary/50 bg-card rounded-lg border p-3 text-left"
+  const formula = summary.denominators.formula
+  const term = (k: keyof NonNullable<typeof formula>) => rupees(String(formula?.[k] ?? 0))
+  const unknownOrders = Number(num(summary, "unsettled_unknown", "count"))
+  return (
+    <div className="grid gap-2 lg:grid-cols-3" data-testid="settlement-stages">
+      <button
+        type="button"
+        className={item}
+        title={definitionOf("prepaid", "unsettled_unknown")}
+        onClick={() => onSelect("unsettled_unknown", "Settlement status unknown")}
+      >
+        <span className="text-muted-foreground block text-sm font-medium">
+          Settlement status unknown
+        </span>
+        <span className="block text-xl font-semibold tabular-nums">
+          {amt("unsettled_unknown")}
+        </span>
+        <span className="text-muted-foreground block text-xs">
+          {unknownOrders} {unknownOrders === 1 ? "order" : "orders"} captured before the
+          synced settlement history. Not counted as unsettled or settled
+        </span>
+      </button>
+      <button
+        type="button"
+        className={item}
+        title={definitionOf("prepaid", "awaiting_bank")}
+        onClick={() => onSelect("awaiting_bank", "Awaiting bank confirmation")}
+      >
+        <span className="text-muted-foreground block text-sm font-medium">
+          Gateway-settled, awaiting bank confirmation
+        </span>
+        <span className="block text-xl font-semibold tabular-nums">
+          {amt("awaiting_bank")}
+        </span>
+        <span className="text-muted-foreground block text-xs">
+          {plural(Number(num(summary, "awaiting_bank", "count")), "order")}. Reported by
+          the gateway, not yet matched to a bank credit
+        </span>
+      </button>
+      <button
+        type="button"
+        className={item}
+        title={definitionOf("prepaid", "expected_net")}
+        onClick={() => onSelect("expected_net", "Expected net settlement")}
+      >
+        <span className="text-muted-foreground block text-sm font-medium">
+          Expected net settlement
+        </span>
+        <span className="block text-xl font-semibold tabular-nums">
+          {rupees(String(summary.denominators.expected_net))}
+        </span>
+        <span className="text-muted-foreground block text-xs">
+          {term("gross")} collected − {term("charges")} charges − {term("gst")} GST −{" "}
+          {term("refunds")} refunds
+        </span>
+      </button>
+    </div>
+  )
+}
+
+/** Duplicated the removed completion and settlement-difference cards. */
+const HIDDEN_PREPAID_PERCENTAGES = new Set(["completion", "completion_value", "difference"])
 
 const STATUS_TITLE = (status: RemittanceStatus) => `${STATUS_STYLE[status].label} orders`
 
@@ -1233,8 +1352,25 @@ export function RemittanceDashboard({ module }: Props) {
                 />
               )}
               {[false, true].map((supporting) => (
+                <React.Fragment key={String(supporting)}>
+                {supporting && !isCod && (
+                  <>
+                    <SettlementStages summary={summary} onSelect={selectKpi} />
+                    <GatewayCoverage summary={summary} onSelect={selectKpi} />
+                    {Number(summary.kpis.possible_duplicates?.count ?? 0) +
+                      Number(summary.kpis.possible_duplicates?.decided ?? 0) >
+                      0 && (
+                      <PossibleDuplicates
+                        filters={filters}
+                        count={Number(summary.kpis.possible_duplicates.count)}
+                        amount={String(summary.kpis.possible_duplicates.amount)}
+                        decided={Number(summary.kpis.possible_duplicates.decided ?? 0)}
+                        canAdjust={canAdjust}
+                      />
+                    )}
+                  </>
+                )}
                 <section
-                  key={String(supporting)}
                   className="space-y-2"
                   aria-label={supporting ? "Supporting figures" : "Key figures"}
                 >
@@ -1244,28 +1380,56 @@ export function RemittanceDashboard({ module }: Props) {
                   <div
                     className={cn(
                       "grid grid-cols-1 gap-3 sm:grid-cols-2",
-                      isCod ? "xl:grid-cols-4" : "xl:grid-cols-5"
+                      isCod ? "xl:grid-cols-4" : supporting ? "xl:grid-cols-4" : "xl:grid-cols-3"
                     )}
                     data-testid={supporting ? "kpi-grid-supporting" : "kpi-grid"}
                   >
                     {cards
                       .filter((card) => Boolean(card.supporting) === supporting)
-                      .map((card) => (
-                        <SelectableStatCard
-                          key={card.key}
-                          label={card.label}
-                          value={card.value}
-                          detail={card.detail}
-                          description={card.description}
-                          accent={card.accent}
-                          tooltip={definitionOf(module, card.drill)}
-                          selected={isSelectedCard(card)}
-                          onClick={() => selectKpi(card.drill, card.label)}
-                        />
-                      ))}
+                      .map((card) =>
+                        card.static ? (
+                          <Card key={card.key} className="h-full border-l-4 border-l-blue-500">
+                            <CardContent className="space-y-1">
+                              <p className="text-muted-foreground text-sm font-medium">
+                                {card.label}
+                              </p>
+                              <p className="text-3xl font-semibold tabular-nums">
+                                {card.value}
+                              </p>
+                              <p className="text-foreground/80 text-xs font-medium">
+                                {card.detail}
+                              </p>
+                              <p className="text-muted-foreground text-xs">
+                                {card.description}
+                              </p>
+                            </CardContent>
+                          </Card>
+                        ) : (
+                          <SelectableStatCard
+                            key={card.key}
+                            label={card.label}
+                            value={card.value}
+                            detail={card.detail}
+                            description={card.description}
+                            accent={card.accent}
+                            tooltip={definitionOf(module, card.drill)}
+                            selected={isSelectedCard(card)}
+                            onClick={() => selectKpi(card.drill, card.label)}
+                          />
+                        )
+                      )}
                   </div>
                 </section>
+                </React.Fragment>
               ))}
+
+              {!isCod && (
+                // Remounted on a new range, so paging starts again at page 1.
+                <SettlementTable
+                  key={`${dateFrom}|${dateTo}|${partner ?? ""}`}
+                  filters={filters}
+                />
+              )}
 
               <BankPositionPanel
                 module={module}
@@ -1284,7 +1448,9 @@ export function RemittanceDashboard({ module }: Props) {
                   </p>
                 </div>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
-                  {summary.percentages.map((item) => (
+                  {summary.percentages
+                    .filter((item) => isCod || !HIDDEN_PREPAID_PERCENTAGES.has(item.key))
+                    .map((item) => (
                     <button
                       key={item.key}
                       type="button"

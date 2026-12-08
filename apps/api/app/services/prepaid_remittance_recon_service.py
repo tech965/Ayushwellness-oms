@@ -40,7 +40,7 @@ from io import BytesIO
 from typing import Any
 
 from openpyxl import Workbook
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -52,6 +52,7 @@ from app.models.order import Order
 from app.models.payment import Payment, PaymentTransaction
 from app.models.refund import Refund
 from app.models.remittance_reconciliation import (
+    BankCreditLink,
     GatewaySettlementLine,
     ReconciliationAdjustment,
 )
@@ -62,8 +63,12 @@ from app.services.remittance_common import (
     BANK_EXPORT_COLUMNS,
     BANK_MEASURES,
     BANK_SELECTORS,
+    CONFIRM_DUPLICATE,
+    DUPLICATE_REVIEW_KEY,
     FAILED_LINE_STATES,
+    KEEP_SEPARATE,
     STATUS_LABELS,
+    SUCCESS_LINE_STATES,
     TOLERANCE,
     VERIFICATION_LABELS,
     ZERO,
@@ -86,6 +91,7 @@ from app.services.remittance_common import (
     evidence_from,
     export_value,
     fmt_dt,
+    held_upload_lines,
     is_successful,
     load_bank_evidence,
     load_ledger,
@@ -96,8 +102,11 @@ from app.services.remittance_common import (
     percentage_item,
     reference_lines,
     reference_positions,
+    reference_totals,
+    review_note,
     round_pct,
     store_upload,
+    superseded_upload_line_ids,
     to_ist_date,
     verification_of,
 )
@@ -113,6 +122,9 @@ PREPAID_STATUSES = (
     "failed",
     "refunded",
 )
+# Settlement lots Cashfree has created but not completed.
+PENDING_LOT_STATUSES = ("PENDING", "PENDING_WITH_CASHFREE", "PENDING_WITH_BANK", "INITIATED")
+
 # Which statuses count is defined once, in `remittance_common`
 # (SUCCESS_LINE_STATES is an allowlist; everything unfamiliar is "unverified").
 __all__ = ["FAILED_LINE_STATES", "PrepaidRemittanceReconciliationService", "prepaid_status"]
@@ -139,6 +151,14 @@ SELECTORS = {
     "refunded": lambda r: r["status"] == "refunded",
     # Orders with a settlement line whose status is blank / unfamiliar.
     "unverified": lambda r: r["unverified_line_count"] > 0,
+    # Captured through Cashfree and in no completed settlement (see _records).
+    "unsettled": lambda r: r["cashfree_unsettled"] != 0,
+    # The same, but captured before the synced settlement history began.
+    "unsettled_unknown": lambda r: r["cashfree_unsettled_unknown"] != 0,
+    # Paid, with nothing saying which payment gateway took the money.
+    "gateway_unidentified": lambda r: r["gateway_unidentified"] != 0,
+    # Reported settled by the gateway, not yet covered by a bank credit.
+    "awaiting_bank": lambda r: r["awaiting_bank"] != 0,
     **BANK_SELECTORS,
 }
 
@@ -165,6 +185,13 @@ MEASURES = {
     "short": ("Short amount", lambda r: -r["difference"]),
     "excess": ("Excess amount", lambda r: r["difference"]),
     "unverified": ("Unverified amount (not counted)", lambda r: r["unverified_amount"]),
+    "unsettled": ("Unsettled with Cashfree", lambda r: r["cashfree_unsettled"]),
+    "unsettled_unknown": (
+        "Captured, settlement status unknown",
+        lambda r: r["cashfree_unsettled_unknown"],
+    ),
+    "gateway_unidentified": ("Gateway not identified", lambda r: r["gateway_unidentified"]),
+    "awaiting_bank": ("Awaiting bank confirmation", lambda r: r["awaiting_bank"]),
     **BANK_MEASURES,
 }
 
@@ -696,8 +723,33 @@ class PrepaidRemittanceReconciliationService:
         lines_by_order: dict[uuid.UUID, list[GatewaySettlementLine]] = defaultdict(list)
         unverified_by_order: dict[uuid.UUID, list[GatewaySettlementLine]] = defaultdict(list)
         adjustments: dict[uuid.UUID, Decimal] = defaultdict(lambda: ZERO)
+        cashfree_txns: dict[uuid.UUID, dict[str, Decimal]] = defaultdict(dict)
+        cashfree_txn_owner: dict[str, uuid.UUID] = {}  # txn id -> payment row
+        held = await held_upload_lines(self.session)
+        superseded = set(held)
+        # An order with a line awaiting review is neither settled nor unsettled.
+        under_review = {h.line.matched_order_id for h in held.values() if h.needs_review}
         for part in chunks(order_ids):
             ids = list(part)
+            for order_id, payment_id, txn_id, amount in (
+                await self.session.execute(
+                    select(
+                        Payment.order_id,
+                        Payment.id,
+                        PaymentTransaction.gateway_transaction_id,
+                        PaymentTransaction.amount,
+                    )
+                    .join(Payment, Payment.id == PaymentTransaction.payment_id)
+                    .where(
+                        Payment.order_id.in_(ids),
+                        PaymentTransaction.gateway == "cashfree",
+                        PaymentTransaction.status == PaymentStatus.PAID,
+                        PaymentTransaction.gateway_transaction_id.is_not(None),
+                    )
+                )
+            ).all():
+                cashfree_txns[order_id][txn_id] = dec(amount)
+                cashfree_txn_owner[txn_id] = payment_id
             for order_id, amount in (
                 await self.session.execute(
                     select(Refund.order_id, Refund.amount).where(
@@ -717,6 +769,8 @@ class PrepaidRemittanceReconciliationService:
                 .scalars()
                 .all()
             ):
+                if ln.id in superseded:
+                    continue
                 kind = verification_of(ln.line_status)
                 if kind == "successful":
                     lines_by_order[ln.matched_order_id].append(ln)
@@ -749,6 +803,17 @@ class PrepaidRemittanceReconciliationService:
             ):
                 adjustments[adj.order_id] += dec(adj.amount)
 
+        in_settlement = await self._ids_in_settlement(
+            {txn for by_id in cashfree_txns.values() for txn in by_id}
+            | {
+                p.external_transaction_id
+                for o in orders
+                for p in o.payments
+                if p.external_transaction_id and (p.provider or "").strip().lower() == "cashfree"
+            }
+        )
+        coverage_from = await self._settlement_coverage_from()
+
         evidence = evidence_from(await load_ledger(self.session), MODULE)
         refs = {ln.settlement_reference for ls in lines_by_order.values() for ln in ls}
         line_bank = allocate_to_lines(await reference_lines(self.session, MODULE, refs), evidence)
@@ -758,6 +823,19 @@ class PrepaidRemittanceReconciliationService:
         for order in orders:
             payments = list(order.payments)
             paid = [p for p in payments if p.status in PAID_LIKE]
+            # A Cashfree payment row whose id is already recorded on another
+            # paid payment of this order is the same money, not a second one.
+            paid_ids = {p.id for p in paid}
+            paid = [
+                p
+                for p in paid
+                if not (
+                    (p.provider or "").strip().lower() == "cashfree"
+                    and p.external_transaction_id in cashfree_txns.get(order.id, {})
+                    and cashfree_txn_owner[p.external_transaction_id] != p.id
+                    and cashfree_txn_owner[p.external_transaction_id] in paid_ids
+                )
+            ]
             captured = bool(paid)
             payment_recorded = bool(payments)
             gross = sum((dec(p.amount) for p in paid), ZERO)
@@ -779,6 +857,12 @@ class PrepaidRemittanceReconciliationService:
                 for p in (paid or payments)
                 if p.external_transaction_id and (p.provider or "").strip().lower() == "cashfree"
             ]
+            # A Shopify-paid order carries its Cashfree id as a transaction on
+            # the Shopify payment: that money went through Cashfree.
+            by_id = cashfree_txns.get(order.id, {})
+            if by_id:
+                gateway = "Cashfree"
+                cashfree_ids = list(dict.fromkeys([*by_id, *cashfree_ids]))
             paid_on = max((p.paid_at for p in paid if p.paid_at), default=None)
             lines = lines_by_order.get(order.id, [])
             unverified = unverified_by_order.get(order.id, [])
@@ -821,6 +905,31 @@ class PrepaidRemittanceReconciliationService:
                     cashfree_ids.append(extra)
                 if ln.cf_settlement_id and ln.cf_settlement_id not in settlement_ids:
                     settlement_ids.append(ln.cf_settlement_id)
+            # Money captured through Cashfree, per payment id: its recorded
+            # Cashfree transactions, else its paid Cashfree payments.
+            captures = dict(by_id) or {
+                (p.external_transaction_id or f"payment:{p.id}"): dec(p.amount)
+                for p in paid
+                if (p.provider or "").strip().lower() == "cashfree"
+            }
+            line_ids = {ln.gateway_transaction_id for ln in [*lines, *unverified]}
+            open_amount = ZERO
+            # A line that names none of these captures (matched by order
+            # reference, say) cannot be attributed, so nothing is called open.
+            if captured and order.id not in under_review and not line_ids - set(captures):
+                open_amount = sum(
+                    (
+                        amount
+                        for txn_id, amount in captures.items()
+                        if txn_id not in in_settlement and txn_id not in line_ids
+                    ),
+                    ZERO,
+                )
+                open_amount = max(open_amount - refund_total, ZERO)
+            # Before the synced settlement history, "no line" proves nothing.
+            covered_by_history = (
+                coverage_from is not None and (paid_on or order.order_datetime) >= coverage_from
+            )
             status = prepaid_status(
                 captured=captured,
                 failed=failed,
@@ -849,6 +958,23 @@ class PrepaidRemittanceReconciliationService:
                 {
                     "order_id": order.id,
                     "order_number": order.order_number,
+                    "cashfree_unsettled": money(open_amount if covered_by_history else ZERO),
+                    "cashfree_unsettled_unknown": money(
+                        ZERO if covered_by_history else open_amount
+                    ),
+                    "awaiting_bank": money(max(settled - confirmed, ZERO)),
+                    # No Cashfree mapping and only a platform name: the gateway
+                    # is unknown. A breakdown of gross, never an extra amount.
+                    "gateway_unidentified": money(
+                        gross
+                        if captured
+                        and not captures
+                        and not lines
+                        and not unverified
+                        and gateway in ("Shopify", "Not recorded")
+                        else ZERO
+                    ),
+                    "has_cashfree_mapping": bool(captures),
                     "customer_name": order.customer.full_name if order.customer else None,
                     "gateway": gateway,
                     "gateway_transaction_id": ", ".join(txns) or None,
@@ -905,6 +1031,7 @@ class PrepaidRemittanceReconciliationService:
             "evidence": evidence,
             "lines_by_order": lines_by_order,
             "line_bank": line_bank,
+            "coverage_from": coverage_from,
         }
         return records, shared
 
@@ -944,6 +1071,318 @@ class PrepaidRemittanceReconciliationService:
             ]
         return sorted(out, key=lambda r: (r["order_datetime"], str(r["order_id"])), reverse=True)
 
+    async def possible_duplicates(self, f: Filters) -> list[dict]:
+        """Uploaded lines held out of totals until someone reviews them, by
+        settlement date (undated ones always listed) and gateway filter."""
+
+        def view(line: GatewaySettlementLine) -> dict[str, Any]:
+            return {
+                "source": line.source,
+                "transaction_id": line.gateway_transaction_id,
+                "order_ref": line.order_ref,
+                "reference": line.settlement_reference,
+                "settlement_id": line.cf_settlement_id,
+                "gross_amount": (
+                    money(dec(line.gross_amount)) if line.gross_amount is not None else None
+                ),
+                "amount": money(dec(line.net_amount)),
+                "settlement_date": line.settlement_date,
+                "transaction_date": line.transaction_date,
+            }
+
+        gateway = f.gateway.strip().casefold() if f.gateway else None
+        rows = []
+        for item in (await held_upload_lines(self.session)).values():
+            line, when = item.line, item.line.settlement_date
+            if not item.needs_review:
+                continue
+            if gateway and _gateway_name(line.gateway).casefold() != gateway:
+                continue
+            if when and ((f.date_from and when < f.date_from) or (f.date_to and when > f.date_to)):
+                continue
+            rows.append(
+                {
+                    "id": line.id,
+                    "gateway": _gateway_name(line.gateway),
+                    "why": item.reason,
+                    "reopened": item.reopened,
+                    **view(line),
+                    "resembles": view(item.other),
+                }
+            )
+        return sorted(rows, key=lambda r: str(r["id"]))
+
+    async def _locked_line(self, line_id: uuid.UUID) -> GatewaySettlementLine:
+        """Row lock, so two people cannot decide or reopen the same line at once."""
+        line = await self.session.get(
+            GatewaySettlementLine, line_id, with_for_update=True, populate_existing=True
+        )
+        if line is None:
+            raise NotFoundError("Settlement line not found.")
+        return line
+
+    async def review_duplicate(
+        self, line_id: uuid.UUID, *, decision: str, reason: str, user: User
+    ) -> None:
+        """Record a person's decision on a held line. `keep_separate` counts it
+        again; `confirm_duplicate` leaves it out. The row is kept either way."""
+        if decision not in (KEEP_SEPARATE, CONFIRM_DUPLICATE):
+            raise ValidationError("Unknown decision.")
+        await self._locked_line(line_id)
+        item = (await held_upload_lines(self.session)).get(line_id)
+        if item is None or not item.needs_review:
+            raise ValidationError("This line is not waiting for duplicate review.")
+        line = item.line
+        line.raw_row = {
+            **(line.raw_row or {}),
+            DUPLICATE_REVIEW_KEY: {
+                "decision": decision,
+                "reason": reason,
+                "by": str(user.id),
+                "at": datetime.now(UTC).isoformat(),
+                "resembles": str(item.other.id),
+            },
+        }
+        await audit(
+            self.session,
+            user,
+            "remittance.prepaid.duplicate_review",
+            "gateway_settlement_line",
+            line.id,
+            previous={"state": "pending_review"},
+            new={"state": decision, "reason": reason, "resembles": str(item.other.id)},
+        )
+        await self.session.commit()
+
+    async def reopen_duplicate(self, line_id: uuid.UUID, *, reason: str, user: User) -> None:
+        """Undo a review decision: the line returns to review and is left out of
+        totals until it is decided again. The audit log keeps both states."""
+        line = await self._locked_line(line_id)
+        note = review_note(line)
+        if line.source != "upload" or not note.get("decision"):
+            raise ValidationError("This line has no review decision to reopen.")
+        item = (await held_upload_lines(self.session)).get(line_id)
+        if item is not None and item.certain:
+            raise ValidationError(
+                "This line now restates an API-synced line and is excluded automatically."
+            )
+        when = datetime.now(UTC).isoformat()
+        line.raw_row = {
+            **(line.raw_row or {}),
+            DUPLICATE_REVIEW_KEY: {
+                "reopened": True,
+                "reason": reason,
+                "by": str(user.id),
+                "at": when,
+                "resembles": note.get("resembles"),
+            },
+        }
+        released = ZERO
+        if note["decision"] == KEEP_SEPARATE:
+            await self.session.flush()
+            released = await self._release_auto_links(line.settlement_reference)
+        await audit(
+            self.session,
+            user,
+            "remittance.prepaid.duplicate_reopen",
+            "gateway_settlement_line",
+            line.id,
+            previous={
+                "state": note["decision"],
+                "reason": note.get("reason"),
+                "decided_by": note.get("by"),
+                "decided_at": note.get("at"),
+            },
+            new={
+                "state": "pending_review",
+                "reason": reason,
+                "reopened_at": when,
+                "bank_link_amount_released": str(money(released)),
+            },
+        )
+        await self.session.commit()
+
+    async def _release_auto_links(self, reference: str | None) -> Decimal:
+        """After a line stops counting, free bank money that automatic links
+        hold above what its reference now reports -- the reverse of the top-up
+        in `auto_link_bank_credits`. Manual links are never changed."""
+        ref = norm_ref(reference)
+        if not ref:
+            return ZERO
+        counted = (await reference_totals(self.session, MODULE, [ref])).get(ref, ZERO)
+        links = (
+            (
+                await self.session.execute(
+                    select(BankCreditLink)
+                    .where(
+                        BankCreditLink.module == MODULE,
+                        BankCreditLink.reversed_at.is_(None),
+                        func.lower(func.trim(BankCreditLink.reference)) == ref,
+                    )
+                    .order_by(BankCreditLink.created_at.desc(), BankCreditLink.id)
+                    .with_for_update()
+                )
+            )
+            .scalars()
+            .all()
+        )
+        excess = sum((dec(link.amount) for link in links), ZERO) - max(counted, ZERO)
+        released = ZERO
+        for link in links:
+            cut = min(dec(link.amount), excess - released)
+            if link.method == "auto" and cut > 0:
+                link.amount = money(dec(link.amount) - cut)
+                released += cut
+        return released
+
+    async def duplicate_decisions(self, f: Filters) -> list[dict]:
+        """Lines someone has already decided, so a mistake can be found and
+        reopened. Same date and gateway filters as the review queue."""
+        gateway = f.gateway.strip().casefold() if f.gateway else None
+        lines = (
+            (
+                await self.session.execute(
+                    select(GatewaySettlementLine).where(GatewaySettlementLine.source == "upload")
+                )
+            )
+            .scalars()
+            .all()
+        )
+        held = await held_upload_lines(self.session)
+        picked = []
+        for line in lines:
+            note, when = review_note(line), line.settlement_date
+            if not note.get("decision"):
+                continue
+            if line.id in held and held[line.id].certain:
+                continue  # excluded automatically now; nothing to reopen
+            if gateway and _gateway_name(line.gateway).casefold() != gateway:
+                continue
+            if when and ((f.date_from and when < f.date_from) or (f.date_to and when > f.date_to)):
+                continue
+            picked.append((line, note))
+        ids = {uuid.UUID(note["by"]) for _line, note in picked if note.get("by")}
+        names: dict[str, str] = {}
+        if ids:
+            for user_id, name in (
+                await self.session.execute(select(User.id, User.name).where(User.id.in_(ids)))
+            ).all():
+                names[str(user_id)] = name
+        return sorted(
+            (
+                {
+                    "id": line.id,
+                    "gateway": _gateway_name(line.gateway),
+                    "transaction_id": line.gateway_transaction_id,
+                    "order_ref": line.order_ref,
+                    "reference": line.settlement_reference,
+                    "amount": money(dec(line.net_amount)),
+                    "settlement_date": line.settlement_date,
+                    "decision": note["decision"],
+                    "reason": note.get("reason"),
+                    "decided_by": names.get(note.get("by") or ""),
+                    "decided_at": note.get("at"),
+                }
+                for line, note in picked
+            ),
+            key=lambda r: (r["decided_at"] or "", str(r["id"])),
+            reverse=True,
+        )
+
+    async def _ids_in_settlement(self, txn_ids: set[str]) -> set[str]:
+        """Cashfree payment ids that appear on a settlement line which is
+        completed or of unknown status, matched or not. Pending and failed
+        lines do not count: that money is still unsettled."""
+        found: set[str] = set()
+        for part in chunks(sorted(t for t in txn_ids if t)):
+            for txn_id, line_status, event_type in (
+                await self.session.execute(
+                    select(
+                        GatewaySettlementLine.gateway_transaction_id,
+                        GatewaySettlementLine.line_status,
+                        GatewaySettlementLine.event_type,
+                    ).where(
+                        func.lower(GatewaySettlementLine.gateway) == "cashfree",
+                        GatewaySettlementLine.gateway_transaction_id.in_(list(part)),
+                    )
+                )
+            ).all():
+                is_payment = event_type is None or event_type.strip().upper() == "PAYMENT"
+                if is_payment and verification_of(line_status) != "unsuccessful":
+                    found.add(txn_id)
+        return found
+
+    async def _settlement_coverage_from(self) -> datetime | None:
+        """Earliest payment date inside the API-synced Cashfree settlements.
+        Uploaded reports are one-off files, so they do not extend the history."""
+        return (
+            await self.session.execute(
+                select(func.min(GatewaySettlementLine.transaction_date)).where(
+                    func.lower(GatewaySettlementLine.gateway) == "cashfree",
+                    GatewaySettlementLine.source == "api",
+                    GatewaySettlementLine.event_type == "PAYMENT",
+                    func.lower(GatewaySettlementLine.line_status).in_(list(SUCCESS_LINE_STATES)),
+                )
+            )
+        ).scalar_one_or_none()
+
+    async def _upcoming_settlement(self, f: Filters) -> dict[str, Any]:
+        """The earliest settlement Cashfree has created but not completed.
+        Current state, so no date range applies. Cashfree's synced data has no
+        expected-credit time, so none is reported or estimated."""
+        lots: list[CashfreeSettlement] = []
+        if not f.gateway or f.gateway.strip().casefold() == "cashfree":
+            lots = list(
+                (
+                    await self.session.execute(
+                        select(CashfreeSettlement)
+                        .where(func.upper(CashfreeSettlement.status).in_(PENDING_LOT_STATUSES))
+                        .order_by(
+                            CashfreeSettlement.settlement_initiated_on.asc().nulls_last(),
+                            CashfreeSettlement.cf_settlement_id,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        lot = lots[0] if lots else None
+        net = lot.amount_settled if lot else None
+        return {
+            "count": len(lots),
+            # Only the settlement's own net figure; gross is not a substitute.
+            "amount": money(net) if net is not None else None,
+            "available": net is not None,
+            "status": lot.status if lot else None,
+            "settlement_id": lot.cf_settlement_id if lot else None,
+            "initiated_on": lot.settlement_initiated_on if lot else None,
+            "expected_at": None,
+        }
+
+    async def _cod_advance_lines(self, unmatched_lines: list[dict]) -> list[dict]:
+        """Unmatched lines that are Cashfree money on NON-prepaid orders (an
+        advance on a COD order). Shown apart; never part of prepaid totals."""
+        ids = sorted({u["transaction_id"] for u in unmatched_lines if u["transaction_id"]})
+        found: set[str] = set()
+        for part in chunks(ids):
+            found.update(
+                (
+                    await self.session.execute(
+                        select(PaymentTransaction.gateway_transaction_id)
+                        .join(Payment, Payment.id == PaymentTransaction.payment_id)
+                        .join(Order, Order.id == Payment.order_id)
+                        .where(
+                            PaymentTransaction.gateway == "cashfree",
+                            PaymentTransaction.gateway_transaction_id.in_(list(part)),
+                            Order.payment_type == PaymentType.COD,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        return [u for u in unmatched_lines if u["transaction_id"] in found]
+
     async def _unmatched(self, f: Filters, evidence: BankEvidence) -> list[dict]:
         stmt = select(GatewaySettlementLine)
         if f.date_from or f.date_to:
@@ -953,7 +1392,12 @@ class PrepaidRemittanceReconciliationService:
             if f.date_to:
                 conds.append(GatewaySettlementLine.settlement_date <= f.date_to)
             stmt = stmt.where(or_(GatewaySettlementLine.settlement_date.is_(None), and_(*conds)))
-        lines = (await self.session.execute(stmt)).scalars().all()
+        superseded = await superseded_upload_line_ids(self.session)
+        lines = [
+            ln
+            for ln in (await self.session.execute(stmt)).scalars().all()
+            if ln.id not in superseded
+        ]
         matched_ids = list({ln.matched_order_id for ln in lines if ln.matched_order_id})
         eligible: set[uuid.UUID] = set()
         for part in chunks(matched_ids):
@@ -1211,6 +1655,50 @@ class PrepaidRemittanceReconciliationService:
                 drill="refunds",
             ),
         ]
+        unsettled = [r for r in records if SELECTORS["unsettled"](r)]
+        unknown = [r for r in records if r["cashfree_unsettled_unknown"] != 0]
+        awaiting = [r for r in records if SELECTORS["awaiting_bank"](r)]
+        advances = await self._cod_advance_lines(unmatched_lines)
+        kpis["unsettled"] = {
+            "count": len(unsettled),
+            "amount": total(unsettled, "cashfree_unsettled"),
+            "available": shared["coverage_from"] is not None,
+            "coverage_from": shared["coverage_from"],
+            "unknown_count": len(unknown),
+            "unknown_amount": total(unknown, "cashfree_unsettled_unknown"),
+        }
+        kpis["unsettled_unknown"] = {
+            "count": len(unknown),
+            "amount": total(unknown, "cashfree_unsettled_unknown"),
+        }
+        kpis["awaiting_bank"] = {
+            "count": len(awaiting),
+            "amount": total(awaiting, "awaiting_bank"),
+        }
+        unidentified = [r for r in records if SELECTORS["gateway_unidentified"](r)]
+        other_unmapped = [
+            r
+            for r in paid
+            if not r["has_cashfree_mapping"] and not SELECTORS["gateway_unidentified"](r)
+        ]
+        kpis["gateway_unidentified"] = {
+            "count": len(unidentified),
+            "amount": total(unidentified, "gateway_unidentified"),
+            # Also without a Cashfree mapping, but the gateway is known.
+            "other_unmapped_count": len(other_unmapped),
+            "other_unmapped_amount": total(other_unmapped, "gross_amount"),
+        }
+        duplicates = await self.possible_duplicates(f)
+        kpis["possible_duplicates"] = {
+            "count": len(duplicates),
+            "amount": money(sum((d["amount"] for d in duplicates), ZERO)),
+            "decided": len(await self.duplicate_decisions(f)),
+        }
+        kpis["upcoming_settlement"] = await self._upcoming_settlement(f)
+        kpis["cod_advances"] = {
+            "count": len(advances),
+            "amount": money(sum((u["counted_amount"] for u in advances), ZERO)),
+        }
         extra = bank_and_adjustment_kpis(records, "bank_confirmed_settlement")
         kpis["bank_settlement"]["statement_matched"] = extra["bank_position"]["statement_matched"]
         kpis["bank_settlement"]["manually_verified"] = extra["bank_position"]["manually_verified"]
@@ -1246,6 +1734,13 @@ class PrepaidRemittanceReconciliationService:
                 "paid_orders": len(paid),
                 "gross_collection": gross_total,
                 "expected_net": expected_total,
+                # Expected net's own terms, over the same (paid) orders.
+                "formula": {
+                    "gross": gross_total,
+                    "charges": total(paid, "gateway_charges"),
+                    "gst": total(paid, "gst_amount"),
+                    "refunds": total(paid, "refund_amount"),
+                },
                 "settlement_lines": tx_total,
             },
         }
@@ -1372,6 +1867,7 @@ class PrepaidRemittanceReconciliationService:
         has_payment_evidence = any(
             is_payment_line(ln) and verification_of(ln.line_status) == "successful" for ln in found
         )
+        superseded = await superseded_upload_line_ids(self.session)
         lines = [
             {
                 "id": ln.id,
@@ -1392,7 +1888,9 @@ class PrepaidRemittanceReconciliationService:
                 "date": ln.settlement_date,
                 "line_status": ln.line_status,
                 # Same rule the calculation uses: only recognised success counts.
-                "counted": is_successful(ln.line_status) and has_payment_evidence,
+                "counted": is_successful(ln.line_status)
+                and has_payment_evidence
+                and ln.id not in superseded,
                 "verification": verification_of(ln.line_status),
                 "verification_label": VERIFICATION_LABELS[verification_of(ln.line_status)],
                 "match_method": ln.match_method,
@@ -1587,11 +2085,32 @@ class PrepaidRemittanceReconciliationService:
     ) -> tuple[list[dict], int]:
         """Cashfree settlement lots already synced by the existing integration
         (API), with whether a bank credit has been linked to each UTR."""
+        if f.gateway and f.gateway.strip().casefold() != "cashfree":
+            return paginate([], page_params)  # these are Cashfree settlements
         lots = (await self.session.execute(select(CashfreeSettlement))).scalars().all()
         evidence = await load_bank_evidence(self.session, MODULE)
+        periods = {
+            settlement_id: (first, last, count)
+            for settlement_id, first, last, count in (
+                await self.session.execute(
+                    select(
+                        GatewaySettlementLine.cf_settlement_id,
+                        func.min(GatewaySettlementLine.transaction_date),
+                        func.max(GatewaySettlementLine.transaction_date),
+                        func.count(GatewaySettlementLine.id),
+                    )
+                    .where(
+                        GatewaySettlementLine.cf_settlement_id.is_not(None),
+                        GatewaySettlementLine.event_type == "PAYMENT",
+                    )
+                    .group_by(GatewaySettlementLine.cf_settlement_id)
+                )
+            ).all()
+        }
         rows = []
         for lot in lots:
-            when = lot.settlement_processed_on
+            when = lot.settlement_processed_on or lot.settlement_initiated_on
+            period = periods.get(lot.cf_settlement_id, (None, None, 0))
             if when and ((f.date_from and when < f.date_from) or (f.date_to and when > f.date_to)):
                 continue
             ref = norm_ref(lot.settlement_utr)
@@ -1603,7 +2122,11 @@ class PrepaidRemittanceReconciliationService:
                     "settlement_id": lot.cf_settlement_id,
                     "utr": lot.settlement_utr,
                     "status": lot.status,
-                    "processed_on": when,
+                    "processed_on": lot.settlement_processed_on,
+                    "initiated_on": lot.settlement_initiated_on,
+                    "period_from": period[0],
+                    "period_to": period[1],
+                    "payment_lines": period[2],
                     "payment_amount": money(dec(lot.payment_amount)),
                     "charges": money(dec(lot.pg_service_charge)),
                     "gst": money(dec(lot.pg_service_tax)),
@@ -1615,7 +2138,7 @@ class PrepaidRemittanceReconciliationService:
                 }
             )
         floor = datetime.min.replace(tzinfo=UTC)
-        rows.sort(key=lambda r: r["processed_on"] or floor, reverse=True)
+        rows.sort(key=lambda r: r["initiated_on"] or r["processed_on"] or floor, reverse=True)
         return paginate(rows, page_params)
 
     async def export_xlsx(self, f: Filters) -> bytes:
@@ -1711,6 +2234,39 @@ class PrepaidRemittanceReconciliationService:
                     round_pct(g["completion_percent"]),
                 ]
             )
+        # Added only when something is flagged, so a normal export is unchanged.
+        duplicates = await self.possible_duplicates(f)
+        if duplicates:
+            held = wb.create_sheet("Possible duplicates")
+            held.append(
+                [
+                    "Gateway",
+                    "Transaction ID",
+                    "Order reference",
+                    "Settlement reference",
+                    "Net amount (not counted)",
+                    "Settlement date",
+                    "Why flagged",
+                    "Resembles: source",
+                    "Resembles: transaction ID",
+                    "Resembles: settlement reference",
+                ]
+            )
+            for d in duplicates:
+                held.append(
+                    [
+                        d["gateway"],
+                        d["transaction_id"],
+                        d["order_ref"],
+                        d["reference"],
+                        float(d["amount"]),
+                        fmt_dt(d["settlement_date"]),
+                        d["why"],
+                        d["resembles"]["source"],
+                        d["resembles"]["transaction_id"],
+                        d["resembles"]["reference"],
+                    ]
+                )
         sd = wb.create_sheet("Settlement-date-wise")
         sd.append(
             [

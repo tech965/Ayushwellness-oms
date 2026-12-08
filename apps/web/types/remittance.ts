@@ -13,7 +13,7 @@ export type RemittanceStatus =
 export interface KpiAmount {
   count: number
   amount: string
-  [extra: string]: number | string
+  [extra: string]: number | string | boolean | null
 }
 
 export interface PercentageItem {
@@ -72,7 +72,10 @@ export interface RemittanceSummary {
   status_breakdown: StatusCount[]
   partners?: PartnerRow[] | null
   gateways?: GatewayRow[] | null
-  denominators: Record<string, number | string>
+  denominators: Record<string, number | string> & {
+    /** Prepaid: the terms of expected net, over the same orders. */
+    formula?: { gross: string; charges: string; gst: string; refunds: string }
+  }
   data_coverage?: RemittanceDataCoverage | null
 }
 
@@ -401,12 +404,50 @@ export interface RemittanceFilters {
   q?: string
 }
 
+export interface DuplicateSide {
+  source: "api" | "upload"
+  transaction_id: string | null
+  order_ref: string | null
+  reference: string | null
+  amount: string
+  settlement_date: string | null
+}
+
+/** An uploaded line held out of totals until someone reviews it. */
+export interface PossibleDuplicate extends DuplicateSide {
+  id: string
+  gateway: string
+  why: string
+  /** Back in review after someone reopened an earlier decision. */
+  reopened?: boolean
+  resembles: DuplicateSide
+}
+
+export interface DuplicateDecision {
+  id: string
+  gateway: string
+  transaction_id: string | null
+  order_ref: string | null
+  reference: string | null
+  amount: string
+  settlement_date: string | null
+  decision: "keep_separate" | "confirm_duplicate"
+  reason: string | null
+  decided_by: string | null
+  decided_at: string | null
+}
+
 export interface SettlementLot {
   gateway: string
   settlement_id: string
   utr: string | null
   status: string | null
   processed_on: string | null
+  initiated_on?: string | null
+  /** Earliest / latest payment in the settlement; null when not synced. */
+  period_from?: string | null
+  period_to?: string | null
+  payment_lines?: number
   payment_amount: string
   charges: string
   gst: string
