@@ -119,10 +119,8 @@ CURATED_CATALOG: dict[str, list[dict[str, Any]]] = {
         },
     ],
     NUTRACEUTICAL_PRODUCTS: [
-        {
-            "name": "Sleep Gummies",
-            "skus": [("AW-SG-GM-30", "1 Jar"), ("AW-SG-GM-60", "2 Jars"), ("AW-SG-GM-90", "3 Jars")],
-        },
+        {"name": "Sleep Gummies (30)", "skus": [("AW-SG-GM-30", "1 Jar")]},
+        {"name": "Sleep Gummies (100)", "skus": [("AW-SG-GM-100", "1 Jar")]},
         {
             "name": "Beauty Gummies",
             "skus": [("AW-BV-GM-30", "1 Jar"), ("AW-BV-GM-60", "2 Jars")],
@@ -171,6 +169,15 @@ UNCLASSIFIED_SKUS: dict[str, str] = {}
 BUNDLE_SKUS = frozenset({"GTDT-BDL1", "SHJT-VJR-1"})
 
 
+# SKUs no longer listed as a pack size but still belonging to a product, so old
+# orders and any stock held on them keep their product: SKU -> (listed SKU of
+# that product, sort rank, packaging label).
+RETIRED_SKUS: dict[str, tuple[str, int, str]] = {
+    "AW-SG-GM-60": ("AW-SG-GM-30", 1, "2 Jars"),
+    "AW-SG-GM-90": ("AW-SG-GM-30", 2, "3 Jars"),
+}
+
+
 def flavour_skus() -> frozenset[str]:
     """SKUs of the three Herbal Masala flavours."""
     return frozenset(
@@ -204,6 +211,8 @@ _CURATED_BY_SKU: dict[str, tuple[str, int]] = {
     for group in groups
     for rank, (sku, _) in enumerate(group["skus"])
 }
+for _sku, (_anchor, _rank, _) in RETIRED_SKUS.items():
+    _CURATED_BY_SKU[_sku] = (_CURATED_BY_SKU[_anchor][0], _rank)
 
 
 def product_name(label: str, sku: str | None) -> str:

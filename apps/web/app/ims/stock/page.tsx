@@ -24,9 +24,10 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Textarea } from "@/components/ui/textarea"
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
 import { getApiErrorMessage } from "@/lib/api-client"
 import { useAuth } from "@/lib/auth-context"
-import { newIdempotencyKey, useAdjust, useCategoryOptions, useStock, useStockInward } from "@/services/ims"
+import { newIdempotencyKey, useAdjust, useCategoryOptions, useStock, useStockInward, useUpdateItem } from "@/services/ims"
 import type { ImsItem } from "@/types/ims"
 
 interface StockRow {
@@ -259,6 +260,8 @@ export default function ImsStockPage() {
   const [page, setPage] = React.useState(1)
   const [addOpen, setAddOpen] = React.useState(false)
   const [productOpen, setProductOpen] = React.useState(false)
+  const [toggle, setToggle] = React.useState<{ id: string; name: string; is_active: boolean } | null>(null)
+  const updateItem = useUpdateItem()
   const dq = useDebounced(q)
   const reset = () => setPage(1)
   const query = useStock({ q: dq, warehouse_id: warehouse, kind, category, status, include_inactive: includeInactive, page, page_size: 25 })
@@ -312,6 +315,7 @@ export default function ImsStockPage() {
                     ))}
                     <TableHead className="text-right">Total</TableHead>
                     <TableHead>Status</TableHead>
+                    {hasPermission("ims.manage") && <TableHead />}
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -332,6 +336,13 @@ export default function ImsStockPage() {
                       <TableCell>
                         <StockBadge status={r.status} />
                       </TableCell>
+                      {hasPermission("ims.manage") && (
+                        <TableCell className="text-right">
+                          <Button size="sm" variant="outline" aria-label={`${r.is_active ? "Remove" : "Restore"} ${r.name}`} onClick={() => setToggle({ id: r.id, name: r.name, is_active: r.is_active })}>
+                            {r.is_active ? "Remove" : "Restore"}
+                          </Button>
+                        </TableCell>
+                      )}
                     </TableRow>
                   ))}
                 </TableBody>
@@ -348,6 +359,7 @@ export default function ImsStockPage() {
                       ))}
                       <TableCell className="text-right font-semibold tabular-nums">{fmt(d.totals.total)}</TableCell>
                       <TableCell />
+                      {hasPermission("ims.manage") && <TableCell />}
                     </TableRow>
                   </TableFooter>
                 )}
@@ -358,6 +370,36 @@ export default function ImsStockPage() {
         )}
       </QueryStates>
       {addOpen && <AddStockDialog onClose={() => setAddOpen(false)} />}
+      <AlertDialog open={toggle !== null} onOpenChange={(o) => !o && setToggle(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{toggle?.is_active ? "Remove" : "Restore"} {toggle?.name}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              {toggle?.is_active
+                ? "It is hidden from the stock list and no new stock can be added. Its stock history is kept, and you can restore it at any time."
+                : "It returns to the stock list and new stock can be added again."}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                if (!toggle) return
+                updateItem.mutate(
+                  { id: toggle.id, is_active: !toggle.is_active },
+                  {
+                    onSuccess: () => toast.success(`${toggle.name} ${toggle.is_active ? "removed" : "restored"}.`),
+                    onError: (e) => toast.error(getApiErrorMessage(e)),
+                  }
+                )
+                setToggle(null)
+              }}
+            >
+              {toggle?.is_active ? "Remove" : "Restore"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
       {productOpen && <AddProductDialog onClose={() => setProductOpen(false)} />}
     </div>
   )

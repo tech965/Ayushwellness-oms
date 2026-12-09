@@ -151,7 +151,7 @@ async def test_every_category_and_product_is_listed_even_with_zero(world: World)
             "Herbal Masala", "Ayurvedic Products", "Nutraceutical Products"]
         assert names["Herbal Masala"][:3] == [
             "Paan Flavour", "Gutka Flavour", "Royal Tobacco Flavour"]
-        assert {"Sleep Gummies", "Beauty Gummies"} <= set(names["Nutraceutical Products"])
+        assert {"Sleep Gummies (30)", "Beauty Gummies"} <= set(names["Nutraceutical Products"])
     assert data["delivered"]["units"] == [] and data["rto"]["units"] == []
     assert product(data, "Gutka Flavour")["units"] == []
     assert product(data, "Paan Flavour")["approved_unit"] == "Outer"
@@ -219,7 +219,7 @@ def test_every_categories_sku_has_a_verified_conversion():
         sku for groups in ims_catalog.CURATED_CATALOG.values() for g in groups
         for sku, _ in g["skus"]
     }
-    assert set(LABEL_UNITS) == labelled
+    assert set(LABEL_UNITS) == labelled | set(ims_catalog.RETIRED_SKUS)
     assert LABEL_UNITS["AW-HM-CR-180"] == ("Outer", 3)
     assert LABEL_UNITS["ARJ-PLS-60"] == ("Bottle", 2)
     assert LABEL_UNITS["AW-BV-GM-60"] == ("Jar", 2)  # the "2 free" offer is not counted
@@ -574,7 +574,7 @@ async def test_excel_exports_list_every_product_and_keep_units_apart(world: Worl
     totals = {r["Approved counting unit"]: r["Delivered quantity (units)"]
               for r in rows if r["Product"] == "Overall total"}
     assert totals == {"Bottle": 2, "Jar": 4, "Outer": 6}
-    gummy = next(r for r in listed if r["Product"] == "Sleep Gummies")
+    gummy = next(r for r in listed if r["Product"] == "Sleep Gummies (30)")
     assert gummy["Delivered quantity (units)"] == 4
     assert gummy["SKU breakdown"] == f"{GUMMY}: 4 packs × 1 = 4 Jar"
     big = next(r for r in listed if r["Product"] == "Product big")

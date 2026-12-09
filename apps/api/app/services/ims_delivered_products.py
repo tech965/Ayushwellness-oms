@@ -177,6 +177,10 @@ class ProductMaster:
                     master.packaging[sku] = packaging
                 master.products[key] = _Product(category, group["name"], (c, g, ""))
 
+        for sku, (anchor, _, packaging) in ims_catalog.RETIRED_SKUS.items():
+            master.of_sku[sku] = master.of_sku[anchor]
+            master.packaging[sku] = packaging
+
         variants = (await session.execute(select(CommerceVariantSnapshot))).scalars().all()
         curated_products = {v.product_id for v in variants if v.sku in master.packaging}
         for v in sorted(variants, key=lambda v: (v.product_title, v.variant_id)):

@@ -64,7 +64,10 @@ PRODUCTS: tuple[Product, ...] = (
     Product(_AYUR, "Arjuna Plus Tablets", BOTTLE, _sizes("ARJ-PLS")),
     Product(_AYUR, "Vajrashakti Capsules", BOTTLE, _sizes("VJR-SKT")),
     Product(_AYUR, "Himalayan Shilajit Drops", BOTTLE, _sizes("AW-HS-DP", (30, 60))),
-    Product(_NUTRA, "Sleep Gummies", JAR, _sizes("AW-SG-GM")),
+    # The 60 and 90 packs are retired (`ims_catalog.RETIRED_SKUS`) but old orders
+    # still convert. A 100-count jar is 1 jar.
+    Product(_NUTRA, "Sleep Gummies (30)", JAR, _sizes("AW-SG-GM")),
+    Product(_NUTRA, "Sleep Gummies (100)", JAR, (("AW-SG-GM-100", 1),)),
     Product(_NUTRA, "Beauty Gummies", JAR, _sizes("AW-BV-GM", (30, 60))),
     Product(_NUTRA, "Lung Care Tablets", BOTTLE, _sizes("AW-LC-TB")),
     Product(_NUTRA, "Liver Care Tablets", BOTTLE, _sizes("AW-LD-TB")),
