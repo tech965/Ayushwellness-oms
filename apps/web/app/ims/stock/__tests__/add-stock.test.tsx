@@ -14,6 +14,7 @@ vi.mock("@/services/ims", () => ({
   useStock: () => ({ isLoading: true, isError: false, data: undefined, error: null, refetch: vi.fn() }),
   useStockInward: () => ({ mutateAsync: state.save }),
   useAdjust: () => ({ mutateAsync: state.adjust }),
+  useUpdateItem: () => ({ mutate: vi.fn(), isPending: false }),
 }))
 vi.mock("@/components/ims/common", async (original) => ({
   ...(await original<typeof import("@/components/ims/common")>()),

@@ -36,7 +36,6 @@ const BLOCKER_TEXT: Record<string, string> = {
   mapped_item_inactive: "A mapped inventory item is inactive:",
   conflicting_count_units: "The same product is mapped with two counting units:",
   warehouse_402_unavailable: "Warehouse 402 is missing or inactive.",
-  source_warehouse_unavailable: "The warehouse chosen as the supplier is missing or inactive.",
 }
 
 /** Nothing was entered for blank or non-whole input; "0" is a real answer. */

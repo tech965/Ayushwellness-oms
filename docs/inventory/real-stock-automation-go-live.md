@@ -26,6 +26,13 @@ Related: [rules and staff instructions](warehouse-402-shipment-stock.md),
 | Shiprocket and NimbusPost | Built. NimbusPost moves stock only from signed webhooks |
 | Off by default; API and worker must agree before stock moves | Built |
 
+**Warehouse rule (9 December 2026).** Courier deductions and confirmed sellable
+returns affect warehouse 402 only. The earlier "supplying warehouse" choice (and
+the receiving-warehouse choice on the return form) was removed; the API refuses
+any other warehouse and the screens no longer offer one. See
+[the rules](warehouse-402-shipment-stock.md). The `source_warehouse_id` column
+from migration `a3c5e7b9d1f2` stays (no migration change) but is no longer used.
+
 ## 2. Gaps
 
 | # | Gap | Effect | Work (estimate) |
@@ -37,20 +44,22 @@ Related: [rules and staff instructions](warehouse-402-shipment-stock.md),
 | G6 | Every AWB needs staff contents confirmation | No confirmation means no deduction (held, retried) | Process: confirm at packing, every day |
 | G7 | Shiprocket scan time zone assumed IST | Wrong assumption affects eligibility | Compare one real scan with the dashboard |
 | G8 | Real payloads never verified | Unrecognised status text moves nothing | Observe real events in tracking-only mode |
-| G9 | `render.yaml` places the API on Vercel (not verified against the live setup) | An idle API stops reporting; the worker's retry sweep then moves nothing until the API is next active. Webhook-triggered runs still report | Confirm hosting; prefer a long-lived API, or accept delayed retries |
+| G9 | Hosting is described two ways. The repo (`render.yaml` header, `apps/api/vercel.json`) says API and web run on Vercel and only the Celery worker on Render; on 9 December the owner reported that **both the API and the worker are Render services**. The live layout is unconfirmed, and the repo comments may be stale | An idle API stops reporting; the worker's retry sweep then moves nothing until the API is next active. Webhook-triggered runs still report | Confirm in the hosting dashboards where the API runs. Either way the API and the worker each need the same `IMS_SHIPMENT_STOCK_*` settings (each reports its own state). Prefer a long-lived API, or accept delayed retries |
 
 ## 3. Test state (working tree after G1 and G2)
 
 | Run | Result |
 |---|---|
 | Backend, full (SQLite) | 2909 passed, 84 skipped, 3 failed. The 3 (`test_celery_db_lifecycle.py`) need a PostgreSQL login the run did not have; rerun against the local database: 3 passed. The 84 skips include the PostgreSQL tests run below |
-| PostgreSQL, all `*postgres*` files, including the admin-only tests | 72 passed, 0 skipped, **1 failed**: `test_dispatch_replay_protection_has_two_independent_layers` (OMS box inventory; failed the same way before G1 and G2) |
+| PostgreSQL, all `*postgres*` files, including the admin-only tests | 72 passed, 0 skipped, **1 failed**: `test_dispatch_replay_protection_has_two_independent_layers` (OMS box inventory; failed the same way before G1 and G2). **Fixed 9 December:** the test dropped the old constraint `uq_inventory_movements_variant_order_type`, which migration `7f3a9c2e5d81` replaced with the partial unique index `uq_inventory_movements_dispatch_variant_order`, so "both protections removed" never removed the index. It now drops the index (test change only; 5 passed in 4 consecutive runs against the local test database) |
 | PostgreSQL, stock and courier test files | 229 passed |
 | Web, IMS tests and type check | 128 passed; no type errors |
 | Web, full | 913 passed before G1 and G2 |
 
 These runs are on `devi-komal` without `main`. Repeat everything on the merged
-commit. The failing test must be fixed or explicitly accepted.
+commit. The previously failing test is fixed (see above); rerun it on the merged commit.
+
+**Migration readiness (9 December, offline, no database connected).** One head, `f7a2c9e4b1d8`. From the hosted revision `b6d8f0a2c4e6` there are 6 pending migrations (Shopify recovery tables, IMS SKU registry, merge point, shared activation state, return AWBs). `alembic upgrade b6d8f0a2c4e6:head --sql` renders cleanly and is additive (the only `DELETE` is Alembic's own version row). The SKU registry migration is also required for the new Add product feature. Not applied anywhere hosted.
 
 ## 4. Approvals
 
@@ -232,6 +241,8 @@ read-only transaction. Nothing was written, migrated or activated.
 
 ### Correction (7 December 2026, later): there is no real opening balance
 
+> **Superseded 10 December 2026:** the owner has since confirmed the count and entered real stock. See section 12.1. The history below is kept as it was.
+
 The balances match the ledger only because the ledger is itself test data. Every
 inward row on warehouse 402 is annotated "MOCK DEMO STOCK: added for UI
 verification" (26-27 November), plus a "TEST SEED transfer" and its reversal.
@@ -326,3 +337,123 @@ false`.
 
 The schedule and task are local code only: they run in production only after the
 reviewed change is deployed, and they have not been deployed.
+
+## 12. Production readiness (10 December 2026)
+
+Read-only checks on the hosted database (aggregates only; nothing written,
+migrated or activated) and local verification. The owner confirmed on 10
+December that the physical count of warehouse 402 is correct and entered; the
+current balances are therefore treated as the approved opening stock. They were
+not recounted, reset or changed. This supersedes the "no real opening balance"
+finding in section 10; it does **not** approve any SKU conversion.
+
+### 12.1 Opening stock (warehouse 402, hosted)
+
+| Check | Result |
+|---|---|
+| Warehouse 402 | Present, active, an IMS warehouse |
+| Items with stock | 17 of 23 stock records; 3,506 units; no negative balance |
+| Balance versus ledger | Every item's balance equals the sum of its ledger rows (0 differences); `check_warehouse_stock.py` reconciliation `ok: true`; 44 ledger rows |
+| Real entries | Stock-in dated 7 December (and one on 9 December: AW-SG-GM-100, 105 units) |
+| Leftover demo-annotated rows | 8 ledger rows still carry mock/demo/test wording (27 November). Two **bundle items** still hold demo stock: `GTDT-BDL1` 45 units and the item with no SKU ("Mind & Lifestyle Balance Bundle") 50 units, 95 units in all. Bundles are not IMS products and are hidden from the IMS screens, but the units are demo. Four more items (`AW-BV-GM-30`, `AW-BV-GM-60`, `AW-HM-PN-21`, `AW-HM-PN-60`) have a demo-annotated row that later adjustments appear to cancel; **`AW-BV-GM-30` holds 80 units after that history, so the owner should confirm that figure is physical** |
+| Missing stock records | `AW-HM-CR-21`, `AW-HM-PN-60` (the duplicate item) and `AW-HM-RG-180` hold 0; `AW-BV-GM-60` holds 0 |
+| Duplicate SKU | `AW-HM-PN-60` is still on two items (neither holds stock) |
+| Item without SKU | 1 (the bundle above) |
+
+No quantity was changed. Zeroing the 95 demo bundle units would be a documented
+stock adjustment and needs the owner's approval (do not use `zero_ims_stock.py`:
+it zeroes everything).
+
+### 12.2 SKU mapping (hosted)
+
+The SKU registry exists, but there are **0 approved unit conversions**, so no
+order line can be deducted. Orders in the last 60 days: 15,738 lines, 54 distinct
+SKUs, **0% mapped**. Held today, by volume:
+
+| SKU | Lines | In 402 stock? |
+|---|---|---|
+| `AW-HM-PN-60` | 8,919 | no (stock is held as `AW-HM-PN-180`) |
+| `AW-HM-CR-60` | 4,623 | no (stock is held as `AW-HM-CR-180`) |
+| `AW-HM-CR-120`, `AW-HM-PN-120` | 289, 218 | no |
+| empty SKU | 278 | cannot be mapped |
+| `AW-SG-GM-30` | 274 | yes |
+| `AW-HM-PN-180`, `AW-HM-CR-180` | 189, 188 | yes |
+| `SHJT-VJR-1` (kit) | 136 | no |
+| `AW-GF-CP-30` | 121 | yes |
+| others (about 40 SKUs, each under 100 lines) | | mostly pack sizes with no stock record |
+
+Herbal Masala is about 90% of volume, and its stock is counted under the 180
+pack. Business decisions needed before any of these can move stock (never assume
+one sale is one unit, and never infer a pack conversion from the name):
+
+1. For each Herbal Masala SKU (`-21`, `-60`, `-100G`, `-120`, `-150G`, `-180`,
+   `-300G`), how many counting units of the stocked product leave per sale.
+2. Whether the 60 and 180 packs share one stock record (they are "pack sizes of
+   one product" in the IMS) and what the counting unit is.
+3. Kits and bundles (`SHJT-VJR-1`, `GTDT-BDL1`): the components and quantities.
+4. Pack sizes with no stock record (for example `AW-SG-GM-60/90`, `AW-GF-CP-60/90`):
+   map them to a stocked product or leave them held.
+5. Empty-SKU lines: staff fix the SKU on the order, or the parcel is handled manually.
+6. Merge or retire the duplicate `AW-HM-PN-60` item.
+
+### 12.3 Settings: API and worker must match
+
+Live values could not be read from here (no hosting access); check both services.
+Defaults are all off, so a service missing a setting does nothing risky.
+
+| Setting | Required now | At activation |
+|---|---|---|
+| `SHIPROCKET_PICKUP_LOCATION` | `warehouse` (owner confirmed on both) | same |
+| `OMS_BOX_INVENTORY_AUTOMATION_ENABLED` | `false` | `false` |
+| `SHOPIFY_LIVE_MODE` | `false` | `false` |
+| `COURIER_TRACKING_INGESTION_ENABLED` | `true` | `true` |
+| `IMS_SHIPMENT_STOCK_ENABLED` | `false` | `true` |
+| `IMS_SHIPMENT_STOCK_COUNT_AT` | empty | after the last stock entry (the latest hosted entry is 9 December), with `+05:30` |
+| `IMS_SHIPMENT_STOCK_START_AT` | empty | not before `COUNT_AT`, not in the future |
+| `IMS_SHIPMENT_STOCK_COUNT_REFERENCE` | empty | signed count sheet number |
+| `IMS_SHIPMENT_STOCK_TRACKING_MODE_VERIFIED` | `false` | `true` |
+
+`render.yaml` lists only the Shiprocket variables for the worker; the
+`IMS_SHIPMENT_STOCK_*` and `OMS_BOX_*` settings must be added in each service's
+dashboard (defaults apply until then). Warehouse 402-only enforcement is in code,
+not configuration: there is no setting to change it.
+
+### 12.4 Migrations
+
+Hosted revision: `d2f6b8a1c4e7` (IMS SKU registry, applied since 9 December).
+Repository head: `f7a2c9e4b1d8` (single head). Pending: `a1f4c7e9b3d8` (order
+recovery tables), `c3a7e9f1b5d2` (merge point), `e5b1d7f3a9c4` (shared activation
+state), `f7a2c9e4b1d8` (return AWBs). `alembic upgrade d2f6b8a1c4e7:head --sql`
+renders cleanly and is additive. Not applied.
+
+### 12.5 Historical orders
+
+Activation never replays old orders: a parcel created before activation is
+`not_eligible` (`created_before_activation`), a pickup scan before the start
+(plus a 5 h 30 min clock margin for Shiprocket) is `not_eligible`
+(`dispatched_before_start`), imported history never moves stock, and the sweep
+looks only at events newer than the start time. Tests: `test_ims_activation.py`,
+`test_historical_or_unproven_shipments_never_move_stock`,
+`test_old_shipment_with_stored_pickup_date_is_not_eligible`.
+
+### 12.6 Rollout sequence (each step needs its own approval)
+
+1. Commit by file name (no database files), push, open the pull request, merge.
+2. Back up the hosted database to a location outside the repository and any
+   cloud-synced folder:
+   `pg_dump --format=custom --file=<private folder>\oms_pre_stock_<date>.dump <hosted connection from a private env var>`;
+   check it with `pg_restore --list <file>`.
+3. From a trusted shell with the hosted `DATABASE_URL` set privately:
+   `alembic current` (expect `d2f6b8a1c4e7`), `alembic upgrade head`,
+   `alembic current` (expect `f7a2c9e4b1d8 (head)`). Do not downgrade afterwards.
+4. Deploy API and worker from the same commit, then the web app. Confirm the same
+   settings on both (section 12.3, all stock controls off).
+5. Confirm `/health`, the `courier_controls` startup log line on both services,
+   and a delivered Shiprocket webhook; observe at least 2 working days
+   (tracking only): pickup scans present and timed, IST check, unmatched AWBs.
+6. Approve SKU conversions (section 12.2 decisions) on Shipment Stock; confirm the
+   `AW-BV-GM-30` figure and decide on the 95 demo bundle units.
+7. Run `python scripts/check_warehouse_stock.py` (must exit 0), then set the
+   activation settings on both services and restart; the screen must show **ON**.
+8. Watch the first real pickup deduct once and the first return held for receipt
+   (section 9 proofs). Rollback: `IMS_SHIPMENT_STOCK_ENABLED=false` on both.

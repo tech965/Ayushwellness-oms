@@ -25,7 +25,6 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
 import { getApiErrorMessage } from "@/lib/api-client"
-import { useWarehouses } from "@/services/ims"
 import { useAuth } from "@/lib/auth-context"
 import { formatDateTime } from "@/lib/format"
 import {
@@ -70,7 +69,6 @@ const REASON_TEXT: Record<string, string> = {
   sku_deactivated: "These SKUs are deactivated in SKU Management.",
   conflicting_count_units: "The same product is mapped with two different counting units.",
   warehouse_402_unavailable: "Warehouse 402 is missing or inactive.",
-  source_warehouse_unavailable: "The warehouse chosen as the supplier is missing or inactive.",
   delivered_without_pickup:
     "Delivered, but no courier pickup scan was received. Nothing was deducted automatically.",
   unrecognised_courier_status:
@@ -112,45 +110,8 @@ function StatusBadge({ status }: { status: string | null }) {
   )
 }
 
-/** Pick an active IMS warehouse. Nothing is pre-selected unless one is already recorded. */
-function WarehouseChoice({
-  id,
-  label,
-  value,
-  onChange,
-  hint,
-}: {
-  id: string
-  label: string
-  value: string
-  onChange: (v: string) => void
-  hint?: string
-}) {
-  const { data } = useWarehouses(true)
-  return (
-    <div className="space-y-1">
-      <Label htmlFor={id}>{label}</Label>
-      <select
-        id={id}
-        className="border-input bg-background h-9 w-full max-w-xs rounded-md border px-2 text-sm"
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-      >
-        <option value="">Choose a warehouse</option>
-        {(data ?? []).map((w) => (
-          <option key={w.id} value={w.id}>
-            {w.name} ({w.code})
-          </option>
-        ))}
-      </select>
-      {hint && <p className="text-muted-foreground text-xs">{hint}</p>}
-    </div>
-  )
-}
-
 function ContentsForm({ detail }: { detail: ShipmentStockDetail }) {
   const save = useConfirmContents(detail.shipment_id)
-  const [warehouse, setWarehouse] = React.useState(detail.source_warehouse_id ?? "")
   const confirmed = Boolean(detail.contents_confirmed_at)
   const [values, setValues] = React.useState<Record<string, string>>(() =>
     Object.fromEntries(
@@ -237,24 +198,10 @@ function ContentsForm({ detail }: { detail: ShipmentStockDetail }) {
       {detail.contents_locked ? (
         <p className="text-muted-foreground text-xs">
           Stock has been deducted, so contents are locked
-          {detail.source_warehouse?.code ? ` (supplied from warehouse ${detail.source_warehouse.code})` : ""}.
+          .
         </p>
       ) : (
         <>
-          <WarehouseChoice
-            id="source-warehouse"
-            label="Warehouse that supplied this parcel"
-            value={warehouse}
-            onChange={(v) => {
-              setWarehouse(v)
-              setChecked(false)
-            }}
-            hint={
-              detail.source_warehouse_id
-                ? "Stock for this parcel is deducted from this warehouse."
-                : "Not recorded yet: until you choose one, stock comes out of warehouse 402."
-            }
-          />
           <Label className="flex items-center gap-2 text-sm font-normal">
             <Checkbox checked={checked} onCheckedChange={(v) => setChecked(v === true)} />I checked that these
             quantities are what is in this parcel.
@@ -262,10 +209,10 @@ function ContentsForm({ detail }: { detail: ShipmentStockDetail }) {
           {problem && <p className="text-muted-foreground text-xs">{problem}</p>}
           <ErrorNote error={save.error} />
           <Button
-            disabled={Boolean(problem) || !checked || !warehouse || save.isPending}
+            disabled={Boolean(problem) || !checked || save.isPending}
             onClick={() =>
               save.mutate(
-                { lines, warehouse_id: warehouse },
+                { lines },
                 { onSuccess: () => toast.success("Parcel contents confirmed.") }
               )
             }
@@ -280,7 +227,6 @@ function ContentsForm({ detail }: { detail: ShipmentStockDetail }) {
 
 function ReturnForm({ detail }: { detail: ShipmentStockDetail }) {
   const save = useConfirmReturn(detail.shipment_id)
-  const [warehouse, setWarehouse] = React.useState(detail.source_warehouse?.id ?? "")
   const deductions = detail.movements.filter((m) => m.kind === "deduction")
   const [values, setValues] = React.useState<Record<string, { sellable: string; damaged: string }>>(() =>
     Object.fromEntries(deductions.map((m) => [m.movement_id, { sellable: "", damaged: "" }]))
@@ -310,23 +256,9 @@ function ReturnForm({ detail }: { detail: ShipmentStockDetail }) {
     <section className="border-primary/40 space-y-2 rounded-md border p-3">
       <h3 className="text-sm font-semibold">Verify the returned parcel (IMS units)</h3>
       <p className="text-muted-foreground text-xs">
-        Count what physically arrived. Only sellable units go back, into the warehouse you choose below. This can be
+        Count what physically arrived. Only sellable units go back, into warehouse 402. This can be
         confirmed once; anything that arrives later must be entered by hand.
       </p>
-      <WarehouseChoice
-        id="receiving-warehouse"
-        label="Warehouse that received this parcel"
-        value={warehouse}
-        onChange={(v) => {
-          setWarehouse(v)
-          setChecked(false)
-        }}
-        hint={
-          detail.source_warehouse?.code
-            ? `The parcel was supplied from warehouse ${detail.source_warehouse.code}. Choose where it actually arrived.`
-            : "Choose where the parcel actually arrived."
-        }
-      />
       <Table>
         <TableHeader>
           <TableRow>
@@ -383,7 +315,7 @@ function ReturnForm({ detail }: { detail: ShipmentStockDetail }) {
       </Label>
       {problem && <p className="text-muted-foreground text-xs">{problem}</p>}
       <ErrorNote error={save.error} />
-      <Button disabled={Boolean(problem) || !checked || !warehouse || save.isPending} onClick={() => setAsking(true)}>
+      <Button disabled={Boolean(problem) || !checked || save.isPending} onClick={() => setAsking(true)}>
         Review return receipt
       </Button>
       <ConfirmDialog
@@ -394,7 +326,7 @@ function ReturnForm({ detail }: { detail: ShipmentStockDetail }) {
         pending={save.isPending}
         description={
           <p>
-            <strong>{fmt(restoring)}</strong> sellable units will be added back to the warehouse you chose. This
+            <strong>{fmt(restoring)}</strong> sellable units will be added back to warehouse 402. This
             cannot be changed afterwards.
           </p>
         }
@@ -407,7 +339,6 @@ function ReturnForm({ detail }: { detail: ShipmentStockDetail }) {
                 damaged_quantity: e.damaged as number,
               })),
               notes: notes.trim() || null,
-              warehouse_id: warehouse,
             },
             {
               onSuccess: () => {

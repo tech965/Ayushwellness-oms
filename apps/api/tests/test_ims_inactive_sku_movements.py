@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import uuid
-from datetime import date
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 import pytest
 from app.models.audit_log import AuditLog
@@ -13,6 +14,12 @@ from app.services import ims_catalog
 from sqlalchemy import func, select
 
 from tests.test_ims import _product, _seed_catalog, _seed_stock, _setup
+
+
+def _today() -> date:
+    """Today in India. The IMS date ranges use the IST calendar, and the machine clock may be UTC,
+    which is a day behind between 18:30 and midnight UTC."""
+    return datetime.now(ZoneInfo("Asia/Kolkata")).date()
 
 pytestmark = pytest.mark.asyncio
 IMS = "/api/v1/ims"
@@ -55,7 +62,7 @@ async def test_opening_stock_is_refused(db_session, make_authenticated_client):
     mgr, wh, item = await _world(db_session, make_authenticated_client)
     before = await _balances(db_session, item)
     r = await mgr.post(f"{IMS}/stock/opening-balances", json={
-        "as_of": date.today().isoformat(),
+        "as_of": _today().isoformat(),
         "lines": [{"warehouse_id": wh["310"], "item_id": item, "quantity": 5}]})
     assert r.status_code == 422 and "deactivated" in r.json()["error"]["message"]
     assert await _balances(db_session, item) == before
@@ -86,7 +93,7 @@ async def test_physical_return_is_recorded(db_session, make_authenticated_client
     party = (await mgr.post(f"{IMS}/parties", json={"name": "Retail partner"})).json()["data"]
     r = await mgr.post(f"{IMS}/returns", json={
         "idempotency_key": uuid.uuid4().hex, "warehouse_id": wh["402"], "party_id": party["id"],
-        "return_date": date.today().isoformat(), "lines": [{"item_id": item, "quantity": 3}],
+        "return_date": _today().isoformat(), "lines": [{"item_id": item, "quantity": 3}],
         "notes": "Came back"})
     assert r.status_code == 201, r.text
     reference = r.json()["data"]["reference_no"]
