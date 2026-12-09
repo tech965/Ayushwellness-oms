@@ -158,12 +158,17 @@ class World:
     async def parcel(
         self, sku: str = "SKU-A", quantity: int = 2, *, confirm: bool = True, warehouse_id=None
     ) -> tuple[uuid.UUID, str]:
-        """A single-AWB order with confirmed contents (and, optionally, the
-        warehouse that supplied it)."""
+        """A single-AWB order with confirmed contents. `warehouse_id` simulates a
+        "supplied by" value recorded by an EARLIER version (written straight to
+        the state row, since the API no longer accepts it): it must be ignored."""
         order_id, rows = await self.order((sku, quantity))
         shipment_id, awb = await self.shipment(order_id)
         if confirm:
-            await self.confirm(shipment_id, {rows[sku]: quantity}, warehouse_id)
+            await self.confirm(shipment_id, {rows[sku]: quantity})
+        if warehouse_id is not None:
+            state = await self.state(shipment_id)
+            state.source_warehouse_id = warehouse_id
+            await self.db.commit()
         return shipment_id, awb
 
     async def webhook(self, awb: str, status: str, hours: float | None) -> None:

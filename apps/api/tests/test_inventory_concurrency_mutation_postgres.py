@@ -136,11 +136,17 @@ async def _race_dispatches(db_session: AsyncSession, *, drop_constraint: bool) -
     """Highest number of DISPATCH movements recorded for one order across
     `ATTEMPTS` races of five concurrent dispatches."""
     if drop_constraint:
+        # The dispatch uniqueness is the partial unique INDEX defined on the model
+        # (migration 7f3a9c2e5d81 replaced the old 3-column constraint with it).
+        # The old constraint name is dropped too, in case an older schema has it.
         await db_session.execute(
             text(
                 "ALTER TABLE inventory_movements "
                 "DROP CONSTRAINT IF EXISTS uq_inventory_movements_variant_order_type"
             )
+        )
+        await db_session.execute(
+            text("DROP INDEX IF EXISTS uq_inventory_movements_dispatch_variant_order")
         )
         await db_session.commit()
     worst = 0

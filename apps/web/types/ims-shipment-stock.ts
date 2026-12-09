@@ -173,12 +173,12 @@ export interface RtoList {
   counts: Record<RtoView, number>
 }
 
-/** The warehouse a parcel's stock comes out of. "default_402": none recorded yet. */
+/** Always warehouse 402 (`basis` is "warehouse_402"). */
 export interface SourceWarehouse {
   id: string | null
   code: string | null
   name: string | null
-  basis: "recorded" | "default_402"
+  basis: "warehouse_402"
 }
 
 export interface ShipmentStockDetail extends ShipmentStockRow {

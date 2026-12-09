@@ -250,15 +250,12 @@ describe("Shipment Stock page", () => {
     expect(within(dialog).getByLabelText("Quantity of SKU-A in this AWB")).toHaveValue("4")
     const button = within(dialog).getByRole("button", { name: "Confirm contents" })
     expect(button).toBeDisabled()
-    await user.click(within(dialog).getByRole("checkbox"))
-    expect(button).toBeDisabled() // the supplying warehouse is never assumed
-    expect(within(dialog).getByText(/until you choose one, stock comes out of warehouse 402/)).toBeInTheDocument()
-    await user.selectOptions(within(dialog).getByLabelText("Warehouse that supplied this parcel"), "w251")
+    expect(within(dialog).queryByLabelText("Warehouse that supplied this parcel")).not.toBeInTheDocument()
     await user.click(within(dialog).getByRole("checkbox"))
     await user.click(button)
+    // No warehouse is chosen or sent: shipment stock is always warehouse 402.
     expect(state.contents.mock.calls[0][0]).toEqual({
       lines: [{ order_item_id: "i1", quantity: 4 }],
-      warehouse_id: "w251",
     })
   })
 
@@ -288,7 +285,7 @@ describe("Shipment Stock page", () => {
     expect(sellable).toHaveValue("")
     expect(damaged).toHaveValue("")
     const review = within(dialog).getByRole("button", { name: "Review return receipt" })
-    await user.selectOptions(within(dialog).getByLabelText("Warehouse that received this parcel"), "w251")
+    expect(within(dialog).queryByLabelText("Warehouse that received this parcel")).not.toBeInTheDocument()
     await user.click(within(dialog).getByRole("checkbox"))
     expect(review).toBeDisabled()
     await user.type(sellable, "7")
@@ -303,8 +300,7 @@ describe("Shipment Stock page", () => {
     await user.click(screen.getByRole("button", { name: "Confirm receipt" }))
     expect(state.receipt.mock.calls[0][0]).toEqual({
       lines: [{ movement_id: "m1", sellable_quantity: 7, damaged_quantity: 0 }], notes: null,
-      warehouse_id: "w251", // where it arrived, not assumed to be 402
-    })
+    })  // no warehouse is sent: the stock goes back to warehouse 402
   })
 
   it("marks a parcel as handled manually only with a note and a second confirmation", async () => {

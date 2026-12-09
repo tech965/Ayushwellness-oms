@@ -65,14 +65,18 @@ as a pickup from the carrier's code.
 | Cancelled before deduction | Nothing |
 | Cancelled after deduction | Nothing automatic. Flagged for manual review |
 
-**Which warehouse.** Staff record the warehouse that supplied the parcel when they
-confirm its contents (*Warehouse that supplied this parcel*). Stock is deducted
-from that warehouse, and that warehouse is kept on the shipment. A parcel with
-no warehouse recorded keeps the earlier behaviour (warehouse 402); the screen
-says so. A recorded warehouse that is later deactivated blocks the parcel
-(*source_warehouse_unavailable*) instead of moving stock elsewhere. A return is
-restored into the warehouse that **physically received** it, chosen on the
-return form (it may differ from the supplier, and is never assumed to be 402).
+**Which warehouse: always 402 (changed 9 December 2026).** A pickup deducts from
+warehouse 402 and a confirmed sellable return credits warehouse 402, and nothing
+else. There is no supplier or receiving warehouse to choose, and no fallback to
+another warehouse. If warehouse 402 is missing or inactive, the parcel is held
+(*warehouse_402_unavailable*) and the retry worker deducts when 402 is back; if
+402 has no stock record or too little stock, it is held (*insufficient_stock*),
+even when another warehouse has plenty. The API refuses any `warehouse_id` other
+than 402 (a client that still sends 402 itself is accepted). A value recorded by
+an earlier version in `ims_shipment_stock.source_warehouse_id` is kept as history
+and ignored. A deduction made in another warehouse by an earlier version is never
+credited to 402: that return is refused and held for a person to review. (No such
+deduction exists on the hosted database: nothing has been activated.)
 Warehouse transfers are separate IMS stock transfers and never courier movements.
 
 Only the warehouse chosen is ever changed. Only courier events count: Shiprocket
@@ -153,7 +157,7 @@ inventory manager, who corrects it with an IMS stock adjustment.
    - **Damaged**: received but not sellable.
    - Enter **0** where there are none. "Not received" is calculated.
 4. Add notes about damage or missing items.
-5. Tick the box, select **Review return receipt**, check the total and confirm.
+5. Tick the box, select **Review return receipt**, check the total and confirm. The units go back to warehouse 402; there is no warehouse to choose.
 
 **This is final: one receipt per shipment.** If anything arrives later, the
 inventory manager adds it with an IMS stock adjustment.

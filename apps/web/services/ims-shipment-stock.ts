@@ -104,7 +104,7 @@ export const useShipmentStockDetail = (id: string) =>
   })
 
 export const useConfirmContents = (id: string) =>
-  useStockMutation((input: { lines: { order_item_id: string; quantity: number }[]; warehouse_id: string }) =>
+  useStockMutation((input: { lines: { order_item_id: string; quantity: number }[] }) =>
     send<ShipmentStockDetail>("put", `/shipments/${id}/contents`, { ...input, parcel_checked: true })
   )
 
@@ -113,7 +113,6 @@ export const useConfirmReturn = (id: string) =>
     (body: {
       lines: { movement_id: string; sellable_quantity: number; damaged_quantity: number }[]
       notes: string | null
-      warehouse_id: string
     }) =>
       send<ShipmentStockDetail>("post", `/shipments/${id}/return-receipt`, {
         ...body,

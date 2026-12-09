@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from app.models.enums import ProductStatus
@@ -13,6 +14,12 @@ from app.services import ims_catalog
 from app.services.ims_service import IMSService
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+
+def _today() -> date:
+    """Today in India. The IMS date ranges use the IST calendar, and the machine clock may be UTC,
+    which is a day behind between 18:30 and midnight UTC."""
+    return datetime.now(ZoneInfo("Asia/Kolkata")).date()
 
 pytestmark = pytest.mark.asyncio
 
@@ -305,7 +312,7 @@ async def test_transfer_filters(db_session, make_authenticated_client):
     assert (await mgr.get(f"/api/v1/ims/transfers?warehouse_id={wh['402']}")).json()["data"]["total_items"] == 1
     assert (await mgr.get(f"/api/v1/ims/transfers?item_id={a}")).json()["data"]["total_items"] == 1
     assert (await mgr.get("/api/v1/ims/transfers?q=B Product")).json()["data"]["total_items"] == 1
-    today = date.today().isoformat()
+    today = _today().isoformat()
     assert (await mgr.get(f"/api/v1/ims/transfers?date_from={today}&date_to={today}")).json()["data"]["total_items"] == 2
     assert (await mgr.get("/api/v1/ims/transfers?date_to=2000-01-01")).json()["data"]["total_items"] == 0
 
@@ -320,7 +327,7 @@ async def test_external_return_increases_stock_and_party_not_warehouse(db_sessio
 
     r = await mgr.post("/api/v1/ims/returns", json={
         "idempotency_key": key(), "warehouse_id": wh["402"], "party_id": party["id"],
-        "return_date": date.today().isoformat(), "document_no": "DOC-1",
+        "return_date": _today().isoformat(), "document_no": "DOC-1",
         "lines": [{"item_id": box, "quantity": 5}], "notes": "returned"})
     assert r.status_code == 201, r.text
     data = r.json()["data"]
@@ -337,11 +344,11 @@ async def test_return_validation(db_session, make_authenticated_client):
     party = (await mgr.post("/api/v1/ims/parties", json={"name": "Mithani"})).json()["data"]
     base = {"warehouse_id": wh["402"], "party_id": party["id"],
             "lines": [{"item_id": box, "quantity": 1}]}
-    future = (date.today() + timedelta(days=3)).isoformat()
+    future = (_today() + timedelta(days=3)).isoformat()
     r = await mgr.post("/api/v1/ims/returns", json={**base, "idempotency_key": key(), "return_date": future})
     assert r.status_code == 422
     r = await mgr.post("/api/v1/ims/returns", json={**base, "idempotency_key": key(),
-                                                   "return_date": date.today().isoformat(),
+                                                   "return_date": _today().isoformat(),
                                                    "party_id": str(uuid.uuid4())})
     assert r.status_code == 404
     # parties are added without code changes; duplicates refused
@@ -410,8 +417,8 @@ async def test_ledger_is_append_only(db_session, make_authenticated_client):
 async def test_historical_stock_comes_from_ledger_and_opening_balances(db_session, make_authenticated_client):
     mgr, wh = await _setup(db_session, make_authenticated_client)
     item, _ = await _packaging_item(mgr)
-    yesterday = date.today() - timedelta(days=1)
-    long_ago = date.today() - timedelta(days=10)
+    yesterday = _today() - timedelta(days=1)
+    long_ago = _today() - timedelta(days=10)
 
     r = await mgr.post("/api/v1/ims/stock/opening-balances", json={
         "as_of": long_ago.isoformat(),
@@ -427,7 +434,7 @@ async def test_historical_stock_comes_from_ledger_and_opening_balances(db_sessio
     assert await as_of(long_ago - timedelta(days=1)) == 0
     assert await as_of(long_ago) == 50
     assert await as_of(yesterday) == 50
-    assert await as_of(date.today()) == 75
+    assert await as_of(_today()) == 75
 
     # opening balance cannot be re-loaded over existing history
     again = await mgr.post("/api/v1/ims/stock/opening-balances", json={
@@ -441,7 +448,7 @@ async def test_backdated_return_appears_in_historical_stock(db_session, make_aut
     mgr, wh = await _setup(db_session, make_authenticated_client)
     item, _ = await _packaging_item(mgr)
     party = (await mgr.post("/api/v1/ims/parties", json={"name": "Mithani"})).json()["data"]
-    d = date.today() - timedelta(days=5)
+    d = _today() - timedelta(days=5)
     await mgr.post("/api/v1/ims/returns", json={
         "idempotency_key": key(), "warehouse_id": wh["402"], "party_id": party["id"],
         "return_date": d.isoformat(), "lines": [{"item_id": item, "quantity": 7}]})
@@ -589,11 +596,11 @@ async def test_permissions_enforced_on_backend(db_session, make_authenticated_cl
     assert (await staff.post("/api/v1/ims/packaging", json={"name": "Z"})).status_code == 403
     assert (await staff.post("/api/v1/ims/catalog/refresh")).status_code == 403
     assert (await staff.post("/api/v1/ims/stock/opening-balances", json={
-        "as_of": date.today().isoformat(),
+        "as_of": _today().isoformat(),
         "lines": [{"warehouse_id": wh["251"], "item_id": item, "quantity": 1}]})).status_code == 403
     # unauthenticated
-    from httpx import ASGITransport, AsyncClient
     from app.main import app
+    from httpx import ASGITransport, AsyncClient
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as anon:
         assert (await anon.get("/api/v1/ims/stock")).status_code == 401
 
@@ -684,9 +691,8 @@ async def test_categories_overview_product_level_aggregation(db_session, make_au
 
 
 async def test_category_images_skip_listings_without_a_photo(db_session, make_authenticated_client):
-    from sqlalchemy import update
-
     from app.models.product import Product
+    from sqlalchemy import update
 
     await _seed_catalog(db_session, [
         _product("1001", "Herbal Masala", "Masala", [("a", "AW-HM-PN-60")]),
@@ -730,8 +736,8 @@ async def test_ledger_warehouse_summary_opening_inward_outward(
 ):
     mgr, wh = await _setup(db_session, make_authenticated_client)
     item, _ = await _packaging_item(mgr)
-    ten_days_ago = (date.today() - timedelta(days=10)).isoformat()
-    today = date.today().isoformat()
+    ten_days_ago = (_today() - timedelta(days=10)).isoformat()
+    today = _today().isoformat()
 
     r = await mgr.post(
         "/api/v1/ims/stock/opening-balances",
@@ -774,7 +780,7 @@ async def test_ledger_summary_transfer_does_not_double_count_in_all_warehouses(
     )
     assert r.status_code == 201, r.text
 
-    today = date.today().isoformat()
+    today = _today().isoformat()
     summary = (
         await mgr.get(f"/api/v1/ims/ledger/summary?date_from={today}&date_to={today}")
     ).json()["data"]
@@ -798,7 +804,7 @@ async def test_ledger_item_summary_scoped_and_consolidated(db_session, make_auth
     item, _ = await _packaging_item(mgr)
     await _seed_stock(mgr, wh["251"], item, 40)
     await _seed_stock(mgr, wh["310"], item, 10)
-    today = date.today().isoformat()
+    today = _today().isoformat()
 
     scoped = (
         await mgr.get(

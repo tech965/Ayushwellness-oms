@@ -88,8 +88,8 @@ from app.models.product import ProductVariant
 from app.models.shipment import Shipment, ShipmentEvent
 from app.services import ims_activation_service, ims_catalog
 from app.services.audit_service import AuditService
-from app.services.ims_sku_service import inactive_keys, sku_key
 from app.services.ims_service import IMSService, display_name, group_key, new_reference
+from app.services.ims_sku_service import inactive_keys, sku_key
 
 logger = get_logger(__name__)
 
@@ -252,29 +252,23 @@ async def warehouse_402(session: AsyncSession) -> Warehouse | None:
     ).scalar_one_or_none()
 
 
-async def ims_warehouse(session: AsyncSession, warehouse_id: uuid.UUID) -> Warehouse | None:
-    """An active IMS warehouse by id, or None."""
-    return (
-        await session.execute(
-            select(Warehouse).where(
-                Warehouse.id == warehouse_id,
-                Warehouse.is_ims.is_(True),
-                Warehouse.is_active.is_(True),
-            )
-        )
-    ).scalar_one_or_none()
-
-
 async def supplying_warehouse(
-    session: AsyncSession, state: ImsShipmentStock | None
+    session: AsyncSession, state: ImsShipmentStock | None = None
 ) -> tuple[Warehouse | None, str]:
-    """The warehouse a parcel's stock comes out of, and how it was decided:
-    "recorded" (staff chose it) or "default_402" (nothing recorded: the
-    earlier behaviour). A recorded warehouse that is no longer active gives
-    None; it is never swapped for another."""
-    if state is not None and state.source_warehouse_id is not None:
-        return await ims_warehouse(session, state.source_warehouse_id), "recorded"
-    return await warehouse_402(session), "default_402"
+    """The warehouse a parcel's stock comes out of: ALWAYS warehouse 402, or
+    None when it is missing or inactive (the movement is then held; no other
+    warehouse is ever used). `state.source_warehouse_id` may still hold a value
+    recorded by an earlier version; it is kept as history and never used."""
+    return await warehouse_402(session), "warehouse_402"
+
+
+def _require_402(warehouse: Warehouse | None, requested: uuid.UUID | None) -> None:
+    """Shipment stock moves only in warehouse 402. A client that still names a
+    warehouse must name 402 itself; anything else is refused."""
+    if requested is not None and (warehouse is None or requested != warehouse.id):
+        raise ValidationError(
+            "Shipment stock is always deducted from and returned to warehouse 402."
+        )
 
 
 async def activation_status(session: AsyncSession) -> dict[str, Any]:
@@ -890,13 +884,7 @@ class ShipmentStockService:
 
         warehouse, basis = await supplying_warehouse(self.session, state)
         if warehouse is None:
-            self._set(
-                state,
-                STOCK_BLOCKED,
-                "warehouse_402_unavailable"
-                if basis == "default_402"
-                else "source_warehouse_unavailable",
-            )
+            self._set(state, STOCK_BLOCKED, "warehouse_402_unavailable")
             return
         for entry in plan.values():
             # A deactivated pack-size record of the product is never drawn from.
@@ -1025,8 +1013,7 @@ class ShipmentStockService:
                     "This parcel's return has already been received, so its contents can "
                     "no longer be changed."
                 )
-            if warehouse_id is not None and await ims_warehouse(self.session, warehouse_id) is None:
-                raise ValidationError("Choose an active IMS warehouse that supplied this parcel.")
+            _require_402(await warehouse_402(self.session), warehouse_id)
             items = {i.id: i for i in await self._items_of_order(shipment.order_id)}
             if not lines:
                 raise ValidationError("Enter the quantity of at least one item in this parcel.")
@@ -1066,8 +1053,6 @@ class ShipmentStockService:
             state.contents_confirmed_by = self.actor.id
             state.contents_confirmed_at = datetime.now(UTC)
             previous_warehouse = state.source_warehouse_id
-            if warehouse_id is not None:
-                state.source_warehouse_id = warehouse_id
             await self.audit.record(
                 user=self.actor,
                 action="ims.shipment_contents_confirmed",
@@ -1113,8 +1098,7 @@ class ShipmentStockService:
         warehouse_id: uuid.UUID | None = None,
     ) -> dict[str, Any]:
         """The one final receipt for a returned parcel. Restores only the
-        sellable units, into the warehouse that physically received it (the
-        warehouse that supplied it when none is given), linked to the original
+        sellable units, into warehouse 402 only, linked to the original
         deduction. The same stock records the units were drawn from are
         refilled."""
         if self.actor is None:
@@ -1154,14 +1138,17 @@ class ShipmentStockService:
                         f"Sellable plus damaged ({sellable + damaged}) is more than the "
                         f"{deducted} units deducted."
                     )
-            if warehouse_id is None:
-                supplied_from = {m.warehouse_id for m in deductions.values()}
-                if len(supplied_from) != 1:
-                    raise ValidationError("Choose the warehouse that received this parcel.")
-                warehouse_id = next(iter(supplied_from))
-            warehouse = await ims_warehouse(self.session, warehouse_id)
+            warehouse = await warehouse_402(self.session)
             if warehouse is None:
-                raise ConflictError("The receiving warehouse is missing or inactive.")
+                raise ConflictError("Warehouse 402 is missing or inactive; the return is held.")
+            _require_402(warehouse, warehouse_id)
+            if any(m.warehouse_id != warehouse.id for m in deductions.values()):
+                # Only possible for a deduction made by an earlier version in
+                # another warehouse: never credited to 402, a person looks.
+                raise ConflictError(
+                    "This parcel was deducted from a warehouse other than 402, so its return "
+                    "is held for review and nothing was credited."
+                )
 
             ledger = (
                 await self.session.execute(
