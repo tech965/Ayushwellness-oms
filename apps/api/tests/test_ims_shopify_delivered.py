@@ -155,6 +155,7 @@ def test_every_conversion_is_the_approved_one():
         "AW-DS-TB-20": ("Bottle", 1), "AW-DS-TB-40": ("Bottle", 2),
         "AW-DS-TB-60": ("Bottle", 3),
         "AW-SG-GM-30": ("Jar", 1), "AW-SG-GM-60": ("Jar", 2), "AW-SG-GM-90": ("Jar", 3),
+        "AW-SG-GM-100": ("Jar", 1),
         "AW-BV-GM-30": ("Jar", 1), "AW-BV-GM-60": ("Jar", 2),
     }
     assert expected == SKU_UNITS
@@ -166,7 +167,12 @@ def test_products_are_exactly_the_ims_categories_page_products():
         for category, groups in ims_catalog.CURATED_CATALOG.items()
         for group in groups
     ]
-    assert [(p.category, p.name, [s for s, _ in p.skus]) for p in PRODUCTS] == ims
+    retired = ims_catalog.RETIRED_SKUS
+    listed = [
+        (p.category, p.name, [s for s, _ in p.skus if s not in retired]) for p in PRODUCTS
+    ]
+    assert listed == ims
+    assert {s for p in PRODUCTS for s, _ in p.skus if s in retired} == set(retired)
 
 
 @pytest.mark.parametrize(
@@ -174,7 +180,8 @@ def test_products_are_exactly_the_ims_categories_page_products():
     [
         (PN120, 2, "Paan Flavour", "Outer", 4),
         (BF90, 3, "Brain Fuel Capsules", "Bottle", 9),
-        (SG60, 4, "Sleep Gummies", "Jar", 8),
+        (SG60, 4, "Sleep Gummies (30)", "Jar", 8),
+        ("AW-SG-GM-100", 3, "Sleep Gummies (100)", "Jar", 3),
         ("AW-BV-GM-60", 1, "Beauty Gummies", "Jar", 2),
     ],
 )
@@ -237,7 +244,7 @@ async def test_orders_and_lines_add_up_and_units_stay_apart(db_session):
 
     assert counted(data) == {
         "Paan Flavour": 21,  # 5 orders x 2 packs x 2, plus 1
-        "Brain Fuel Capsules": 9, "Sleep Gummies": 8,
+        "Brain Fuel Capsules": 9, "Sleep Gummies (30)": 8,
     }
     assert data["units"] == [
         {"unit": "Outer", "quantity": 21}, {"unit": "Bottle", "quantity": 9},
@@ -255,7 +262,7 @@ async def test_every_product_is_listed_with_zero_when_nothing_was_delivered(db_s
 
     assert [c["category"] for c in data["categories"]] == [
         "Herbal Masala", "Ayurvedic Products", "Nutraceutical Products"]
-    assert len(quantities(data)) == 15 and set(quantities(data).values()) == {0}
+    assert len(quantities(data)) == 16 and set(quantities(data).values()) == {0}
     assert data["exceptions"]["total"] == 0
     assert data["coverage"]["fetched"] is False
 
@@ -538,12 +545,12 @@ async def test_excel_has_the_two_sheets_and_changes_no_stock(db_session):
     assert delivered[0] == [
         "IMS Category", "IMS Product / Flavour", "Delivered Quantity", "Reporting Unit",
         "Selected Date Range"]
-    products = delivered[1:16]
+    products = delivered[1:17]
     assert [(r[0], r[1]) for r in products] == [(p.category, p.name) for p in PRODUCTS]
     assert products[0] == [
         "Herbal Masala", "Paan Flavour", 4, "Outer", "10-11-2026 to 10-11-2026"]
-    assert [r[2] for r in products[1:]] == [0] * 14
-    assert delivered[17][0].startswith("INCOMPLETE") is False
+    assert [r[2] for r in products[1:]] == [0] * 15
+    assert delivered[18][0].startswith("INCOMPLETE") is False
     sheet = book["Data Exceptions"]
     assert [c.value for c in sheet[1]] == [
         "Shopify Order Number", "SKU", "Product Name", "Quantity",
