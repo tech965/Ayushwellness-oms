@@ -12,7 +12,10 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
+import { toast } from "sonner"
+
 import { Button } from "@/components/ui/button"
+import { useDemoMode } from "@/lib/demo-context"
 import { SHIPROCKET_READY_TO_SHIP_URL } from "@/lib/shiprocket"
 import { useProcessExistingShipments } from "@/services/orders"
 import type { ProcessExistingShipmentsResponse } from "@/types/shipment"
@@ -56,6 +59,7 @@ interface BulkShipDialogProps {
  */
 export function BulkShipDialog({ open, onOpenChange, rows, onDone }: BulkShipDialogProps) {
   const processShipment = useProcessExistingShipments()
+  const { isActive: isDemoActive } = useDemoMode()
   const orderIds = React.useMemo(() => rows.map((r) => r.id), [rows])
   const rowsByOrderId = React.useMemo(() => new Map(rows.map((r) => [r.id, r])), [rows])
   const [data, setData] = React.useState<ProcessExistingShipmentsResponse | null>(null)
@@ -89,6 +93,10 @@ export function BulkShipDialog({ open, onOpenChange, rows, onDone }: BulkShipDia
   const isLoading = processShipment.isPending
 
   function openReadyToShip() {
+    if (isDemoActive) {
+      toast.info("Demo mode: this would open Shiprocket's Ready to Ship page. No real page is opened.")
+      return
+    }
     window.open(SHIPROCKET_READY_TO_SHIP_URL, "_blank", "noopener,noreferrer")
   }
 
