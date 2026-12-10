@@ -20,6 +20,7 @@ import type {
   ShipmentStockList,
   SkuRule,
   StockSummary,
+  VerifiedTablePlan,
 } from "@/types/ims-shipment-stock"
 
 const BASE = "/ims/shipment-stock"
@@ -248,6 +249,20 @@ export const useApproveSkuRule = () =>
   useStockMutation(
     (body: { sku: string; components: { ims_item_id: string; units_per_sale: number; count_unit: string }[] }) =>
       send<{ sku: string }>("put", "/sku-rules", body)
+  )
+
+export const useVerifiedTable = () =>
+  useQuery({
+    queryKey: ["ims", "shipment-stock", "verified-table"],
+    queryFn: () => get<VerifiedTablePlan>("/sku-rules/verified-table"),
+    retry: false,
+  })
+
+export const useApplyVerifiedTable = () =>
+  useStockMutation(() =>
+    send<{ approved: string[]; failed: { sku: string; reason: string }[] }>("post", "/sku-rules/verified-table", {
+      confirmed: true,
+    })
   )
 
 export const useRevokeSkuRule = () =>

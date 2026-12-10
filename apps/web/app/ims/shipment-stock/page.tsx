@@ -35,6 +35,8 @@ import {
   useHandleManually,
   useRetryShipment,
   useRevokeSkuRule,
+  useApplyVerifiedTable,
+  useVerifiedTable,
   useShipmentLookup,
   useShipmentStockDetail,
   useShipmentStockList,
@@ -755,6 +757,7 @@ function SkuRulesTab() {
 
   return (
     <div className="space-y-3">
+      <VerifiedTableBox />
       <div className="flex flex-wrap items-center gap-3">
         <Input className="w-56" placeholder="Search SKU" value={q} onChange={(e) => setQ(e.target.value)} />
         <Label className="flex items-center gap-2 text-sm font-normal">
@@ -832,14 +835,16 @@ function SkuRulesTab() {
 }
 
 const HISTORY_VIEWS = [
+  { label: "Today's shipments", value: "today" },
+  { label: "Today's OFD", value: "ofd" },
+  { label: "Today's RTO Delivered", value: "rto_delivered" },
   { label: "All inventory movements", value: "movements" },
-  { label: "Today's OFD shipments", value: "ofd" },
-  { label: "Today's RTO Delivered shipments", value: "rto_delivered" },
 ]
 
-/** Inventory History: the stock that actually moved, or today's courier shipments. */
+/** Inventory History: today's courier shipments (with expected and actual stock),
+ * or every stock movement actually recorded. */
 function HistoryViews() {
-  const [view, setView] = React.useState("movements")
+  const [view, setView] = React.useState("today")
   return (
     <div className="space-y-4">
       <div role="radiogroup" aria-label="History view" className="flex flex-wrap gap-2">
@@ -859,9 +864,74 @@ function HistoryViews() {
       {view === "movements" ? (
         <InventoryHistory />
       ) : (
-        <CourierDayShipments key={view} status={view as "ofd" | "rto_delivered"} />
+        <CourierDayShipments
+          key={view}
+          status={view === "today" ? undefined : (view as "ofd" | "rto_delivered")}
+        />
       )}
     </div>
+  )
+}
+
+/** The business-verified SKU table, applied to the stock rules in one step. */
+function VerifiedTableBox() {
+  const { hasPermission } = useAuth()
+  const plan = useVerifiedTable()
+  const apply = useApplyVerifiedTable()
+  const [asking, setAsking] = React.useState(false)
+  const p = plan.data
+  if (!p) return null
+  const ready = p.counts.ready ?? 0
+  const held = p.items.filter((e) => e.state === "held" || e.state === "different_rule")
+  const reasons = Array.from(new Set(held.map((e) => e.reason ?? "")))
+  return (
+    <section aria-label="Verified SKU table" className="bg-card space-y-2 rounded-lg border p-3 text-sm">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 className="font-semibold">Verified SKU table</h3>
+          <p className="text-muted-foreground text-xs">
+            Conversions from the OMS order SKUs and products, approved by the business on 2 Dec 2026:{" "}
+            {fmt(p.counts.approved ?? 0)} in use, {fmt(ready)} ready to approve, {fmt(held.length)} held.
+          </p>
+        </div>
+        {hasPermission("ims.manage") && ready > 0 && (
+          <Button size="sm" onClick={() => setAsking(true)} disabled={apply.isPending}>
+            Approve {fmt(ready)} conversions
+          </Button>
+        )}
+      </div>
+      {held.length > 0 && (
+        <ul className="text-muted-foreground list-disc pl-5 text-xs">
+          {reasons.map((r) => (
+            <li key={r}>
+              {held.filter((e) => (e.reason ?? "") === r).map((e) => e.sku).join(", ")}: {r}
+            </li>
+          ))}
+        </ul>
+      )}
+      <ConfirmDialog
+        open={asking}
+        onOpenChange={setAsking}
+        title="Approve the verified SKU table"
+        confirmLabel="Approve"
+        pending={apply.isPending}
+        description={
+          <p>
+            {fmt(ready)} SKUs will get the conversion from the verified table (for example AW-SG-GM-60 = 2 Jar of
+            AW-SG-GM-30). Held SKUs and existing rules do not change. No stock moves now.
+          </p>
+        }
+        onConfirm={() =>
+          apply.mutate(undefined, {
+            onSuccess: (r) => {
+              setAsking(false)
+              toast.success(`${r.approved.length} conversions approved${r.failed.length ? `, ${r.failed.length} refused` : ""}.`)
+            },
+            onError: () => setAsking(false),
+          })
+        }
+      />
+    </section>
   )
 }
 

@@ -126,7 +126,11 @@ export function InventoryHistory() {
         onRetry={() => void query.refetch()}
         isEmpty={(d) => d.items.length === 0}
         emptyTitle={filtered ? "No movements match these filters" : "No inventory movements recorded yet."}
-        emptyDescription={filtered ? "Try adjusting your search or filters." : undefined}
+        emptyDescription={
+          filtered
+            ? "Try adjusting your search or filters."
+            : "Stock moves here only when Warehouse 402 automation deducts a picked-up parcel or a returned parcel is received. Today's courier shipments and their expected units are under \"Today's shipments\"."
+        }
       >
         {(d) => (
           <div className={refreshing ? "pointer-events-none opacity-50 transition-opacity" : undefined}>

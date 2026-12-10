@@ -649,3 +649,26 @@ AWBs, none with both statuses; 0 deductions and 0 RTO additions (automation off)
 multi-parcel orders; 3 courier deliveries (2 OFD, 1 RTO Delivered) for AWBs the OMS
 does not have. The unmatched lookup reads the webhook log by receipt time and is
 faster once migration `a9d3f5b7c1e2` (index on `received_at`) is applied.
+
+## 16. Expected units and the verified SKU table (10 December 2026)
+
+* **Inventory History opens on "Today's shipments"** (OFD and RTO Delivered together),
+  with views for OFD only, RTO Delivered only and All inventory movements. "All
+  inventory movements" is empty on production because automation is off: no stock
+  has been moved there yet, and the page now says so.
+* **Expected units** per shipment come automatically from the order's SKUs and the
+  business-verified SKU table (`ims_shopify_delivered.PRODUCTS`, approved 2 Dec 2026,
+  the same table as the Delivered & RTO report). They are shown, never applied.
+  Hosted, today: 127 of 131 shipments have expected units (Paan 69 and Gutka 57
+  Outers, plus a few Bottles and Jars on OFD; 4 + 2 Outers on RTO Delivered). The
+  other 4 have an order line without a SKU.
+* **Stock rules from the same table** (Courier Stock Automation > More > SKU conversions >
+  Verified SKU table): one manager confirmation approves every ready SKU through the
+  normal approval (audit, one counting unit per product). Each SKU converts to units
+  of its product's 1-unit pack record (AW-SG-GM-60 = 2 Jar of AW-SG-GM-30). Hosted
+  plan: 34 ready (Nutraceutical and Ayurvedic), 9 held (Herbal Masala), 1 left
+  alone (ARJ-PLS-30 already has a different approved rule). Not applied: the button
+  writes production rules, so a manager presses it after deployment.
+* **Held: Herbal Masala.** Its stock is on the 180-pack records (Paan 1,320, Gutka 540),
+  but the table counts a 180 pack as 3 Outers. Before Herbal Masala can be converted,
+  the owner must say whether those figures are Outers or 180-packs.

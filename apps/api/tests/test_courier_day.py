@@ -270,3 +270,80 @@ async def test_endpoint_filters_pages_and_stays_protected(
         "additions",
         "unmatched_awbs",
     }
+
+
+# ------------------------------------------------- verified SKU table
+
+
+async def test_expected_units_come_from_the_verified_sku_table(world: World):
+    order_id, _ = await world.order(("AW-SG-GM-60", 2), ("AW-HM-PN-180", 1), ("UNKNOWN-SKU", 1))
+    shipment_id, _ = await world.shipment(order_id)
+    await _scan(world, shipment_id, "OUT FOR DELIVERY", at(9))
+
+    [row] = (await _rows(world))["items"]
+
+    assert sorted((e["product"], e["unit"], e["units"]) for e in row["expected"]) == [
+        ("Paan Flavour", "Outer", 3),
+        ("Sleep Gummies (30)", "Jar", 4),
+    ]
+    assert "not_in_sku_table" in row["issues"]
+    assert row["deducted"] == [] and row["stock_status"] == "no_movement"  # expected is not moved
+
+
+async def test_the_verified_table_plan_holds_herbal_masala_and_missing_records(world: World):
+    await world.item("AW-SG-GM-30", stock=10)
+    await world.item("AW-HM-PN-180", stock=100)
+
+    plan = await ShipmentStockService(world.db, await world.user()).verified_table_plan()
+    by_sku = {e["sku"]: e for e in plan["items"]}
+
+    assert by_sku["AW-SG-GM-60"]["state"] == "ready"
+    assert (by_sku["AW-SG-GM-60"]["units_per_sale"], by_sku["AW-SG-GM-60"]["unit"]) == (2, "Jar")
+    assert by_sku["AW-SG-GM-60"]["stock_sku"] == "AW-SG-GM-30"
+    assert by_sku["AW-HM-PN-60"]["state"] == "held"
+    assert "Outers" in by_sku["AW-HM-PN-60"]["reason"]
+    assert by_sku["AW-LC-TB-30"]["state"] == "held"  # no IMS stock record
+    assert "No active IMS stock record" in by_sku["AW-LC-TB-30"]["reason"]
+
+
+async def test_applying_the_table_approves_only_ready_skus_and_keeps_existing_rules(world: World):
+    sg = await world.item("AW-SG-GM-30", stock=10)
+    await world.item("AW-BF-CP-30", stock=10)
+    await world.approve("AW-BF-CP-30", ("AW-BF-CP-30", 2))  # a different, existing rule
+    service = ShipmentStockService(world.db, await world.user())
+
+    result = await service.apply_verified_table()
+
+    assert sorted(result["approved"]) == sorted(
+        ["AW-SG-GM-30", "AW-SG-GM-60", "AW-SG-GM-90", "AW-BF-CP-60", "AW-BF-CP-90"]
+    )
+    rules = {r["sku"]: r for r in await service.list_sku_rules() if r["approved"]}
+    assert [
+        (c["ims_item_id"], c["units_per_sale"], c["count_unit"])
+        for c in rules["AW-SG-GM-90"]["components"]
+    ] == [(str(sg), 3, "Jar")]
+    assert rules["AW-BF-CP-30"]["components"][0]["units_per_sale"] == 2  # untouched
+    by_sku = {e["sku"]: e["state"] for e in result["plan"]["items"]}
+    assert by_sku["AW-SG-GM-60"] == "approved" and by_sku["AW-BF-CP-30"] == "different_rule"
+    assert by_sku["AW-HM-PN-60"] == "held"
+    assert await world.balance("SKU-A") == 100  # no stock moved
+    # Applying again changes nothing.
+    assert (await service.apply_verified_table())["approved"] == []
+
+
+async def test_verified_table_endpoints_need_permission_and_confirmation(
+    world: World, make_authenticated_client, db_session
+):
+    reader = await make_authenticated_client(
+        db_session, permission_codes=["ims.read"], email="vr@x.com"
+    )
+    manager = await make_authenticated_client(
+        db_session, permission_codes=["ims.read", "ims.manage"], email="vm@x.com"
+    )
+    assert (await reader.get(f"{URL}/sku-rules/verified-table")).status_code == 200
+    assert (
+        await reader.post(f"{URL}/sku-rules/verified-table", json={"confirmed": True})
+    ).status_code == 403
+    assert (await manager.post(f"{URL}/sku-rules/verified-table", json={})).status_code == 422
+    r = await manager.post(f"{URL}/sku-rules/verified-table", json={"confirmed": True})
+    assert r.status_code == 200 and r.json()["data"]["approved"] == []  # no stock records: all held

@@ -1953,6 +1953,113 @@ class ShipmentStockService:
             await self.session.rollback()
             raise
 
+    async def verified_table_plan(self) -> dict[str, Any]:
+        """What applying the business-verified SKU table (`ims_shopify_delivered.
+        PRODUCTS`, approved 2 Dec 2026) to the stock rules would do. Read-only.
+
+        Each SKU converts to units of its product's 1-unit pack record (where the
+        IMS counts that product). A product is HELD when that record is missing or
+        ambiguous, or when its stock unit is not confirmed (Herbal Masala: stock is
+        held on the 180-pack records, so it is unclear whether those figures are
+        Outers or 180-packs). Existing approved rules are never changed."""
+        from app.services.ims_shopify_delivered import PRODUCTS
+
+        items = (
+            (
+                await self.session.execute(
+                    select(ImsItem).where(
+                        ImsItem.kind == KIND_FINISHED, ImsItem.is_active.is_(True)
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        by_sku: dict[str, list[ImsItem]] = defaultdict(list)
+        for item in items:
+            if item.sku:
+                by_sku[item.sku.strip()].append(item)
+        rules: dict[str, list[ImsSkuUnitRule]] = defaultdict(list)
+        for rule in (
+            await self.session.execute(
+                select(ImsSkuUnitRule).where(ImsSkuUnitRule.revoked_at.is_(None))
+            )
+        ).scalars():
+            rules[rule.sku].append(rule)
+        entries = []
+        for product in PRODUCTS:
+            base = product.skus[0][0]
+            records = by_sku.get(base, [])
+            held = None
+            if product.category == ims_catalog.HERBAL_MASALA:
+                held = (
+                    "Stock unit not confirmed: Herbal Masala stock is held on the 180-pack "
+                    "records, so it is unclear whether it was counted in Outers or packs."
+                )
+            elif not records:
+                held = f"No active IMS stock record for {base}."
+            elif len(records) > 1:
+                held = f"{base} is on {len(records)} IMS stock records; merge them first."
+            for sku, units in product.skus:
+                existing = rules.get(sku, [])
+                state, reason = "ready", None
+                if held:
+                    state, reason = "held", held
+                elif existing:
+                    same = (
+                        len(existing) == 1
+                        and existing[0].ims_item_id == records[0].id
+                        and existing[0].units_per_sale == units
+                        and existing[0].count_unit.casefold() == product.unit.casefold()
+                    )
+                    state = "approved" if same else "different_rule"
+                    reason = None if same else "An approved rule already differs; left as it is."
+                entries.append(
+                    {
+                        "sku": sku,
+                        "product": product.name,
+                        "category": product.category,
+                        "unit": product.unit,
+                        "units_per_sale": units,
+                        "stock_sku": base,
+                        "stock_item_id": str(records[0].id) if records and not held else None,
+                        "state": state,
+                        "reason": reason,
+                    }
+                )
+        counts = defaultdict(int)
+        for e in entries:
+            counts[e["state"]] += 1
+        return {"items": entries, "counts": dict(counts)}
+
+    async def apply_verified_table(self) -> dict[str, Any]:
+        """Approve every "ready" SKU of `verified_table_plan`, through the normal
+        approval (same validation, audit and one-unit-per-product rule). Held,
+        already approved and differing SKUs are not touched."""
+        if self.actor is None:
+            raise ValidationError("A signed-in user must approve conversions.")
+        plan = await self.verified_table_plan()
+        approved, failed = [], []
+        for entry in plan["items"]:
+            if entry["state"] != "ready":
+                continue
+            try:
+                await self.approve_sku_rule(
+                    entry["sku"],
+                    [
+                        {
+                            "ims_item_id": uuid.UUID(entry["stock_item_id"]),
+                            "units_per_sale": entry["units_per_sale"],
+                            "count_unit": entry["unit"],
+                        }
+                    ],
+                    "From the verified SKU table approved on 2 Dec 2026.",
+                )
+                approved.append(entry["sku"])
+            except (ConflictError, ValidationError) as exc:
+                failed.append({"sku": entry["sku"], "reason": str(exc)})
+        return {"approved": approved, "failed": failed, "plan": await self.verified_table_plan()}
+
     async def _revoke(self, sku: str) -> list[dict[str, Any]]:
         rows = (
             (

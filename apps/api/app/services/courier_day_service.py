@@ -57,11 +57,18 @@ from app.services.ims_shipment_stock_service import (
     looks_like_test_data,
     relevant_event_filter,
 )
+from app.services.ims_shopify_delivered import PRODUCTS
 
 OFD = ShipmentStatus.OUT_FOR_DELIVERY
 RTO_DELIVERED = ShipmentStatus.RTO_DELIVERED
 STATUS_FILTERS = {"ofd": {OFD}, "rto_delivered": {RTO_DELIVERED}, None: {OFD, RTO_DELIVERED}}
 UNMATCHED_LIMIT = 500
+# The business-verified SKU table (approved 2 Dec 2026, also used by the Delivered
+# & RTO reports): SKU -> (product, counting unit, units in one pack). Used here only
+# to show the EXPECTED units of a parcel; it never moves stock by itself.
+SKU_TABLE: dict[str, tuple[str, str, int]] = {
+    sku: (p.name, p.unit, units) for p in PRODUCTS for sku, units in p.skus
+}
 
 
 def _event_status(event: ShipmentEvent) -> ShipmentStatus | None:
@@ -402,6 +409,17 @@ async def _rows(session: AsyncSession, day: date, ids: list[uuid.UUID]) -> list[
             issues.append("sku_not_mapped")
         if parcels.get(shipment.order_id, 0) > 1:
             issues.append("multi_parcel_order")
+        expected: dict[tuple[str, str], int] = defaultdict(int)
+        for i in order_lines:
+            known = SKU_TABLE.get((i.sku or "").strip())
+            if known is None:
+                continue
+            quantity = in_parcel[sid].get(i.id, i.quantity)
+            expected[(known[0], known[1])] += quantity * known[2]
+        if any(
+            (i.sku or "").strip() and (i.sku or "").strip() not in SKU_TABLE for i in order_lines
+        ):
+            issues.append("not_in_sku_table")
         event_at = scan.get("event_at")
         out.append(
             {
@@ -422,6 +440,10 @@ async def _rows(session: AsyncSession, day: date, ids: list[uuid.UUID]) -> list[
                         "sku_mapped": (i.sku or "").strip() in mapped_skus,
                     }
                     for i in order_lines
+                ],
+                "expected": [
+                    {"product": product, "unit": unit, "units": units}
+                    for (product, unit), units in expected.items()
                 ],
                 "deducted": deducted,
                 "added": added,

@@ -11,7 +11,7 @@ import { QueryStates } from "@/components/shared/query-states"
 import { Badge } from "@/components/ui/badge"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { formatDateTime } from "@/lib/format"
-import { useCourierDay } from "@/services/ims-shipment-stock"
+import { useActivation, useCourierDay } from "@/services/ims-shipment-stock"
 import type { CourierDayMovement, CourierDayRow } from "@/types/ims-shipment-stock"
 
 const STATUS_TEXT: Record<string, string> = {
@@ -30,7 +30,8 @@ const STOCK_TEXT: Record<CourierDayRow["stock_status"], string> = {
 }
 
 const ISSUE_TEXT: Record<CourierDayRow["issues"][number], string> = {
-  sku_not_mapped: "SKU not mapped",
+  sku_not_mapped: "No stock rule",
+  not_in_sku_table: "Not in SKU table",
   empty_sku: "Line without SKU",
   no_order_lines: "No order lines",
   multi_parcel_order: "Multi-parcel order",
@@ -107,6 +108,22 @@ const COLUMNS: DataTableColumn<CourierDayRow>[] = [
         </ul>
       ),
   },
+  {
+    id: "expected",
+    header: "Expected units",
+    cell: (r) =>
+      r.expected.length === 0 ? (
+        <span className="text-muted-foreground">—</span>
+      ) : (
+        <ul className="space-y-0.5 text-sm">
+          {r.expected.map((e, i) => (
+            <li key={i}>
+              {fmt(e.units)} <span className="text-muted-foreground text-xs">{e.unit}</span> {e.product}
+            </li>
+          ))}
+        </ul>
+      ),
+  },
   { id: "deducted", header: "Stock deducted", cell: (r) => <Moves items={r.deducted} sign="−" /> },
   { id: "added", header: "RTO added", cell: (r) => <Moves items={r.added} sign="+" /> },
   {
@@ -138,14 +155,15 @@ const COLUMNS: DataTableColumn<CourierDayRow>[] = [
 /** Today's shipments (IST) with an Out for Delivery or RTO Delivered scan, one
  * row per AWB. The courier status is shown as it is; the stock columns are the
  * movements actually recorded for that shipment. */
-export function CourierDayShipments({ status }: { status: "ofd" | "rto_delivered" }) {
+export function CourierDayShipments({ status }: { status?: "ofd" | "rto_delivered" }) {
+  const automationOn = useActivation().data?.controls?.warehouse_402_stock
   const [search, setSearch] = React.useState("")
   const [page, setPage] = React.useState(1)
   const [pageSize, setPageSize] = React.useState(25)
   const q = useDebounced(search.trim(), 400)
   const query = useCourierDay({ status, q, page, page_size: pageSize })
   const refreshing = query.isFetching && !query.isLoading
-  const label = status === "ofd" ? "Out for Delivery" : "RTO Delivered"
+  const label = status === "ofd" ? "Out for Delivery" : status === "rto_delivered" ? "RTO Delivered" : "OFD / RTO Delivered"
 
   return (
     <div className="flex flex-col gap-4">
@@ -177,7 +195,10 @@ export function CourierDayShipments({ status }: { status: "ofd" | "rto_delivered
             <div>
               <p className="text-muted-foreground mb-2 text-xs">
                 {fmt(d.total_items)} {label} {d.total_items === 1 ? "shipment" : "shipments"} on {d.day} (IST, courier
-                time). A courier status alone does not move stock.
+                time). <strong>Expected units</strong> come from each order&apos;s SKUs and the verified SKU table.{" "}
+                <strong>Stock deducted</strong> and <strong>RTO added</strong> show only what was actually recorded in
+                Warehouse 402
+                {automationOn === false ? " — automation is OFF, so nothing is recorded automatically yet." : "."}
               </p>
               <DataTable columns={COLUMNS} data={d.items} rowKey={(r) => r.shipment_id} />
               <PaginationBar
