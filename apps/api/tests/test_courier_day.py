@@ -1,0 +1,272 @@
+"""Today's courier shipments: every AWB with an Out for Delivery or RTO Delivered
+scan on one IST day, one row per AWB, beside the stock that really moved."""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime, timedelta
+
+import pytest
+from app.models.enums import IntegrationType, WebhookEventStatus
+from app.models.integration import Integration, WebhookEvent
+from app.models.shipment import ShipmentEvent
+from app.services import courier_day_service as svc
+from app.services.courier_recovery_service import UNMATCHED
+from app.services.ims_shipment_stock_service import ShipmentStockService
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from tests.ims_shipment_stock_helpers import World, activate
+
+pytestmark = pytest.mark.asyncio
+
+URL = "/api/v1/ims/shipment-stock"
+DAY = date(2026, 12, 10)
+# 00:00 IST on DAY is 18:30 UTC the day before.
+DAY_START_UTC = datetime(2026, 12, 9, 18, 30, tzinfo=UTC)
+
+
+def at(hours: float) -> datetime:
+    """`hours` after 00:00 IST on DAY, as a UTC instant."""
+    return DAY_START_UTC + timedelta(hours=hours)
+
+
+@pytest.fixture
+async def world(db_session: AsyncSession) -> World:
+    w = await World(db_session).setup()
+    await w.item("SKU-A", stock=100)
+    return w
+
+
+async def _scan(
+    w: World, shipment_id, status: str, when: datetime, source="shiprocket_webhook", raw=None
+) -> None:
+    w.db.add(
+        ShipmentEvent(
+            shipment_id=shipment_id,
+            status=status,
+            source=source,
+            event_timestamp=when,
+            raw_payload=raw,
+        )
+    )
+    await w.db.commit()
+
+
+async def _rows(w: World, **kw) -> dict:
+    return await svc.day_shipments(w.db, DAY, page_size=kw.pop("page_size", 50), **kw)
+
+
+async def test_the_ist_day_includes_both_edges_and_nothing_outside(world: World):
+    inside_first, _ = await world.parcel(confirm=False)
+    inside_last, _ = await world.parcel(confirm=False)
+    before, _ = await world.parcel(confirm=False)
+    after, _ = await world.parcel(confirm=False)
+    await _scan(world, inside_first, "OUT FOR DELIVERY", at(0))  # 00:00:00 IST
+    await _scan(world, inside_last, "OUT FOR DELIVERY", at(24) - timedelta(seconds=1))  # 23:59:59
+    await _scan(world, before, "OUT FOR DELIVERY", at(0) - timedelta(seconds=1))  # previous day
+    await _scan(world, after, "OUT FOR DELIVERY", at(24))  # next day
+
+    data = await _rows(world)
+
+    assert {r["shipment_id"] for r in data["items"]} == {str(inside_first), str(inside_last)}
+    assert data["total_items"] == 2
+
+
+async def test_one_row_per_awb_with_the_latest_status_and_both_times(world: World):
+    shipment_id, awb = await world.parcel(confirm=False)
+    for hours in (9, 9, 10):  # repeated OFD scans
+        await _scan(world, shipment_id, "OUT FOR DELIVERY", at(hours))
+    await _scan(world, shipment_id, "IN TRANSIT", at(11))  # not a relevant status
+    await _scan(world, shipment_id, "RTO DELIVERED", at(15))
+
+    [row] = (await _rows(world))["items"]
+
+    assert row["awb"] == awb
+    assert row["latest_status"] == "rto_delivered"
+    assert row["ofd_at"] == at(10).isoformat()
+    assert row["rto_delivered_at"] == at(15).isoformat()
+    assert row["event_at"] == at(15).isoformat()
+    assert row["courier"] == "Shiprocket"
+    # The status filters see it under both views, still once each.
+    assert (await _rows(world, status="ofd"))["total_items"] == 1
+    assert (await _rows(world, status="rto_delivered"))["total_items"] == 1
+
+
+async def test_separate_awbs_of_one_order_stay_separate_rows(world: World):
+    order_id, _ = await world.order(("SKU-A", 4))
+    first, awb1 = await world.shipment(order_id)
+    second, awb2 = await world.shipment(order_id)
+    await _scan(world, first, "OUT FOR DELIVERY", at(9))
+    await _scan(world, second, "OUT FOR DELIVERY", at(10))
+
+    rows = (await _rows(world))["items"]
+
+    assert sorted(r["awb"] for r in rows) == sorted([awb1, awb2])
+    assert all("multi_parcel_order" in r["issues"] and r["parcels_for_order"] == 2 for r in rows)
+
+
+async def test_a_shipment_without_movements_or_mapping_is_shown_and_labelled(world: World):
+    order_id, _ = await world.order(("NO-RULE-SKU", 2), ("", 1))
+    shipment_id, _ = await world.shipment(order_id)
+    await _scan(world, shipment_id, "RTO DELIVERED", at(12))
+
+    [row] = (await _rows(world))["items"]
+
+    assert row["stock_status"] == "no_movement"
+    assert row["deducted"] == [] and row["added"] == []
+    assert row["unmapped_skus"] == ["NO-RULE-SKU"]
+    assert {"sku_not_mapped", "empty_sku"} <= set(row["issues"])
+    assert [(line["sku"], line["ordered_quantity"]) for line in row["lines"]] == [
+        ("NO-RULE-SKU", 2),
+        (None, 1),
+    ]
+
+
+async def test_stock_columns_come_only_from_real_movements(world: World, monkeypatch):
+    activate(monkeypatch)
+    await world.approve("SKU-A", ("SKU-A", 3))
+    deducted_id, awb = await world.parcel("SKU-A", 2)  # 6 units once deducted
+    await world.travel(awb, "PICKED UP", "OUT FOR DELIVERY")  # really deducts (test clock)
+    # The same parcel's scans on DAY: an OFD scan alone never deducts again, and an
+    # RTO Delivered scan is not an addition until the receipt is confirmed.
+    await _scan(world, deducted_id, "OUT FOR DELIVERY", at(9))
+    await _scan(world, deducted_id, "RTO DELIVERED", at(14))
+    await world.webhook(awb, "RTO DELIVERED", 90)  # the stock rules see the return
+
+    [row] = (await _rows(world))["items"]
+    assert row["stock_status"] == "rto_awaiting_receipt"
+    assert [(d["sku"], d["quantity"]) for d in row["deducted"]] == [("SKU-A", 6)]
+    assert row["added"] == []
+
+    [move] = await world.movements(deducted_id)
+    await ShipmentStockService(world.db, await world.user()).confirm_return(
+        deducted_id, [{"movement_id": move.id, "sellable_quantity": 5, "damaged_quantity": 1}], None
+    )
+    [row] = (await _rows(world))["items"]
+    assert row["stock_status"] == "rto_added"
+    assert [(a["sku"], a["quantity"]) for a in row["added"]] == [("SKU-A", 5)]
+    assert await world.balance("SKU-A") == 100 - 6 + 5  # reading changed nothing
+
+
+async def test_nimbuspost_scans_count_by_status_code(world: World):
+    shipment_id, _ = await world.parcel(confirm=False)
+    await _scan(
+        world,
+        shipment_id,
+        "Out for delivery",
+        at(8),
+        source="nimbuspost_webhook",
+        raw={"status_code": "OFD"},
+    )
+    other, _ = await world.parcel(confirm=False)
+    await _scan(
+        world,
+        other,
+        "Rto out for delivery",
+        at(8),
+        source="nimbuspost_webhook",
+        raw={"status_code": "RT-OFD"},
+    )  # a return leg, not customer OFD
+
+    [row] = (await _rows(world))["items"]
+
+    assert row["shipment_id"] == str(shipment_id) and row["courier"] == "NimbusPost"
+
+
+async def test_unmatched_awbs_are_listed_not_dropped(world: World):
+    sr = Integration(
+        name="Shiprocket", code="shiprocket", type=IntegrationType.COURIER, enabled=True
+    )
+    world.db.add(sr)
+    await world.db.flush()
+    ist = timedelta(hours=5, minutes=30)
+
+    def delivery(n, status, when_ist: datetime, message=f"{UNMATCHED}LOST"):
+        return WebhookEvent(
+            integration_id=sr.id,
+            event_type="tracking",
+            external_event_id=f"e{n}",
+            external_resource_id="LOSTAWB",
+            received_at=when_ist - ist + timedelta(minutes=2),
+            status=WebhookEventStatus.IGNORED,
+            error_message=message,
+            payload={
+                "awb": "LOSTAWB",
+                "current_status": status,
+                "current_timestamp": when_ist.strftime("%Y-%m-%d %H:%M:%S"),
+                "customer_name": "never read",
+            },
+        )
+
+    day_ist = datetime(2026, 12, 10, tzinfo=UTC)  # wall clock digits of IST
+    world.db.add_all(
+        [
+            delivery(1, "OUT FOR DELIVERY", day_ist + timedelta(hours=9)),
+            delivery(2, "OUT FOR DELIVERY", day_ist + timedelta(hours=10)),  # same AWB again
+            delivery(3, "IN TRANSIT", day_ist + timedelta(hours=11)),  # not relevant
+            delivery(4, "OUT FOR DELIVERY", day_ist - timedelta(hours=1)),  # previous IST day
+        ]
+    )
+    await world.db.commit()
+
+    [entry] = await svc.unmatched_deliveries(world.db, DAY)
+
+    assert entry["awb"] == "LOSTAWB" and entry["latest_status"] == "out_for_delivery"
+    assert entry["deliveries"] == 2 and entry["courier"] == "Shiprocket"
+    assert "customer_name" not in entry
+    assert (await svc.day_summary(world.db, DAY))["unmatched_awbs"] == 1
+
+
+async def test_summary_counts_shipments_and_actual_ledger_rows(world: World):
+    for status in ("OUT FOR DELIVERY", "OUT FOR DELIVERY", "RTO DELIVERED"):
+        sid, _ = await world.parcel(confirm=False)
+        await _scan(world, sid, status, at(10))
+        await _scan(world, sid, status, at(11))  # duplicates do not double-count
+
+    summary = await svc.day_summary(world.db, DAY)
+
+    assert (summary["ofd_shipments"], summary["rto_delivered_shipments"]) == (2, 1)
+    assert summary["deductions"] == {"entries": 0, "units": 0}  # no stock moved
+    assert summary["additions"] == {"entries": 0, "units": 0}
+
+
+async def test_endpoint_filters_pages_and_stays_protected(
+    world: World, client, make_authenticated_client, db_session
+):
+    for hours in range(5):
+        sid, _ = await world.parcel(confirm=False)
+        await _scan(world, sid, "OUT FOR DELIVERY", at(hours + 1))
+    rto, rto_awb = await world.parcel(confirm=False)
+    await _scan(world, rto, "RTO DELIVERED", at(20))
+
+    assert (await client.get(f"{URL}/courier-day")).status_code == 401
+    outsider = await make_authenticated_client(
+        db_session, permission_codes=["orders.read"], email="o@x.com"
+    )
+    assert (await outsider.get(f"{URL}/courier-day")).status_code == 403
+    reader = await make_authenticated_client(
+        db_session, permission_codes=["ims.read"], email="r@x.com"
+    )
+
+    async def get(**params):
+        r = await reader.get(f"{URL}/courier-day", params={"day": DAY.isoformat(), **params})
+        assert r.status_code == 200, r.text
+        return r.json()["data"]
+
+    assert (await get())["total_items"] == 6
+    assert (await get(status="ofd"))["total_items"] == 5
+    assert (await get(status="rto_delivered"))["items"][0]["awb"] == rto_awb
+    assert (await get(q=rto_awb))["total_items"] == 1
+    first, second = await get(page_size=4), await get(page_size=4, page=2)
+    assert (len(first["items"]), len(second["items"])) == (4, 2)
+    assert not {r["shipment_id"] for r in first["items"]} & {
+        r["shipment_id"] for r in second["items"]
+    }
+    assert (await reader.get(f"{URL}/courier-day", params={"status": "x"})).status_code == 422
+    summary = (await reader.get(f"{URL}/summary")).json()["data"]
+    assert set(summary["today"]) >= {
+        "ofd_shipments",
+        "rto_delivered_shipments",
+        "deductions",
+        "additions",
+        "unmatched_awbs",
+    }

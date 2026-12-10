@@ -5,6 +5,7 @@ import type { ApiResponse } from "@/types/api"
 import type {
   CourierActivity,
   CourierAlerts,
+  CourierDay,
   CourierSetup,
   LinkCandidates,
   ReplayResult,
@@ -18,6 +19,7 @@ import type {
   ShipmentStockDetail,
   ShipmentStockList,
   SkuRule,
+  StockSummary,
 } from "@/types/ims-shipment-stock"
 
 const BASE = "/ims/shipment-stock"
@@ -61,16 +63,55 @@ export function useShipmentStockList(params: { view: string; q: string; page: nu
   })
 }
 
-export const useMovementHistory = (params: { q: string; page: number }) =>
+export interface MovementHistoryParams {
+  q: string
+  kind?: "deduction" | "restoration"
+  date_from?: string
+  date_to?: string
+  page: number
+  page_size?: number
+}
+
+export const useMovementHistory = (params: MovementHistoryParams) =>
   useQuery({
     queryKey: ["ims", "shipment-stock", "history", params],
     queryFn: () =>
       get<ShipmentMovementHistory>("/history", {
         page: params.page,
-        page_size: 50,
+        page_size: params.page_size ?? 25,
         ...(params.q ? { q: params.q } : {}),
+        ...(params.kind ? { kind: params.kind } : {}),
+        ...(params.date_from ? { date_from: params.date_from } : {}),
+        ...(params.date_to ? { date_to: params.date_to } : {}),
       }),
     placeholderData: (p) => p,
+    retry: false,
+  })
+
+export const useCourierDay = (params: { status?: "ofd" | "rto_delivered"; q: string; page: number; page_size: number }) =>
+  useQuery({
+    queryKey: ["ims", "shipment-stock", "courier-day", params],
+    queryFn: () =>
+      get<CourierDay>(
+        "/courier-day",
+        {
+          page: params.page,
+          page_size: params.page_size,
+          ...(params.status ? { status: params.status } : {}),
+          ...(params.q ? { q: params.q } : {}),
+        },
+        REPORT_TIMEOUT_MS
+      ),
+    placeholderData: (p) => p,
+    refetchInterval: 120_000,
+    retry: false,
+  })
+
+export const useStockSummary = () =>
+  useQuery({
+    queryKey: ["ims", "shipment-stock", "summary"],
+    queryFn: () => get<StockSummary>("/summary", undefined, REPORT_TIMEOUT_MS),
+    refetchInterval: 60_000,
     retry: false,
   })
 

@@ -11,11 +11,13 @@ off, contents and conversions can be prepared and no stock is deducted.
 from __future__ import annotations
 
 import uuid
+from datetime import date
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import ValidationError
+from app.core.timezone import ist_today
 from app.db.session import get_db
 from app.dependencies.auth import require_permission
 from app.models.auth import User
@@ -23,6 +25,7 @@ from app.schemas import ims_shipment_stock as s
 from app.schemas.response import ApiResponse
 from app.services import (
     courier_activity_service,
+    courier_day_service,
     courier_link_service,
     courier_monitoring_service,
 )
@@ -171,19 +174,62 @@ async def courier_setup(
     return ApiResponse(data=await courier_monitoring_service.setup_status(session))
 
 
+@router.get("/summary", response_model=ApiResponse[dict])
+async def summary(
+    session: AsyncSession = Depends(get_db),
+    user: User = Depends(require_permission(READ)),
+) -> ApiResponse[dict]:
+    """Totals for the summary box: units deducted, units added back by confirmed
+    RTO receipts, returns awaiting a receipt, and today's (IST) courier shipments
+    with Out for Delivery / RTO Delivered scans. Read-only, warehouse 402."""
+    data = await ShipmentStockService(session, user).history_summary()
+    data["today"] = await courier_day_service.day_summary(session, ist_today())
+    return ApiResponse(data=data)
+
+
+@router.get("/courier-day", response_model=ApiResponse[dict])
+async def courier_day(
+    day: date | None = None,
+    status: str | None = Query(default=None, pattern="^(ofd|rto_delivered)$"),
+    q: str | None = Query(default=None, max_length=120),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=200),
+    session: AsyncSession = Depends(get_db),
+    _: User = Depends(require_permission(READ)),
+) -> ApiResponse[dict]:
+    """Every shipment (AWB) with an Out for Delivery or RTO Delivered courier scan
+    on one IST day (default today), one row per AWB, with the warehouse 402 stock
+    actually moved for it. Courier status never implies a stock movement. Also
+    lists deliveries for AWBs the OMS does not have. Read-only."""
+    data = await courier_day_service.day_shipments(
+        session, day or ist_today(), status=status, q=q, page=page, page_size=page_size
+    )
+    return ApiResponse(data=data)
+
+
 @router.get("/history", response_model=ApiResponse[dict])
 async def history(
     shipment_id: uuid.UUID | None = None,
     q: str | None = Query(default=None, max_length=120),
+    kind: str | None = Query(default=None, pattern="^(deduction|restoration)$"),
+    date_from: date | None = None,
+    date_to: date | None = None,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
     session: AsyncSession = Depends(get_db),
     user: User = Depends(require_permission(READ)),
 ) -> ApiResponse[dict]:
-    """Auditable shipment stock movements: order, product, quantity, previous
-    and new stock, event type and time."""
+    """Inventory history: every deduction and confirmed RTO addition in warehouse
+    402 in one list, newest first. Filter by kind, IST dates, and order / AWB /
+    product / SKU text."""
     data = await ShipmentStockService(session, user).movement_history(
-        shipment_id=shipment_id, q=q, page=page, page_size=page_size
+        shipment_id=shipment_id,
+        q=q,
+        kind=kind,
+        date_from=date_from,
+        date_to=date_to,
+        page=page,
+        page_size=page_size,
     )
     return ApiResponse(data=data)
 

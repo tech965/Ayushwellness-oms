@@ -587,3 +587,65 @@ and the tracking-verification approval must come from the people who did those t
   30 days from database errors and unmatched Shiprocket orders). Decide whether
   staff should dismiss that backlog; I did not touch it.
 * The worker's deployed version and settings could not be verified from here.
+
+## 14. Simplified Courier Stock Automation page and Inventory History (10 December 2026)
+
+The page now has three tabs: **Overview**, **Inventory History** and **More**.
+
+* **Overview**: one summary box. Three ON/OFF switches (courier tracking, Warehouse 402
+  stock automation, OMS box inventory automation) as the server reports them, and
+  the totals: units deducted, units added back through RTO, and (only when there is
+  one) returned parcels waiting to be received. No configuration messages, no
+  environment-variable names and no review queues. If automation is off it says
+  only that stock is not being updated automatically yet.
+* **Inventory History**: one chronological table of what actually moved in Warehouse
+  402 (date, order, AWB, product, SKU, movement, quantity, warehouse, courier).
+  Deductions are shown as negative "Deduction", confirmed RTO receipts as positive
+  "RTO Addition". Filters: movement type, IST date range, and search by order, AWB,
+  product or SKU. Paging, filtering and totals run on the server.
+* **More**: the existing tools, unchanged, moved out of the main view: SKU
+  conversions, Parcels, NimbusPost returns, Needs attention (the review queues) and
+  Courier health. No backend rule was changed.
+
+Data source: the existing IMS ledger rows written by courier shipments
+(`GET /ims/shipment-stock/history`, extended with `kind`, `date_from`, `date_to`,
+product / SKU search, courier and totals; new `GET /ims/shipment-stock/summary`).
+Both are read-only, need `ims.read`, and list warehouse 402 only. A courier
+status alone never creates a row: an RTO Delivered scan appears only after staff
+have recorded the received quantity. Rows whose order number or AWB contains
+TEST or DEMO are labelled "Test" and counted in the summary note; nothing is hidden.
+
+Not in this list: a NimbusPost return that was never deducted is restocked by a
+manager's reconcile decision as an ordinary IMS adjustment; it appears in the
+IMS stock adjustments, not here.
+
+## 15. Today's OFD and RTO Delivered shipments (10 December 2026)
+
+Inventory History has three views: **All inventory movements** (the ledger, as
+before), **Today's OFD shipments** and **Today's RTO Delivered shipments**.
+
+The two "today" views (`GET /ims/shipment-stock/courier-day?status=ofd|rto_delivered`)
+list every Shiprocket and NimbusPost shipment with that courier scan on the current
+IST day (00:00 to 24:00 IST, on the courier's scan time, not the receipt time), one
+row per AWB with the latest relevant status and both scan times. Separate AWBs of
+one order stay separate rows. Each row shows the order's products, SKUs and ordered
+quantities, the warehouse 402 stock actually deducted and actually added back for
+that shipment, and its stock state (no movement, deducted, RTO awaiting receipt, RTO
+added back, ...), with labels for unmapped SKUs, lines without a SKU and multi-parcel
+orders. Courier status never implies a movement. Deliveries for AWBs the OMS does not
+know are listed below the table from the webhook log (identifiers, status, time only).
+
+The summary box adds today's OFD shipments, today's RTO Delivered shipments (distinct
+shipments) and today's actual stock deductions and RTO additions (ledger rows written today).
+
+"RTO OFD" (a return out for delivery to the seller) is a different courier status and
+is not counted as Out for Delivery. Shiprocket scans stored before naive times were
+read as IST can sit 5 h 30 min off; recent scans are read as IST.
+
+Hosted check, read-only, 10 December (IST): 123 Shiprocket OFD events on 123
+shipments, 6 RTO DELIVERED events on 6 shipments, no NimbusPost events; 129 unique
+AWBs, none with both statuses; 0 deductions and 0 RTO additions (automation off);
+125 rows with SKUs without an approved conversion, 4 with a line without SKU, 4 on
+multi-parcel orders; 3 courier deliveries (2 OFD, 1 RTO Delivered) for AWBs the OMS
+does not have. The unmatched lookup reads the webhook log by receipt time and is
+faster once migration `a9d3f5b7c1e2` (index on `received_at`) is applied.

@@ -34,10 +34,10 @@ from __future__ import annotations
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy import and_, case, func, or_, select, text
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -45,6 +45,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.exceptions import ConflictError, NotFoundError, ValidationError
 from app.core.logging import get_logger
+from app.core.timezone import ist_day_bounds_for_date
 from app.integrations.nimbuspost.normalizer import (
     _TRACKING_STATUS_TO_SHIPMENT_STATUS as NIMBUSPOST_STATUS_CODES,
 )
@@ -158,9 +159,7 @@ def configuration_blockers() -> list[str]:
     if not settings.IMS_SHIPMENT_STOCK_ENABLED:
         blockers.append("Automation is switched off (IMS_SHIPMENT_STOCK_ENABLED).")
     if start_at() is None:
-        blockers.append(
-            "No valid start time with a time zone (IMS_SHIPMENT_STOCK_START_AT)."
-        )
+        blockers.append("No valid start time with a time zone (IMS_SHIPMENT_STOCK_START_AT).")
     elif start_at() > datetime.now(UTC):  # type: ignore[operator]
         blockers.append("The start time is still in the future.")
     counted = count_at()
@@ -368,9 +367,7 @@ def is_nimbuspost_shipment(shipment: Shipment, events: list[ShipmentEvent]) -> b
     )
 
 
-def rto_delivered_event(
-    shipment: Shipment, events: list[ShipmentEvent]
-) -> ShipmentEvent | None:
+def rto_delivered_event(shipment: Shipment, events: list[ShipmentEvent]) -> ShipmentEvent | None:
     """The first stored courier RTO Delivered scan that allows a return to be
     received. For NimbusPost a scan pulled by the shipment sync counts too: it
     is evidence for a person to act on, and still never moves stock itself."""
@@ -381,9 +378,7 @@ def rto_delivered_event(
             for e in events
             if e.source == NIMBUSPOST_SYNC_SOURCE
             and isinstance(e.raw_payload, dict)
-            and normalize_tracking_status_code(
-                str(e.raw_payload.get("status_code") or "").strip()
-            )
+            and normalize_tracking_status_code(str(e.raw_payload.get("status_code") or "").strip())
             == ShipmentStatus.RTO_DELIVERED
         ]
     return min(found, key=lambda e: e.event_timestamp) if found else None
@@ -456,6 +451,16 @@ def eligibility(scans: list[_Scan], shipment: Shipment, begin: datetime) -> tupl
     if not any(s.status in _DEDUCTION_TRIGGERS for s in left):
         return "review", "no_reliable_pickup_scan"
     return "ok", ""
+
+
+COURIER_LABEL = {"shiprocket": "Shiprocket", "nimbuspost": "NimbusPost"}
+
+
+def looks_like_test_data(order_number: str | None, awb: str | None) -> bool:
+    """Order numbers and AWBs used by seeded demo and test data. Only a label
+    for screens (a "Test" badge); it never changes what is counted or moved."""
+    text_ = f"{order_number or ''} {awb or ''}".upper()
+    return "TEST" in text_ or "DEMO" in text_
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -595,13 +600,17 @@ class ShipmentStockService:
         counting once its return is confirmed (the goods may be re-shipped), or
         if it was cancelled without ever being deducted."""
         lines = (
-            await self.session.execute(
-                select(ImsShipmentAllocationLine).where(
-                    ImsShipmentAllocationLine.order_id == order_id,
-                    ImsShipmentAllocationLine.shipment_id != shipment_id,
+            (
+                await self.session.execute(
+                    select(ImsShipmentAllocationLine).where(
+                        ImsShipmentAllocationLine.order_id == order_id,
+                        ImsShipmentAllocationLine.shipment_id != shipment_id,
+                    )
                 )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         if not lines:
             return {}
         ids = {line.shipment_id for line in lines}
@@ -719,9 +728,7 @@ class ShipmentStockService:
         state.rto_delivered_at = returned.event.event_timestamp if returned else None
 
         # What has already moved decides first -- never the current status.
-        if any(
-            m.movement_kind == KIND_DEDUCTION for m in await self._movements(shipment.id)
-        ):
+        if any(m.movement_kind == KIND_DEDUCTION for m in await self._movements(shipment.id)):
             if state.return_confirmed_at is not None:
                 self._set(state, STOCK_RETURN_CONFIRMED)
             elif returned:
@@ -1001,9 +1008,7 @@ class ShipmentStockService:
                 and rto_delivered_event(shipment, events) is not None
             ):
                 raise ConflictError("This shipment was marked as handled manually.")
-            if any(
-                m.movement_kind == KIND_DEDUCTION for m in await self._movements(shipment_id)
-            ):
+            if any(m.movement_kind == KIND_DEDUCTION for m in await self._movements(shipment_id)):
                 raise ConflictError(
                     "Stock has already been deducted for this shipment, so its contents "
                     "can no longer be changed."
@@ -1072,7 +1077,7 @@ class ShipmentStockService:
                             "quantity": line["quantity"],
                         }
                         for line in lines
-                    ]
+                    ],
                 },
             )
             await self.session.commit()
@@ -1151,12 +1156,16 @@ class ShipmentStockService:
                 )
 
             ledger = (
-                await self.session.execute(
-                    select(ImsLedger)
-                    .where(ImsLedger.shipment_movement_id.in_(deductions))
-                    .order_by(ImsLedger.item_id)
+                (
+                    await self.session.execute(
+                        select(ImsLedger)
+                        .where(ImsLedger.shipment_movement_id.in_(deductions))
+                        .order_by(ImsLedger.item_id)
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             drawn: dict[uuid.UUID, list[tuple[uuid.UUID, int]]] = defaultdict(list)
             for row in ledger:
                 drawn[row.shipment_movement_id].append((row.item_id, -row.quantity_delta))
@@ -1299,9 +1308,7 @@ class ShipmentStockService:
             state = await self._lock(shipment)
             if state.manual_handled_at is not None:
                 raise ConflictError("This shipment is already marked as handled manually.")
-            if any(
-                m.movement_kind == KIND_DEDUCTION for m in await self._movements(shipment_id)
-            ):
+            if any(m.movement_kind == KIND_DEDUCTION for m in await self._movements(shipment_id)):
                 raise ConflictError(
                     "Stock was already deducted automatically. Use the return receipt, or "
                     "an IMS stock adjustment for anything else."
@@ -1346,9 +1353,7 @@ class ShipmentStockService:
             stmt = stmt.where(ImsShipmentStock.status == view)
         if q and q.strip():
             like = f"%{q.strip()}%"
-            stmt = stmt.where(
-                or_(ImsShipmentStock.awb.ilike(like), Order.order_number.ilike(like))
-            )
+            stmt = stmt.where(or_(ImsShipmentStock.awb.ilike(like), Order.order_number.ilike(like)))
         total = (
             await self.session.execute(select(func.count()).select_from(stmt.subquery()))
         ).scalar_one()
@@ -1362,9 +1367,7 @@ class ShipmentStockService:
         counts = dict(
             (
                 await self.session.execute(
-                    select(ImsShipmentStock.status, func.count()).group_by(
-                        ImsShipmentStock.status
-                    )
+                    select(ImsShipmentStock.status, func.count()).group_by(ImsShipmentStock.status)
                 )
             ).all()
         )
@@ -1470,7 +1473,9 @@ class ShipmentStockService:
         }
         shipment_count = (
             await self.session.execute(
-                select(func.count()).select_from(Shipment).where(
+                select(func.count())
+                .select_from(Shipment)
+                .where(
                     Shipment.order_id == shipment.order_id,
                     Shipment.current_status != ShipmentStatus.CANCELLED,
                 )
@@ -1585,34 +1590,80 @@ class ShipmentStockService:
         *,
         shipment_id: uuid.UUID | None = None,
         q: str | None = None,
+        kind: str | None = None,
+        date_from: date | None = None,
+        date_to: date | None = None,
         page: int = 1,
         page_size: int = 50,
     ) -> dict[str, Any]:
         """One row per stock record changed by a shipment, newest first, read
-        from the append-only ledger and its shipment movement.
+        from the append-only ledger and its shipment movement. Warehouse 402
+        only. Nothing is derived from courier status: a row exists only when
+        stock actually moved.
 
+        `kind`: "deduction" or "restoration" (a confirmed RTO receipt). Dates are
+        IST calendar days. `q` searches order number, AWB, product and SKU.
         Previous/new stock are that warehouse 402 stock record's own balance.
         A product held under several pack-size records has one row per record
-        that changed."""
+        that changed. `totals` cover the same filtered set."""
+        if kind not in (None, KIND_DEDUCTION, KIND_RESTORATION):
+            raise ValidationError("kind must be 'deduction' or 'restoration'.")
         stmt = (
-            select(ImsLedger, ImsShipmentMovement, ImsItem, Order.order_number, Warehouse.code)
+            select(
+                ImsLedger,
+                ImsShipmentMovement,
+                ImsItem,
+                Order.order_number,
+                Warehouse.code,
+                Shipment.source_system,
+            )
             .join(ImsShipmentMovement, ImsShipmentMovement.id == ImsLedger.shipment_movement_id)
             .join(ImsItem, ImsItem.id == ImsLedger.item_id)
             .join(Warehouse, Warehouse.id == ImsLedger.warehouse_id)
             .outerjoin(Order, Order.id == ImsShipmentMovement.order_id)
+            .outerjoin(Shipment, Shipment.id == ImsShipmentMovement.shipment_id)
+            .where(Warehouse.code == WAREHOUSE_CODE)
         )
         if shipment_id:
             stmt = stmt.where(ImsShipmentMovement.shipment_id == shipment_id)
+        if kind:
+            stmt = stmt.where(ImsShipmentMovement.movement_kind == kind)
+        if date_from:
+            stmt = stmt.where(ImsLedger.occurred_at >= ist_day_bounds_for_date(date_from)[0])
+        if date_to:
+            stmt = stmt.where(ImsLedger.occurred_at < ist_day_bounds_for_date(date_to)[1])
         if q and q.strip():
             like = f"%{q.strip()}%"
             stmt = stmt.where(
-                or_(ImsShipmentMovement.awb.ilike(like), Order.order_number.ilike(like))
+                or_(
+                    ImsShipmentMovement.awb.ilike(like),
+                    Order.order_number.ilike(like),
+                    ImsItem.name.ilike(like),
+                    ImsItem.sku.ilike(like),
+                )
             )
+        ids = stmt.with_only_columns(ImsLedger.id)
         total = (
-            await self.session.execute(
-                select(func.count()).select_from(stmt.with_only_columns(ImsLedger.id).subquery())
-            )
+            await self.session.execute(select(func.count()).select_from(ids.subquery()))
         ).scalar_one()
+        deducted, added = (
+            await self.session.execute(
+                select(
+                    func.coalesce(
+                        func.sum(
+                            case((ImsLedger.quantity_delta < 0, -ImsLedger.quantity_delta), else_=0)
+                        ),
+                        0,
+                    ),
+                    func.coalesce(
+                        func.sum(
+                            case((ImsLedger.quantity_delta > 0, ImsLedger.quantity_delta), else_=0)
+                        ),
+                        0,
+                    ),
+                ).where(ImsLedger.id.in_(ids))
+            )
+        ).one()
         rows = (
             await self.session.execute(
                 stmt.order_by(ImsLedger.occurred_at.desc(), ImsLedger.id)
@@ -1644,7 +1695,7 @@ class ShipmentStockService:
             ).all()
         )
         actors = await self.ims._names(  # noqa: SLF001
-            {row.actor_user_id for row, *_ in rows} - {None}
+            {row[0].actor_user_id for row in rows} - {None}
         )
         # A restoration points back at the deduction it returns.
         originals = {m.original_movement_id for m in movements if m.original_movement_id}
@@ -1686,6 +1737,12 @@ class ShipmentStockService:
                         }
                     ),
                     "skus": sorted({b["sku"] for b in movement.sku_breakdown}),
+                    "sku": item.sku,
+                    "kind": movement.movement_kind,
+                    "courier": COURIER_LABEL.get(
+                        str(getattr(source_system, "value", source_system))
+                    ),
+                    "looks_like_test_data": looks_like_test_data(order_number, movement.awb),
                     "warehouse_id": str(ledger.warehouse_id),
                     "warehouse_code": code,
                     "quantity": abs(ledger.quantity_delta),
@@ -1698,11 +1755,61 @@ class ShipmentStockService:
                     "courier_event_at": _iso(movement.courier_event_at),
                     "occurred_at": _iso(ledger.occurred_at),
                 }
-                for ledger, movement, item, order_number, code in rows
+                for ledger, movement, item, order_number, code, source_system in rows
             ],
             "total_items": total,
+            "totals": {"deducted_units": int(deducted), "added_units": int(added)},
             "page": page,
             "page_size": page_size,
+        }
+
+    async def history_summary(self) -> dict[str, Any]:
+        """The few numbers for the Courier Stock Automation summary box. Cheap by
+        design (grouped counts, no listings), read-only, warehouse 402 only, from
+        the ledger rows that courier shipments wrote."""
+        base = (
+            select(
+                ImsLedger.movement_type, func.count(), func.sum(func.abs(ImsLedger.quantity_delta))
+            )
+            .join(Warehouse, Warehouse.id == ImsLedger.warehouse_id)
+            .where(
+                Warehouse.code == WAREHOUSE_CODE,
+                ImsLedger.shipment_movement_id.is_not(None),
+            )
+            .group_by(ImsLedger.movement_type)
+        )
+        by_type = {t: (int(n), int(u or 0)) for t, n, u in (await self.session.execute(base)).all()}
+        out = by_type.get("shipment_out", (0, 0))
+        back = by_type.get("shipment_return_in", (0, 0))
+        awaiting = (
+            await self.session.execute(
+                select(func.count())
+                .select_from(ImsShipmentStock)
+                .where(ImsShipmentStock.status == STOCK_AWAITING_RETURN)
+            )
+        ).scalar_one()
+        test_entries = (
+            await self.session.execute(
+                select(func.count())
+                .select_from(ImsLedger)
+                .join(ImsShipmentMovement, ImsShipmentMovement.id == ImsLedger.shipment_movement_id)
+                .outerjoin(Order, Order.id == ImsShipmentMovement.order_id)
+                .where(
+                    or_(
+                        Order.order_number.ilike("%test%"),
+                        Order.order_number.ilike("%demo%"),
+                        ImsShipmentMovement.awb.ilike("%test%"),
+                        ImsShipmentMovement.awb.ilike("%demo%"),
+                    )
+                )
+            )
+        ).scalar_one()
+        return {
+            "warehouse_code": WAREHOUSE_CODE,
+            "deductions": {"entries": out[0], "units": out[1]},
+            "additions": {"entries": back[0], "units": back[1]},
+            "awaiting_receipt": int(awaiting),
+            "test_entries": int(test_entries),
         }
 
     # ----------------------------------------------------------- SKU rules
@@ -1719,10 +1826,14 @@ class ShipmentStockService:
         ).all():
             names.setdefault(sku, "")
         active = (
-            await self.session.execute(
-                select(ImsSkuUnitRule).where(ImsSkuUnitRule.revoked_at.is_(None))
+            (
+                await self.session.execute(
+                    select(ImsSkuUnitRule).where(ImsSkuUnitRule.revoked_at.is_(None))
+                )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         by_sku: dict[str, list[ImsSkuUnitRule]] = defaultdict(list)
         for rule in active:
             by_sku[rule.sku].append(rule)
@@ -1844,12 +1955,16 @@ class ShipmentStockService:
 
     async def _revoke(self, sku: str) -> list[dict[str, Any]]:
         rows = (
-            await self.session.execute(
-                select(ImsSkuUnitRule)
-                .where(ImsSkuUnitRule.sku == sku, ImsSkuUnitRule.revoked_at.is_(None))
-                .with_for_update()
+            (
+                await self.session.execute(
+                    select(ImsSkuUnitRule)
+                    .where(ImsSkuUnitRule.sku == sku, ImsSkuUnitRule.revoked_at.is_(None))
+                    .with_for_update()
+                )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         now = datetime.now(UTC)
         previous = []
         for row in rows:
@@ -1908,45 +2023,49 @@ async def sweep(session_factory: Any, *, limit: int = 500) -> dict[str, Any]:
         return {"skipped": "not_confirmed", "evaluated": 0, "failed": 0}
     async with session_factory() as session:
         ids = (
-            await session.execute(
-                select(ShipmentEvent.shipment_id)
-                .outerjoin(
-                    ImsShipmentStock,
-                    ImsShipmentStock.shipment_id == ShipmentEvent.shipment_id,
-                )
-                .where(
-                    relevant_event_filter(_RELEVANT),
-                    or_(
-                        ImsShipmentStock.id.is_(None),
-                        ImsShipmentStock.status.not_in(
-                            (STOCK_RETURN_CONFIRMED, STOCK_NOT_ELIGIBLE)
+            (
+                await session.execute(
+                    select(ShipmentEvent.shipment_id)
+                    .outerjoin(
+                        ImsShipmentStock,
+                        ImsShipmentStock.shipment_id == ShipmentEvent.shipment_id,
+                    )
+                    .where(
+                        relevant_event_filter(_RELEVANT),
+                        or_(
+                            ImsShipmentStock.id.is_(None),
+                            ImsShipmentStock.status.not_in(
+                                (STOCK_RETURN_CONFIRMED, STOCK_NOT_ELIGIBLE)
+                            ),
                         ),
-                    ),
+                    )
+                    .group_by(
+                        ShipmentEvent.shipment_id,
+                        ImsShipmentStock.id,
+                        ImsShipmentStock.status,
+                        ImsShipmentStock.scan_count,
+                        ImsShipmentStock.last_evaluated_at,
+                    )
+                    # Never looked at, blocked (the cause may be fixed), or new scans.
+                    # Settled shipments are skipped, so they cannot starve the rest.
+                    .having(
+                        func.max(ShipmentEvent.created_at) >= begin,
+                        or_(
+                            ImsShipmentStock.id.is_(None),
+                            ImsShipmentStock.status == STOCK_BLOCKED,
+                            func.count(ShipmentEvent.id) != ImsShipmentStock.scan_count,
+                        ),
+                    )
+                    .order_by(
+                        ImsShipmentStock.last_evaluated_at.asc().nulls_first(),
+                        ShipmentEvent.shipment_id,
+                    )
+                    .limit(limit)
                 )
-                .group_by(
-                    ShipmentEvent.shipment_id,
-                    ImsShipmentStock.id,
-                    ImsShipmentStock.status,
-                    ImsShipmentStock.scan_count,
-                    ImsShipmentStock.last_evaluated_at,
-                )
-                # Never looked at, blocked (the cause may be fixed), or new scans.
-                # Settled shipments are skipped, so they cannot starve the rest.
-                .having(
-                    func.max(ShipmentEvent.created_at) >= begin,
-                    or_(
-                        ImsShipmentStock.id.is_(None),
-                        ImsShipmentStock.status == STOCK_BLOCKED,
-                        func.count(ShipmentEvent.id) != ImsShipmentStock.scan_count,
-                    ),
-                )
-                .order_by(
-                    ImsShipmentStock.last_evaluated_at.asc().nulls_first(),
-                    ShipmentEvent.shipment_id,
-                )
-                .limit(limit)
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
     evaluated = failed = 0
     for shipment_id in ids:
         try:

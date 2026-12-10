@@ -24,18 +24,15 @@ import { Label } from "@/components/ui/label"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
-import { getApiErrorMessage } from "@/lib/api-client"
 import { useAuth } from "@/lib/auth-context"
 import { formatDateTime } from "@/lib/format"
 import {
-  useActivation,
   useApproveSkuRule,
   useConfirmContents,
   useConfirmReturn,
   useCourierAlerts,
   useCourierSetup,
   useHandleManually,
-  useMovementHistory,
   useRetryShipment,
   useRevokeSkuRule,
   useShipmentLookup,
@@ -44,6 +41,9 @@ import {
   useSkuRules,
 } from "@/services/ims-shipment-stock"
 import { ActivityTab } from "./activity"
+import { CourierDayShipments } from "./courier-day"
+import { InventoryHistory } from "./inventory-history"
+import { SummaryBox } from "./overview"
 import { RtoReturnsTab, RtoSection } from "./rto-returns"
 import type { ImsItem } from "@/types/ims"
 import type { CourierAlert, SetupCheck, ShipmentStockDetail, ShipmentStockRow, SkuRule } from "@/types/ims-shipment-stock"
@@ -463,17 +463,6 @@ function ShipmentDialog({ shipmentId, onClose }: { shipmentId: string; onClose: 
   )
 }
 
-const EVENT_LABEL: Record<string, string> = {
-  shipment_out: "Deducted (courier pickup)",
-  shipment_return_in: "Restored (return received)",
-}
-const TRIGGER_LABEL: Record<string, string> = {
-  shiprocket: "Shiprocket refresh",
-  shiprocket_webhook: "Shiprocket webhook",
-  nimbuspost_webhook: "NimbusPost webhook",
-  staff_return_receipt: "Staff return receipt",
-}
-
 function CheckRow({ check }: { check: SetupCheck }) {
   const state = check.ok === null ? "Info" : check.ok ? "OK" : "Action needed"
   const tone = check.ok === null ? "" : check.ok ? "border-emerald-500 text-emerald-700" : "border-amber-500 text-amber-700"
@@ -566,75 +555,6 @@ function CourierHealthTab() {
               <AlertTable rows={a.stale} empty="Every unfinished NimbusPost shipment has a recent update." />
             </section>
           </>
-        )}
-      </QueryStates>
-    </div>
-  )
-}
-
-function HistoryTab() {
-  const [q, setQ] = React.useState("")
-  const [page, setPage] = React.useState(1)
-  const dq = useDebounced(q)
-  const query = useMovementHistory({ q: dq.trim(), page })
-  return (
-    <div className="space-y-3">
-      <Input className="w-64" aria-label="Search history" placeholder="AWB or order number" value={q} onChange={(e) => { setQ(e.target.value); setPage(1) }} />
-      <p className="text-muted-foreground text-xs">
-        Append-only record of every stock change made for a shipment. Previous and new stock are the warehouse 402 balance of that stock record.
-      </p>
-      <QueryStates
-        isLoading={query.isLoading} isError={query.isError} error={query.error} data={query.data}
-        onRetry={() => query.refetch()} isEmpty={(d) => d.items.length === 0} emptyTitle="No shipment stock movements"
-      >
-        {(d) => (
-          <div className="space-y-3">
-            <div className="bg-card overflow-x-auto rounded-md border">
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>Time</TableHead>
-                    <TableHead>Event</TableHead>
-                    <TableHead>Order / AWB</TableHead>
-                    <TableHead>Product</TableHead>
-                    <TableHead className="text-right">Quantity</TableHead>
-                    <TableHead className="text-right">Previous</TableHead>
-                    <TableHead className="text-right">New</TableHead>
-                    <TableHead>By</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {d.items.map((r) => (
-                    <TableRow key={r.ledger_id}>
-                      <TableCell className="whitespace-nowrap text-xs">{r.occurred_at ? formatDateTime(r.occurred_at) : "—"}</TableCell>
-                      <TableCell className="text-sm">
-                        {EVENT_LABEL[r.event_type] ?? r.event_type}
-                        <div className="text-muted-foreground text-xs">{r.trigger ? (TRIGGER_LABEL[r.trigger] ?? r.trigger) : "—"} · {r.reference_no}</div>
-                        {r.original_reference_no && (
-                          <div className="text-muted-foreground text-xs">Returns stock deducted under {r.original_reference_no}</div>
-                        )}
-                      </TableCell>
-                      <TableCell className="text-sm">
-                        <span title={`Order ID ${r.order_id}`}>{r.order_number ?? r.order_id}</span>
-                        <div className="text-muted-foreground font-mono text-xs">{r.awb ?? "—"}</div>
-                      </TableCell>
-                      <TableCell className="text-sm">
-                        <span title={`Product ID ${r.product_id}`}>{r.product}</span>
-                        <div className="text-muted-foreground font-mono text-xs">{r.skus.join(", ")}</div>
-                      </TableCell>
-                      <TableCell className={`text-right tabular-nums ${r.quantity_change < 0 ? "text-red-600" : "text-emerald-600"}`}>
-                        {r.quantity_change < 0 ? "−" : "+"}{fmt(r.quantity)} {r.count_unit}
-                      </TableCell>
-                      <TableCell className="text-right tabular-nums">{fmt(r.previous_stock)}</TableCell>
-                      <TableCell className="text-right tabular-nums">{fmt(r.new_stock)}</TableCell>
-                      <TableCell className="text-xs">{r.actor ?? "Automatic"}</TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            </div>
-            <Pager page={page} pageSize={d.page_size} total={d.total_items} onPage={setPage} />
-          </div>
         )}
       </QueryStates>
     </div>
@@ -911,65 +831,83 @@ function SkuRulesTab() {
   )
 }
 
+const HISTORY_VIEWS = [
+  { label: "All inventory movements", value: "movements" },
+  { label: "Today's OFD shipments", value: "ofd" },
+  { label: "Today's RTO Delivered shipments", value: "rto_delivered" },
+]
+
+/** Inventory History: the stock that actually moved, or today's courier shipments. */
+function HistoryViews() {
+  const [view, setView] = React.useState("movements")
+  return (
+    <div className="space-y-4">
+      <div role="radiogroup" aria-label="History view" className="flex flex-wrap gap-2">
+        {HISTORY_VIEWS.map((v) => (
+          <Button
+            key={v.value}
+            role="radio"
+            aria-checked={view === v.value}
+            size="sm"
+            variant={view === v.value ? "default" : "outline"}
+            onClick={() => setView(v.value)}
+          >
+            {v.label}
+          </Button>
+        ))}
+      </div>
+      {view === "movements" ? (
+        <InventoryHistory />
+      ) : (
+        <CourierDayShipments key={view} status={view as "ofd" | "rto_delivered"} />
+      )}
+    </div>
+  )
+}
+
 export default function ShipmentStockPage() {
-  const activation = useActivation()
   const [open, setOpen] = React.useState<string | null>(null)
-  const status = activation.data
   return (
     <div className="space-y-4">
       <PageHeader
         title="Courier Stock Automation"
-        description="Warehouse 402 stock for Shiprocket and NimbusPost customer shipments: courier events, parcel contents, returns, blocked items and movement history."
+        description="Warehouse 402 stock for Shiprocket and NimbusPost shipments: what was deducted and what came back."
       />
-      {activation.isError && (
-        <p role="alert" className="text-destructive text-sm">{getApiErrorMessage(activation.error)}</p>
-      )}
-      {status && !status.active && (
-        <div role="status" className="rounded-md border border-amber-500/50 bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
-          <p className="font-medium">Automatic warehouse 402 updates are OFF. No shipment changes warehouse stock.</p>
-          <ul className="list-disc pl-5">
-            {status.blockers.map((b) => <li key={b}>{b}</li>)}
-          </ul>
-          <p className="mt-1">You can still approve SKU conversions and confirm parcel contents.</p>
-        </div>
-      )}
-      {status?.active && (
-        <p role="status" className="rounded-md border border-emerald-500/50 p-3 text-sm">
-          Automatic stock updates are ON for shipments picked up after{" "}
-          {status.start_at ? formatDateTime(status.start_at) : "the start time"}. Stock count:{" "}
-          {status.stock_count_reference}.
-        </p>
-      )}
-      {status?.controls && (
-        <ul aria-label="Courier controls" className="flex flex-wrap gap-2 text-sm">
-          {(
-            [
-              ["Courier tracking", status.controls.courier_tracking_ingestion],
-              ["OMS box inventory automation", status.controls.oms_box_inventory],
-              ["Warehouse 402 stock automation", status.controls.warehouse_402_stock],
-            ] as const
-          ).map(([label, on]) => (
-            <li key={label} className="bg-card rounded-md border px-3 py-1">
-              {label}: <strong>{on ? "ON" : "OFF"}</strong>
-            </li>
-          ))}
-        </ul>
-      )}
-      <Tabs defaultValue="activity">
+      <Tabs defaultValue="overview">
         <TabsList>
-          <TabsTrigger value="activity">Activity</TabsTrigger>
-          <TabsTrigger value="shipments">Shipments</TabsTrigger>
-          <TabsTrigger value="returns">NimbusPost returns</TabsTrigger>
-          <TabsTrigger value="skus">SKU conversions</TabsTrigger>
-          <TabsTrigger value="history">Movement history</TabsTrigger>
-          <TabsTrigger value="health">Courier health</TabsTrigger>
+          <TabsTrigger value="overview">Overview</TabsTrigger>
+          <TabsTrigger value="history">Inventory History</TabsTrigger>
+          <TabsTrigger value="more">More</TabsTrigger>
         </TabsList>
-        <TabsContent value="activity"><ActivityTab onOpen={setOpen} reasonText={REASON_TEXT} statusLabel={STATUS_LABEL} /></TabsContent>
-        <TabsContent value="shipments"><ShipmentsTab onOpen={setOpen} /></TabsContent>
-        <TabsContent value="returns"><RtoReturnsTab onOpen={setOpen} /></TabsContent>
-        <TabsContent value="skus"><SkuRulesTab /></TabsContent>
-        <TabsContent value="history"><HistoryTab /></TabsContent>
-        <TabsContent value="health"><CourierHealthTab /></TabsContent>
+        <TabsContent value="overview" className="space-y-4">
+          <SummaryBox />
+          <p className="text-muted-foreground text-xs">
+            Open <strong>Inventory History</strong> to see which products were deducted and which were added back
+            through RTO returns.
+          </p>
+        </TabsContent>
+        <TabsContent value="history">
+          <HistoryViews />
+        </TabsContent>
+        <TabsContent value="more">
+          <p className="text-muted-foreground mb-3 text-sm">
+            SKU conversions, parcels and returns, and courier health.
+          </p>
+          <Tabs defaultValue="skus">
+            <TabsList>
+              <TabsTrigger value="skus">SKU conversions</TabsTrigger>
+              <TabsTrigger value="shipments">Parcels</TabsTrigger>
+              <TabsTrigger value="returns">NimbusPost returns</TabsTrigger>
+              <TabsTrigger value="activity">Needs attention</TabsTrigger>
+              <TabsTrigger value="health">Courier health</TabsTrigger>
+            </TabsList>
+            <TabsContent value="skus"><SkuRulesTab /></TabsContent>
+            <TabsContent value="shipments"><ShipmentsTab onOpen={setOpen} /></TabsContent>
+            <TabsContent value="returns"><RtoReturnsTab onOpen={setOpen} /></TabsContent>
+            <TabsContent value="activity"><ActivityTab onOpen={setOpen} reasonText={REASON_TEXT} statusLabel={STATUS_LABEL} /></TabsContent>
+            <TabsContent value="health"><CourierHealthTab /></TabsContent>
+          </Tabs>
+        </TabsContent>
       </Tabs>
       {open && <ShipmentDialog key={open} shipmentId={open} onClose={() => setOpen(null)} />}
     </div>
