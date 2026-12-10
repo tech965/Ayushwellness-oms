@@ -1,5 +1,8 @@
+import { toast } from "sonner"
+
 import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { useDemoMode } from "@/lib/demo-context"
 import { cn } from "@/lib/utils"
 import { buildWhatsAppUrl } from "@/lib/whatsapp"
 
@@ -23,8 +26,17 @@ interface WhatsAppButtonProps {
  * `wa.me` URL, and never a crash.
  */
 export function WhatsAppButton({ phone, className }: WhatsAppButtonProps) {
+  const { isActive: isDemoActive } = useDemoMode()
   const url = buildWhatsAppUrl(phone)
   if (!url) return null
+
+  const handleClick = () => {
+    if (isDemoActive) {
+      toast.info("Demo mode: this would open a WhatsApp chat with the customer. No real chat is opened.")
+      return
+    }
+    window.open(url, "_blank", "noopener,noreferrer")
+  }
 
   return (
     <Tooltip>
@@ -35,7 +47,7 @@ export function WhatsAppButton({ phone, className }: WhatsAppButtonProps) {
           size="icon-sm"
           aria-label="Open WhatsApp chat with customer"
           className={cn("hover:bg-[#25D366]/10", className)}
-          onClick={() => window.open(url, "_blank", "noopener,noreferrer")}
+          onClick={handleClick}
         >
           <WhatsAppIcon className="size-6" />
         </Button>

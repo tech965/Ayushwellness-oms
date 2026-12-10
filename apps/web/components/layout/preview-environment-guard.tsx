@@ -1,8 +1,10 @@
 "use client"
 
 import * as React from "react"
+import { usePathname } from "next/navigation"
 
 import { apiConfig, type ApiConfig } from "@/lib/api-config"
+import { isDemoModeActive } from "@/lib/demo-fixtures"
 
 /** Preview builds only: says which API is in use, or blocks the whole app with
  * the reason when no safe API is configured. Production and local development
@@ -15,7 +17,16 @@ export function PreviewEnvironmentGuard({
   children: React.ReactNode
   config?: ApiConfig
 }) {
-  if (!config.isPreview) return <>{children}</>
+  const pathname = usePathname()
+  // Demo Mode never calls any API at all (see lib/demo-fixtures.ts), so a
+  // preview build with no safe API configured must never block it --
+  // that block exists only to stop a REAL request from reaching an
+  // unapproved host, which can't happen while Demo Mode is active
+  // (sessionStorage flag) or on the public /demo landing page itself
+  // (before that flag is even set) regardless.
+  const isDemoRoute = (pathname?.startsWith("/demo") ?? false) || isDemoModeActive()
+
+  if (!config.isPreview || isDemoRoute) return <>{children}</>
 
   if (config.baseUrl === null) {
     return (

@@ -1,6 +1,7 @@
 import axios, { AxiosError, type InternalAxiosRequestConfig } from "axios"
 
 import { apiConfig } from "@/lib/api-config"
+import { createDemoAdapter, isDemoModeActive } from "@/lib/demo-fixtures"
 import type { AccessTokenResult } from "@/types/auth"
 import type { ApiErrorResponse, ApiResponse } from "@/types/api"
 
@@ -62,6 +63,25 @@ apiClient.interceptors.request.use((config: InternalAxiosRequestConfig) => {
   const token = getStoredAccessToken()
   if (token) {
     config.headers.set("Authorization", `Bearer ${token}`)
+  }
+  return config
+})
+
+const demoAdapter = createDemoAdapter()
+
+// Demo Mode interception -- the actual safety guarantee (not UI-level
+// filtering). Axios resolves a per-request `config.adapter`, when one is
+// set, BEFORE it ever looks at `defaults.adapter` (the real XHR/fetch
+// adapter that performs the network call) -- see `adapters.getAdapter`
+// inside axios's own `dispatchRequest`. Setting `config.adapter` here
+// means the real adapter is never resolved, let alone invoked, for any
+// request made while `isDemoModeActive()` is true: every response below
+// comes from `lib/demo-fixtures.ts`'s fixture registry instead. This
+// runs as its own interceptor, registered separately from the one
+// above, so the existing auth-token logic above is never touched.
+apiClient.interceptors.request.use((config: InternalAxiosRequestConfig) => {
+  if (isDemoModeActive()) {
+    config.adapter = demoAdapter as unknown as InternalAxiosRequestConfig["adapter"]
   }
   return config
 })

@@ -23,7 +23,13 @@ interface AuthContextValue {
   logout: () => void
 }
 
-const AuthContext = React.createContext<AuthContextValue | null>(null)
+// Exported (additive only -- every other symbol/behavior below is
+// untouched) so `lib/demo-context.tsx`'s `DemoAuthProvider` can supply
+// this exact context with a fake value, letting every real
+// `useAuth()`/`hasPermission()`/`hasRole()` call site run completely
+// unmodified against demo data. Production's real `AuthProvider` below
+// is unaffected either way.
+export const AuthContext = React.createContext<AuthContextValue | null>(null)
 
 /** 
  * Client-side route guard for the (dashboard) route group. Tokens live in

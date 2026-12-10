@@ -16,9 +16,11 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet"
 import { CommandPalette } from "@/components/layout/command-palette"
+import { DemoModeBar } from "@/components/layout/demo-mode-bar"
 import { SidebarNav } from "@/components/layout/sidebar-nav"
 import { ThemeToggle } from "@/components/layout/theme-toggle"
 import { useAuth } from "@/lib/auth-context"
+import { useDemoMode } from "@/lib/demo-context"
 import { allNavItems } from "@/lib/navigation"
 
 function initials(name: string): string {
@@ -38,6 +40,7 @@ function useCurrentSectionLabel(): string {
 
 export function Topbar() {
   const { user, logout } = useAuth()
+  const { isActive: isDemoActive } = useDemoMode()
   const displayName = user?.name ?? "..."
   const sectionLabel = useCurrentSectionLabel()
 
@@ -63,6 +66,7 @@ export function Topbar() {
       </div>
 
       <div className="flex items-center gap-2">
+        {isDemoActive && <DemoModeBar />}
         <CommandPalette />
         <ThemeToggle />
 
