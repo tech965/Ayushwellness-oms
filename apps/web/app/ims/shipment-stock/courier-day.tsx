@@ -1,0 +1,238 @@
+"use client"
+
+import * as React from "react"
+import { Loader2 } from "lucide-react"
+
+import { fmt, useDebounced } from "@/components/ims/common"
+import { DataTable, type DataTableColumn } from "@/components/shared/data-table"
+import { FilterBar } from "@/components/shared/filter-bar"
+import { PaginationBar } from "@/components/shared/pagination-bar"
+import { QueryStates } from "@/components/shared/query-states"
+import { Badge } from "@/components/ui/badge"
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { formatDateTime } from "@/lib/format"
+import { useCourierDay } from "@/services/ims-shipment-stock"
+import type { CourierDayMovement, CourierDayRow } from "@/types/ims-shipment-stock"
+
+const STATUS_TEXT: Record<string, string> = {
+  out_for_delivery: "Out for delivery",
+  rto_delivered: "RTO delivered",
+}
+
+const STOCK_TEXT: Record<CourierDayRow["stock_status"], string> = {
+  deducted: "Stock deducted",
+  rto_awaiting_receipt: "Deducted · RTO awaiting receipt",
+  rto_added: "Deducted · RTO added back",
+  rto_received_nothing_sellable: "Deducted · RTO received, nothing sellable",
+  rto_received_without_deduction: "RTO received (never deducted)",
+  not_deducted: "Not deducted",
+  no_movement: "No stock movement",
+}
+
+const ISSUE_TEXT: Record<CourierDayRow["issues"][number], string> = {
+  sku_not_mapped: "SKU not mapped",
+  empty_sku: "Line without SKU",
+  no_order_lines: "No order lines",
+  multi_parcel_order: "Multi-parcel order",
+}
+
+function Moves({ items, sign }: { items: CourierDayMovement[]; sign: "−" | "+" }) {
+  if (items.length === 0) return <span className="text-muted-foreground">—</span>
+  return (
+    <ul className="space-y-0.5">
+      {items.map((m, i) => (
+        <li key={i} className={sign === "−" ? "text-red-600" : "text-emerald-600"}>
+          {sign}
+          {fmt(m.quantity)} <span className="text-muted-foreground text-xs">{m.count_unit}</span>{" "}
+          <span className="text-foreground font-mono text-xs">{m.sku ?? m.product}</span>
+        </li>
+      ))}
+    </ul>
+  )
+}
+
+const COLUMNS: DataTableColumn<CourierDayRow>[] = [
+  {
+    id: "time",
+    header: "Courier date & time",
+    className: "whitespace-nowrap text-xs",
+    cell: (r) => (
+      <div>
+        {r.event_at ? formatDateTime(r.event_at) : "—"}
+        {r.ofd_at && r.rto_delivered_at && (
+          <div className="text-muted-foreground">
+            OFD {formatDateTime(r.ofd_at)} · RTO {formatDateTime(r.rto_delivered_at)}
+          </div>
+        )}
+      </div>
+    ),
+  },
+  {
+    id: "order",
+    header: "Order",
+    cell: (r) => (
+      <span className="inline-flex items-center gap-1.5">
+        {r.order_number ?? "—"}
+        {r.looks_like_test_data && <Badge variant="secondary">Test</Badge>}
+      </span>
+    ),
+  },
+  { id: "awb", header: "AWB", className: "font-mono text-xs", cell: (r) => r.awb ?? "—" },
+  { id: "courier", header: "Courier", cell: (r) => r.courier ?? "—" },
+  {
+    id: "status",
+    header: "Latest status",
+    cell: (r) => (r.latest_status ? STATUS_TEXT[r.latest_status] : "—"),
+  },
+  {
+    id: "products",
+    header: "Product · SKU · ordered",
+    className: "min-w-[220px]",
+    cell: (r) =>
+      r.lines.length === 0 ? (
+        <span className="text-muted-foreground">—</span>
+      ) : (
+        <ul className="space-y-0.5 text-sm">
+          {r.lines.map((l, i) => (
+            <li key={i}>
+              <span className="block max-w-[260px] truncate">{l.product}</span>
+              <span className="text-muted-foreground font-mono text-xs">
+                {l.sku ?? "no SKU"} × {fmt(l.ordered_quantity)}
+                {l.in_this_parcel !== null && l.in_this_parcel !== l.ordered_quantity
+                  ? ` (${fmt(l.in_this_parcel)} in this parcel)`
+                  : ""}
+              </span>
+            </li>
+          ))}
+        </ul>
+      ),
+  },
+  { id: "deducted", header: "Stock deducted", cell: (r) => <Moves items={r.deducted} sign="−" /> },
+  { id: "added", header: "RTO added", cell: (r) => <Moves items={r.added} sign="+" /> },
+  {
+    id: "stock",
+    header: "Stock movement",
+    className: "min-w-[170px]",
+    cell: (r) => (
+      <div className="space-y-1">
+        <span className="text-sm">{STOCK_TEXT[r.stock_status]}</span>
+        {r.issues.length > 0 && (
+          <div className="flex flex-wrap gap-1">
+            {r.issues.map((i) => (
+              <Badge
+                key={i}
+                variant="outline"
+                className="text-xs"
+                title={i === "sku_not_mapped" ? r.unmapped_skus.join(", ") : undefined}
+              >
+                {ISSUE_TEXT[i]}
+              </Badge>
+            ))}
+          </div>
+        )}
+      </div>
+    ),
+  },
+]
+
+/** Today's shipments (IST) with an Out for Delivery or RTO Delivered scan, one
+ * row per AWB. The courier status is shown as it is; the stock columns are the
+ * movements actually recorded for that shipment. */
+export function CourierDayShipments({ status }: { status: "ofd" | "rto_delivered" }) {
+  const [search, setSearch] = React.useState("")
+  const [page, setPage] = React.useState(1)
+  const [pageSize, setPageSize] = React.useState(25)
+  const q = useDebounced(search.trim(), 400)
+  const query = useCourierDay({ status, q, page, page_size: pageSize })
+  const refreshing = query.isFetching && !query.isLoading
+  const label = status === "ofd" ? "Out for Delivery" : "RTO Delivered"
+
+  return (
+    <div className="flex flex-col gap-4">
+      <FilterBar
+        searchValue={search}
+        onSearchChange={(v) => {
+          setSearch(v)
+          setPage(1)
+        }}
+        searchPlaceholder="Search order or AWB"
+      />
+      {refreshing && (
+        <div className="text-muted-foreground flex items-center gap-2 text-xs">
+          <Loader2 className="size-3.5 animate-spin" />
+          Updating results…
+        </div>
+      )}
+      <QueryStates
+        isLoading={query.isLoading}
+        isError={query.isError}
+        error={query.error}
+        data={query.data}
+        onRetry={() => void query.refetch()}
+        isEmpty={(d) => d.items.length === 0 && d.unmatched.length === 0}
+        emptyTitle={q ? "No shipments match this search" : `No ${label} shipments today.`}
+      >
+        {(d) => (
+          <div className={refreshing ? "pointer-events-none space-y-4 opacity-50 transition-opacity" : "space-y-4"}>
+            <div>
+              <p className="text-muted-foreground mb-2 text-xs">
+                {fmt(d.total_items)} {label} {d.total_items === 1 ? "shipment" : "shipments"} on {d.day} (IST, courier
+                time). A courier status alone does not move stock.
+              </p>
+              <DataTable columns={COLUMNS} data={d.items} rowKey={(r) => r.shipment_id} />
+              <PaginationBar
+                meta={{
+                  page: d.page,
+                  page_size: d.page_size,
+                  total_items: d.total_items,
+                  total_pages: Math.max(1, Math.ceil(d.total_items / d.page_size)),
+                }}
+                onPageChange={setPage}
+                pageSizeOptions={[25, 50, 100, 200]}
+                onPageSizeChange={(n) => {
+                  setPageSize(n)
+                  setPage(1)
+                }}
+              />
+            </div>
+            {d.unmatched.length > 0 && (
+              <section aria-label="AWBs not found in the OMS" className="bg-card rounded-lg border p-3">
+                <h3 className="text-sm font-semibold">AWBs not found in the OMS ({fmt(d.unmatched.length)})</h3>
+                <p className="text-muted-foreground mb-2 text-xs">
+                  The courier reported these, but no OMS shipment has this AWB, so no stock can move for them.
+                </p>
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Courier date & time</TableHead>
+                      <TableHead>Courier</TableHead>
+                      <TableHead>AWB</TableHead>
+                      <TableHead>Courier order</TableHead>
+                      <TableHead>Status</TableHead>
+                      <TableHead className="text-right">Updates</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {d.unmatched.map((u) => (
+                      <TableRow key={`${u.courier}-${u.awb}-${u.event_at}`}>
+                        <TableCell className="whitespace-nowrap text-xs">
+                          {formatDateTime(u.event_at)}
+                          {!u.time_from_courier && <span className="text-muted-foreground"> (received)</span>}
+                        </TableCell>
+                        <TableCell>{u.courier}</TableCell>
+                        <TableCell className="font-mono text-xs">{u.awb ?? "—"}</TableCell>
+                        <TableCell className="font-mono text-xs">{u.courier_order ?? "—"}</TableCell>
+                        <TableCell>{STATUS_TEXT[u.latest_status] ?? u.latest_status}</TableCell>
+                        <TableCell className="text-right tabular-nums">{fmt(u.deliveries)}</TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </section>
+            )}
+          </div>
+        )}
+      </QueryStates>
+    </div>
+  )
+}

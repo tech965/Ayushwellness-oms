@@ -226,13 +226,100 @@ export interface ShipmentMovementRecord {
   actor: string | null
   courier_event_at: string | null
   occurred_at: string | null
+  /** "deduction" (courier pickup) or "restoration" (a confirmed RTO receipt). */
+  kind: "deduction" | "restoration"
+  /** The IMS product's SKU. */
+  sku: string | null
+  /** "Shiprocket" or "NimbusPost". */
+  courier: string | null
+  /** The order number or AWB looks like seeded demo/test data. A label only. */
+  looks_like_test_data: boolean
 }
 
 export interface ShipmentMovementHistory {
   items: ShipmentMovementRecord[]
   total_items: number
+  /** Units over the whole filtered list (not just this page). */
+  totals: { deducted_units: number; added_units: number }
   page: number
   page_size: number
+}
+
+export interface StockSummary {
+  warehouse_code: string
+  deductions: { entries: number; units: number }
+  additions: { entries: number; units: number }
+  /** Returned parcels waiting for staff to record what arrived. */
+  awaiting_receipt: number
+  /** Ledger entries that look like demo/test data. */
+  test_entries: number
+  /** Today (IST): courier shipments and the stock that actually moved. */
+  today?: {
+    day: string
+    ofd_shipments: number
+    rto_delivered_shipments: number
+    deductions: { entries: number; units: number }
+    additions: { entries: number; units: number }
+    unmatched_awbs: number
+  }
+}
+
+export interface CourierDayMovement {
+  product: string
+  sku: string | null
+  quantity: number
+  count_unit: string
+  at: string | null
+}
+
+export type CourierDayStockStatus =
+  | "deducted"
+  | "rto_awaiting_receipt"
+  | "rto_added"
+  | "rto_received_nothing_sellable"
+  | "rto_received_without_deduction"
+  | "not_deducted"
+  | "no_movement"
+
+/** One AWB with an Out for Delivery or RTO Delivered scan on the day. */
+export interface CourierDayRow {
+  shipment_id: string
+  order_number: string | null
+  awb: string | null
+  courier: string | null
+  latest_status: "out_for_delivery" | "rto_delivered" | null
+  event_at: string | null
+  ofd_at: string | null
+  rto_delivered_at: string | null
+  lines: { product: string; sku: string | null; ordered_quantity: number; in_this_parcel: number | null; sku_mapped: boolean }[]
+  deducted: CourierDayMovement[]
+  added: CourierDayMovement[]
+  stock_status: CourierDayStockStatus
+  stock_reason: string | null
+  unmapped_skus: string[]
+  issues: ("no_order_lines" | "empty_sku" | "sku_not_mapped" | "multi_parcel_order")[]
+  parcels_for_order: number
+  looks_like_test_data: boolean
+}
+
+export interface CourierDayUnmatched {
+  courier: string
+  awb: string | null
+  courier_order: string | null
+  latest_status: string
+  event_at: string
+  time_from_courier: boolean
+  deliveries: number
+}
+
+export interface CourierDay {
+  day: string
+  status: "ofd" | "rto_delivered" | null
+  items: CourierDayRow[]
+  total_items: number
+  page: number
+  page_size: number
+  unmatched: CourierDayUnmatched[]
 }
 
 export interface CourierAlert {
