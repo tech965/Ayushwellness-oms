@@ -13,7 +13,7 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import ForeignKey, String, Text, UniqueConstraint, func
+from sqlalchemy import ForeignKey, Index, String, Text, UniqueConstraint, func, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import AwareDateTime, Base, JSONType, TimestampMixin, UUIDPrimaryKeyMixin
@@ -108,6 +108,13 @@ class ShipmentEvent(Base, UUIDPrimaryKeyMixin):
     __table_args__ = (
         UniqueConstraint(
             "shipment_id", "external_event_id", name="uq_shipment_events_shipment_external_event"
+        ),
+        # "Latest courier events" without sorting the whole table. Created by
+        # migration a9d3f5b7c1e2.
+        Index(
+            "ix_shipment_events_created_at_event_timestamp",
+            text("created_at DESC"),
+            text("event_timestamp DESC"),
         ),
     )
 

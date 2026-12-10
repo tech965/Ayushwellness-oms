@@ -1,21 +1,15 @@
 services:
-  # The API (uvicorn/FastAPI) and web (Next.js) services that used to
-  # live here moved to Vercel — apps/api/vercel.json and Vercel's own
-  # zero-config Next.js build handle those now (separate Vercel
-  # projects, Root Directory set to apps/api and apps/web respectively).
-  # Only the Celery worker stays here: it's a long-lived process
-  # (`-B` embeds Celery beat, polling Redis continuously) and has no
-  # equivalent on Vercel's on-demand serverless model.
+  # Hosting (checked 10 December 2026): the web app runs on Vercel; the API
+  # (uvicorn/FastAPI) runs on Render as its own web service, at
+  # https://ayushwellness-oms.onrender.com (the deployed web build calls it, and
+  # it answers /health with environment "production"); the Celery worker below is
+  # a second Render service. The API's service definition is not in this file, so
+  # its settings live only in the Render dashboard. An earlier version of this
+  # comment said the API had moved to Vercel; that is not what is deployed.
   #
-  # Moving the API off Render drops two things that lived on it and
-  # need a new home:
-  #   - `alembic upgrade head` (previously this service's
-  #     preDeployCommand, see git history) — Vercel has no equivalent
-  #     hook; run migrations manually or from CI before/with each
-  #     deploy.
-  #   - CORS_ORIGINS / NEXT_PUBLIC_API_URL previously pointed at
-  #     *.onrender.com — repoint them at the new Vercel domains once
-  #     those projects exist.
+  # `alembic upgrade head` is not run automatically on deploy: run migrations
+  # manually (or from CI) before or with each deploy.
+  #
   - type: worker
     name: ayushwellness-oms-worker
     runtime: python

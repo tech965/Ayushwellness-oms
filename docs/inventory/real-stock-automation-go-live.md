@@ -44,7 +44,7 @@ from migration `a3c5e7b9d1f2` stays (no migration change) but is no longer used.
 | G6 | Every AWB needs staff contents confirmation | No confirmation means no deduction (held, retried) | Process: confirm at packing, every day |
 | G7 | Shiprocket scan time zone assumed IST | Wrong assumption affects eligibility | Compare one real scan with the dashboard |
 | G8 | Real payloads never verified | Unrecognised status text moves nothing | Observe real events in tracking-only mode |
-| G9 | Hosting is described two ways. The repo (`render.yaml` header, `apps/api/vercel.json`) says API and web run on Vercel and only the Celery worker on Render; on 9 December the owner reported that **both the API and the worker are Render services**. The live layout is unconfirmed, and the repo comments may be stale | An idle API stops reporting; the worker's retry sweep then moves nothing until the API is next active. Webhook-triggered runs still report | Confirm in the hosting dashboards where the API runs. Either way the API and the worker each need the same `IMS_SHIPMENT_STOCK_*` settings (each reports its own state). Prefer a long-lived API, or accept delayed retries |
+| G9 | **Resolved 10 December:** the web app is on Vercel and the API is a **Render** service (the deployed web build calls `https://ayushwellness-oms.onrender.com/api/v1`; that host answers `/health` with `environment: production` and identifies as a uvicorn origin behind Cloudflare). The Celery worker is a second Render service (`render.yaml`). The old comments in `render.yaml` and `apps/api/vercel.json` saying the API moved to Vercel are stale | An idle Render instance sleeps or restarts slowly on some plans | Confirm the instance type in the Render dashboard (a long-lived paid instance is recommended) |
 
 ## 3. Test state (working tree after G1 and G2)
 
@@ -420,6 +420,8 @@ not configuration: there is no setting to change it.
 
 ### 12.4 Migrations
 
+> Updated 10 December: `a9d3f5b7c1e2` (below, indexes only) is now the head and is the fifth pending migration.
+
 Hosted revision: `d2f6b8a1c4e7` (IMS SKU registry, applied since 9 December).
 Repository head: `f7a2c9e4b1d8` (single head). Pending: `a1f4c7e9b3d8` (order
 recovery tables), `c3a7e9f1b5d2` (merge point), `e5b1d7f3a9c4` (shared activation
@@ -457,3 +459,131 @@ looks only at events newer than the start time. Tests: `test_ims_activation.py`,
    activation settings on both services and restart; the screen must show **ON**.
 8. Watch the first real pickup deduct once and the first return held for receipt
    (section 9 proofs). Rollback: `IMS_SHIPMENT_STOCK_ENABLED=false` on both.
+
+## 13. Vercel "Courier Stock Automation" page (10 December 2026)
+
+Symptom on https://ayushwellness-oms.vercel.app/ims/shipment-stock: automation OFF
+with five configuration messages, and "Something went wrong: timeout of 15000ms
+exceeded" next to a 401 in the browser.
+
+### 13.1 What the page showed was correct
+
+The five messages are the Render API's own settings, not a Vercel problem and
+not a fault. Production has none of the `IMS_SHIPMENT_STOCK_*` settings set, which
+is the required state until activation is separately approved. The page is
+served by Vercel, but the stock settings are read by the **API on Render**.
+Local showed ON only because the local start script sets test values for that one
+process (`LOCAL-TEST-ONLY`). Vercel needs no stock settings.
+
+### 13.2 The 401 and the timeout (root cause)
+
+* **401** is the normal expiry of the 15-minute access token (`JWT_ACCESS_TOKEN_EXPIRE=900`).
+  Unauthenticated calls to every stock endpoint return `401 Missing bearer token`
+  as designed, and CORS allows the Vercel origin. The browser client
+  (`apps/web/lib/api-client.ts`) answers a 401 by refreshing the token and
+  repeating the request, so a 401 normally shows in the network tab and then
+  disappears. Authentication was not weakened or changed.
+* **Timeout** is the request that is repeated: `GET /api/v1/ims/shipment-stock/activity`.
+  On the live data it needed 30 seconds from a laptop (about 11 to 15 seconds of
+  database time), and the browser gives up after 15. Measured on the hosted
+  database (read-only; 23,190 shipments, 296,356 shipment events, 457,041 webhook
+  deliveries, 1.2 GB):
+  1. All 47,609 deliveries needing review (30,698 failed and 16,911 unmatched for
+     Shiprocket, 5,925 failed for Shopify; almost all older than 30 days) were read
+     into the application only to be counted and grouped per AWB.
+  2. "Latest 50 webhook deliveries" sorted the whole table: 3.4 s (no index on `received_at`).
+  3. "Latest 50 courier events" sorted the whole table: 5.2 s (no index on `created_at`).
+  `/status` is fast, which is why the configuration messages appeared and only the
+  activity panels failed.
+
+### 13.3 Fixes (local, uncommitted)
+
+| File | Change |
+|---|---|
+| `apps/api/app/services/courier_activity_service.py` | Review list grouped in the database; only the page and three counts leave it (`_open_groups`) |
+| `apps/api/alembic/versions/a9d3f5b7c1e2_courier_page_sort_indexes.py` (new) | Two indexes, built `CONCURRENTLY`; additive. **Not applied anywhere hosted** |
+| `apps/api/app/models/integration.py`, `app/models/shipment.py` | The same two indexes declared on the models |
+| `apps/web/services/ims-shipment-stock.ts` | The activity call may take the report time (90 s) instead of 15 s |
+| `apps/api/tests/test_courier_activity_grouping.py` (new) | Grouping, counts, paging; SQLite and PostgreSQL |
+| `docs/inventory/real-stock-automation-go-live.md` | G9 and this section |
+
+Without the migration the page still works (code change and 90 s limit) but is
+slower; with it, the two sorts become index reads. Deploying the code first is
+safe: the new code checks that its tables exist and reports "run migrations"
+instead of failing.
+
+### 13.4 Environment variables by service (values never recorded here)
+
+`=` means API and worker must hold the identical value (each reports a fingerprint
+to the database and stock does not move unless they agree).
+
+| Variable | Vercel (web) | Render API | Render worker | Now | At activation |
+|---|---|---|---|---|---|
+| `NEXT_PUBLIC_API_URL` | **yes** (build time; currently the Render API) | - | - | set | same; changing it needs a redeploy |
+| `NEXT_PUBLIC_PREVIEW_API_HOST` | previews only | - | - | n/a | n/a |
+| `DATABASE_URL` | - | yes | yes = same database | set | same |
+| `REDIS_URL` | - | yes | yes | set | same |
+| `JWT_SECRET` | - | yes | yes | set | same |
+| `CORS_ORIGINS` (must include the Vercel origin) | - | yes (preflight checked OK) | - | set | same |
+| `SHIPROCKET_PICKUP_LOCATION` | - | `warehouse` | `warehouse` | owner confirmed on both | same |
+| `SHIPROCKET_EMAIL`, `SHIPROCKET_PASSWORD` | - | yes | yes | set | same |
+| `SHIPROCKET_WEBHOOK_SECRET` | - | yes | yes | set | same |
+| NimbusPost webhook secret | - | yes | yes | set | same |
+| `COURIER_TRACKING_INGESTION_ENABLED` | - | `true` = | `true` = | on (page shows ON) | `true` |
+| `SHOPIFY_LIVE_MODE` | - | `false` = | `false` = | verify | `false` |
+| `OMS_BOX_INVENTORY_AUTOMATION_ENABLED` | - | `false` = | `false` = | off (page shows OFF) | `false` |
+| `IMS_SHIPMENT_STOCK_ENABLED` | - | `false` | `false` | unset (default false) | `true` = |
+| `IMS_SHIPMENT_STOCK_COUNT_AT` | - | empty | empty | unset | the real count time, `+05:30`, after the last stock entry = |
+| `IMS_SHIPMENT_STOCK_START_AT` | - | empty | empty | unset | not before COUNT_AT, not in the future = |
+| `IMS_SHIPMENT_STOCK_COUNT_REFERENCE` | - | empty | empty | unset | the signed count sheet number = |
+| `IMS_SHIPMENT_STOCK_TRACKING_MODE_VERIFIED` | - | `false` | `false` | unset | `true` after the tracking-only observation = |
+| `SHIPROCKET_TRACKING_SCHEDULE_ENABLED` | - | - | separate approval | unset | separate |
+
+Missing today and not needed until activation: the five `IMS_SHIPMENT_STOCK_*`
+settings (they belong on the Render **API and worker**, never Vercel). Do not set
+them to invented values: the count time, the signed count reference, the start time
+and the tracking-verification approval must come from the people who did those things.
+
+### 13.5 Architecture verified
+
+| Item | Finding | How verified |
+|---|---|---|
+| Frontend API URL | `https://ayushwellness-oms.onrender.com/api/v1` | Read from the public Vercel JavaScript |
+| API target | Render (uvicorn behind Cloudflare), `environment: production` | `/health` response and headers |
+| Worker target | Render worker service per `render.yaml` | Not observable from outside: check the Render dashboard |
+| Database | The hosted `ayushwellness_oms` PostgreSQL I read; its newest webhook was 1.5 minutes old and 2,790 arrived in 24 hours, so the live API writes to it | Read-only timestamps (no credentials or rows printed) |
+| API version | Runs the new code (the `COUNT_AT` message exists only in it) | Page content |
+| Worker version / same settings | Unknown | Render dashboard: Events, Environment, `courier_controls` log line |
+| Database schema | At `d2f6b8a1c4e7`; five migrations pending including `a9d3f5b7c1e2` | Read-only |
+
+### 13.6 Manual actions needed (nothing was changed on any hosted service)
+
+1. Review and commit the changes above, then push (your approval).
+2. Back up the hosted database (outside the repository), then, from a trusted
+   shell with the hosted `DATABASE_URL` set privately: `alembic upgrade head`.
+   Expect `a9d3f5b7c1e2` among the five migrations; the index builds do not block
+   writes. If one is interrupted, drop the invalid index and run it again.
+3. Redeploy the **Render API and worker** from the same commit. Vercel needs a
+   new deployment only for the web change (activity timeout); its variables stay as they are.
+4. Leave every `IMS_SHIPMENT_STOCK_*` setting and `OMS_BOX_INVENTORY_AUTOMATION_ENABLED` off.
+
+### 13.7 Verification after deployment
+
+1. Open the page with a fresh sign-in: the Activity tab loads without "Something
+   went wrong" in well under 15 seconds, and still says automation is OFF with the
+   five messages (that is correct until activation).
+2. Network tab: `/status` and `/activity` return 200. A single earlier 401 followed
+   by a 200 refresh is normal after 15 minutes idle.
+3. `/health` returns `production`; the Render API and worker logs show
+   `courier_controls` with `warehouse_402_stock_enabled: false` and
+   `oms_box_inventory: false`.
+4. Read-only SQL: both indexes exist and are valid
+   (`select indexname from pg_indexes where indexname in ('ix_webhook_events_received_at_id','ix_shipment_events_created_at_event_timestamp')`).
+
+### 13.8 Remaining blockers
+
+* Section 12 (SKU conversions, demo stock, physical count reference, approvals) is unchanged.
+* 47,609 historical deliveries sit in "needs review" (mostly failures older than
+  30 days from database errors and unmatched Shiprocket orders). Decide whether
+  staff should dismiss that backlog; I did not touch it.
+* The worker's deployed version and settings could not be verified from here.
