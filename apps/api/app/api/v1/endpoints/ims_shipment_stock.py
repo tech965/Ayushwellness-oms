@@ -385,6 +385,28 @@ async def approve_sku_rule(
     return ApiResponse(data={"sku": body.sku.strip()})
 
 
+@router.get("/sku-rules/verified-table", response_model=ApiResponse[dict])
+async def verified_table(
+    session: AsyncSession = Depends(get_db),
+    user: User = Depends(require_permission(READ)),
+) -> ApiResponse[dict]:
+    """The business-verified SKU table and what applying it would approve. Read-only."""
+    return ApiResponse(data=await ShipmentStockService(session, user).verified_table_plan())
+
+
+@router.post("/sku-rules/verified-table", response_model=ApiResponse[dict])
+async def apply_verified_table(
+    body: s.ApplyVerifiedTableRequest,
+    session: AsyncSession = Depends(get_db),
+    user: User = Depends(require_permission(MANAGE)),
+) -> ApiResponse[dict]:
+    """Approve the verified table's conversions for products whose stock unit is
+    unambiguous. Held products and existing rules are not changed."""
+    if not body.confirmed:
+        raise ValidationError("Confirm that the verified SKU table should be applied.")
+    return ApiResponse(data=await ShipmentStockService(session, user).apply_verified_table())
+
+
 @router.post("/sku-rules/revoke", response_model=ApiResponse[dict])
 async def revoke_sku_rule(
     body: s.RevokeSkuRuleRequest,

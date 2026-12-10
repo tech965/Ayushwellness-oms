@@ -292,12 +292,14 @@ export interface CourierDayRow {
   ofd_at: string | null
   rto_delivered_at: string | null
   lines: { product: string; sku: string | null; ordered_quantity: number; in_this_parcel: number | null; sku_mapped: boolean }[]
+  /** Units this parcel should move, from the business-verified SKU table. Never applied by itself. */
+  expected: { product: string; unit: string; units: number }[]
   deducted: CourierDayMovement[]
   added: CourierDayMovement[]
   stock_status: CourierDayStockStatus
   stock_reason: string | null
   unmapped_skus: string[]
-  issues: ("no_order_lines" | "empty_sku" | "sku_not_mapped" | "multi_parcel_order")[]
+  issues: ("no_order_lines" | "empty_sku" | "sku_not_mapped" | "multi_parcel_order" | "not_in_sku_table")[]
   parcels_for_order: number
   looks_like_test_data: boolean
 }
@@ -466,4 +468,21 @@ export interface ReplayResult {
   skipped: number
   reason: string | null
   shipment_id: string | null
+}
+
+export interface VerifiedTableEntry {
+  sku: string
+  product: string
+  category: string
+  unit: string
+  units_per_sale: number
+  stock_sku: string
+  stock_item_id: string | null
+  state: "ready" | "approved" | "held" | "different_rule"
+  reason: string | null
+}
+
+export interface VerifiedTablePlan {
+  items: VerifiedTableEntry[]
+  counts: Partial<Record<VerifiedTableEntry["state"], number>>
 }

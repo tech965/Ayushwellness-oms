@@ -12,6 +12,7 @@ const state = vi.hoisted(() => ({
   historyData: null as Record<string, unknown> | null,
   summary: null as Record<string, unknown> | null,
   courierDay: vi.fn(),
+  applyTable: vi.fn(),
   permissions: ["ims.read", "ims.stock.write", "ims.manage"],
   oldApi: false,
   detail: null as Record<string, unknown> | null,
@@ -70,6 +71,7 @@ vi.mock("@/services/ims-shipment-stock", () => ({
         event_at: "2026-12-10T05:00:00+00:00", ofd_at: ofd ? "2026-12-10T05:00:00+00:00" : null,
         rto_delivered_at: ofd ? null : "2026-12-10T05:00:00+00:00",
         lines: [{ product: "Herbal Masala Paan", sku: "AW-HM-PN-60", ordered_quantity: 2, in_this_parcel: null, sku_mapped: !ofd }],
+        expected: [{ product: "Paan Flavour", unit: "Outer", units: 2 }],
         deducted: ofd ? [] : [{ product: "Herbal Masala", sku: "AW-HM-PN-60", quantity: 2, count_unit: "Pouch", at: null }],
         added: [],
         stock_status: ofd ? "no_movement" : "rto_awaiting_receipt", stock_reason: null,
@@ -150,6 +152,15 @@ vi.mock("@/services/ims-shipment-stock", () => ({
       { sku: "SKU-Z", variant_title: null, approved: false, components: [] },
     ]),
   useApproveSkuRule: () => mutation(state.approve),
+  useVerifiedTable: () =>
+    query({
+      counts: { ready: 34, held: 9, approved: 0 },
+      items: [
+        { sku: "AW-SG-GM-60", product: "Sleep Gummies (30)", category: "x", unit: "Jar", units_per_sale: 2, stock_sku: "AW-SG-GM-30", stock_item_id: "i", state: "ready", reason: null },
+        { sku: "AW-HM-PN-60", product: "Paan Flavour", category: "x", unit: "Outer", units_per_sale: 1, stock_sku: "AW-HM-PN-60", stock_item_id: null, state: "held", reason: "Stock unit not confirmed" },
+      ],
+    }),
+  useApplyVerifiedTable: () => mutation(state.applyTable),
   useRevokeSkuRule: () => mutation(state.revoke),
 }))
 vi.mock("@/lib/auth-context", () => ({
@@ -210,6 +221,7 @@ describe("Shipment Stock page", () => {
         deductions: { entries: 0, units: 0 }, additions: { entries: 0, units: 0 }, unmatched_awbs: 3 },
     }
     state.courierDay.mockReset()
+    state.applyTable.mockReset()
     state.oldApi = false
     state.permissions = ["ims.read", "ims.stock.write", "ims.manage"]
     state.detail = detail()
@@ -331,6 +343,7 @@ describe("Shipment Stock page", () => {
     const user = userEvent.setup()
     renderWithProviders(<ShipmentStockPage />)
     await user.click(screen.getByRole("tab", { name: "Inventory History" }))
+    await user.click(screen.getByRole("radio", { name: "All inventory movements" }))
     const rows = screen.getAllByRole("row")
     expect(rows[0]).toHaveTextContent("Movement")
     expect(rows[1]).toHaveTextContent("#A9")
@@ -352,6 +365,7 @@ describe("Shipment Stock page", () => {
     const user = userEvent.setup()
     renderWithProviders(<ShipmentStockPage />)
     await user.click(screen.getByRole("tab", { name: "Inventory History" }))
+    await user.click(screen.getByRole("radio", { name: "All inventory movements" }))
     expect(state.history.mock.calls.at(-1)?.[0]).toMatchObject({ q: "", page: 1, page_size: 25 })
     await user.type(screen.getByPlaceholderText("Search order, AWB, product or SKU"), "NPAWB1")
     await vi.waitFor(() => expect(state.history.mock.calls.at(-1)?.[0]).toMatchObject({ q: "NPAWB1", page: 1 }))
@@ -373,10 +387,10 @@ describe("Shipment Stock page", () => {
     const user = userEvent.setup()
     renderWithProviders(<ShipmentStockPage />)
     await user.click(screen.getByRole("tab", { name: "Inventory History" }))
-    await user.click(screen.getByRole("radio", { name: "Today's OFD shipments" }))
+    await user.click(screen.getByRole("radio", { name: "Today's OFD" }))
     expect(state.courierDay.mock.calls.at(-1)?.[0]).toMatchObject({ status: "ofd", page: 1 })
     const row = screen.getAllByRole("row")[1]
-    for (const text of ["#OFD1", "OFDAWB1", "Shiprocket", "Out for delivery", "AW-HM-PN-60 × 2", "No stock movement", "SKU not mapped"])
+    for (const text of ["#OFD1", "OFDAWB1", "Shiprocket", "Out for delivery", "AW-HM-PN-60 × 2", "2 Outer Paan Flavour", "No stock movement", "No stock rule"])
       expect(row).toHaveTextContent(text)
     const lost = screen.getByRole("region", { name: "AWBs not found in the OMS" })
     expect(lost).toHaveTextContent("LOSTAWB9")
@@ -387,7 +401,7 @@ describe("Shipment Stock page", () => {
     const user = userEvent.setup()
     renderWithProviders(<ShipmentStockPage />)
     await user.click(screen.getByRole("tab", { name: "Inventory History" }))
-    await user.click(screen.getByRole("radio", { name: "Today's RTO Delivered shipments" }))
+    await user.click(screen.getByRole("radio", { name: "Today's RTO Delivered" }))
     expect(state.courierDay.mock.calls.at(-1)?.[0]).toMatchObject({ status: "rto_delivered" })
     const row = screen.getAllByRole("row")[1]
     expect(row).toHaveTextContent("RTO delivered")
@@ -396,11 +410,34 @@ describe("Shipment Stock page", () => {
     expect(screen.queryByRole("region", { name: "AWBs not found in the OMS" })).toBeNull()
   })
 
+  it("opens Inventory History on today's shipments, OFD and RTO Delivered together", async () => {
+    const user = userEvent.setup()
+    renderWithProviders(<ShipmentStockPage />)
+    await user.click(screen.getByRole("tab", { name: "Inventory History" }))
+    expect(screen.getByRole("radio", { name: "Today's shipments" })).toHaveAttribute("aria-checked", "true")
+    expect(state.courierDay.mock.calls.at(-1)?.[0]).toMatchObject({ status: undefined, page: 1 })
+    expect(screen.getByText(/automation is OFF, so nothing is recorded automatically yet/)).toBeInTheDocument()
+  })
+
+  it("applies the verified SKU table only after confirmation, and shows what is held", async () => {
+    const user = userEvent.setup()
+    renderWithProviders(<ShipmentStockPage />)
+    await goMore(user, "SKU conversions")
+    const box = screen.getByRole("region", { name: "Verified SKU table" })
+    expect(box).toHaveTextContent("34 ready to approve")
+    expect(box).toHaveTextContent("AW-HM-PN-60: Stock unit not confirmed")
+    await user.click(within(box).getByRole("button", { name: "Approve 34 conversions" }))
+    expect(state.applyTable).not.toHaveBeenCalled()
+    await user.click(screen.getByRole("button", { name: "Approve" }))
+    expect(state.applyTable).toHaveBeenCalledTimes(1)
+  })
+
   it("says so plainly when there are no inventory movements yet", async () => {
     state.historyData = { items: [], total_items: 0, totals: { deducted_units: 0, added_units: 0 }, page: 1, page_size: 25 }
     const user = userEvent.setup()
     renderWithProviders(<ShipmentStockPage />)
     await user.click(screen.getByRole("tab", { name: "Inventory History" }))
+    await user.click(screen.getByRole("radio", { name: "All inventory movements" }))
     expect(screen.getByText("No inventory movements recorded yet.")).toBeInTheDocument()
   })
 

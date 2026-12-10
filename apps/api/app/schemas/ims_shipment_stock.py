@@ -81,6 +81,10 @@ class ApproveSkuRuleRequest(_Strict):
     note: str | None = Field(default=None, max_length=500)
 
 
+class ApplyVerifiedTableRequest(_Strict):
+    confirmed: bool = False
+
+
 class RevokeSkuRuleRequest(_Strict):
     sku: str = Field(min_length=1, max_length=120)
 
