@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { screen } from "@testing-library/react"
+import { render, screen } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 
 import { renderWithProviders } from "@/test-utils/render-with-providers"
 import { ProcessShipmentDialog } from "@/components/fulfillment/process-shipment-dialog"
+import { DemoProvider } from "@/lib/demo-context"
+import { DEMO_SESSION_KEY } from "@/lib/demo-fixtures"
 import type { ProcessExistingShipmentResult } from "@/types/shipment"
 
 const READY_TO_SHIP_URL = "https://app.shiprocket.in/seller/orders/readytoship"
@@ -107,6 +109,22 @@ describe("ProcessShipmentDialog", () => {
     expect(String(openedUrl)).not.toContain("?")
     expect(String(openedUrl)).not.toContain("order_ids")
     expect(clipboardSpy).not.toHaveBeenCalled()
+  })
+
+  it("never opens the real Shiprocket page in demo mode -- shows a toast instead", async () => {
+    setUp()
+    window.sessionStorage.setItem(DEMO_SESSION_KEY, "1")
+    const user = userEvent.setup()
+    render(
+      <DemoProvider>
+        <ProcessShipmentDialog open onOpenChange={vi.fn()} isPending={false} result={result()} />
+      </DemoProvider>
+    )
+
+    await user.click(screen.getByRole("button", { name: /^Open Shiprocket Ready to Ship$/i }))
+
+    expect(openSpy).not.toHaveBeenCalled()
+    window.sessionStorage.removeItem(DEMO_SESSION_KEY)
   })
 
   it("renders nothing when closed", () => {

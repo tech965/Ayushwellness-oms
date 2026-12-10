@@ -2,6 +2,7 @@
 
 import * as React from "react"
 import { ExternalLink } from "lucide-react"
+import { toast } from "sonner"
 
 import { Button } from "@/components/ui/button"
 import {
@@ -12,6 +13,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
+import { useDemoMode } from "@/lib/demo-context"
 import { SHIPROCKET_READY_TO_SHIP_URL } from "@/lib/shiprocket"
 import type { ProcessExistingShipmentResult } from "@/types/shipment"
 
@@ -45,7 +47,13 @@ export function ProcessShipmentDialog({
   isPending,
   result,
 }: ProcessShipmentDialogProps) {
+  const { isActive: isDemoActive } = useDemoMode()
+
   function openReadyToShip() {
+    if (isDemoActive) {
+      toast.info("Demo mode: this would open Shiprocket's Ready to Ship page. No real page is opened.")
+      return
+    }
     window.open(SHIPROCKET_READY_TO_SHIP_URL, "_blank", "noopener,noreferrer")
   }
 

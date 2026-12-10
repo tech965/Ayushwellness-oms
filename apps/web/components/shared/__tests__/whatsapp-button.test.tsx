@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { screen } from "@testing-library/react"
+import { render, screen } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 
+import { TooltipProvider } from "@/components/ui/tooltip"
 import { WhatsAppButton } from "@/components/shared/whatsapp-button"
+import { DemoProvider } from "@/lib/demo-context"
+import { DEMO_SESSION_KEY } from "@/lib/demo-fixtures"
 import { renderWithProviders } from "@/test-utils/render-with-providers"
 
 describe("WhatsAppButton", () => {
@@ -55,6 +58,24 @@ describe("WhatsAppButton", () => {
     const [url] = openSpy.mock.calls[0]
     expect(url).toBe("https://wa.me/919991234567")
     expect(url).not.toContain("9191")
+  })
+
+  it("never opens a real WhatsApp chat in demo mode -- shows a toast instead", async () => {
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null)
+    window.sessionStorage.setItem(DEMO_SESSION_KEY, "1")
+    const user = userEvent.setup()
+
+    render(
+      <DemoProvider>
+        <TooltipProvider>
+          <WhatsAppButton phone="+916304824438" />
+        </TooltipProvider>
+      </DemoProvider>
+    )
+    await user.click(screen.getByRole("button", { name: "Open WhatsApp chat with customer" }))
+
+    expect(openSpy).not.toHaveBeenCalled()
+    window.sessionStorage.removeItem(DEMO_SESSION_KEY)
   })
 
   it("renders nothing (never a broken link) when the phone number is missing", () => {
