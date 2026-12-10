@@ -13,7 +13,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, exists, func, or_, select
+from sqlalchemy import String, and_, case, cast, exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -184,29 +184,79 @@ async def _waiting_parcels(session: AsyncSession, page: int, *conditions: Any) -
     }
 
 
-async def _open_by_awb(session: AsyncSession) -> list[dict[str, Any]]:
-    """Deliveries needing review, one entry per courier and AWB, newest first."""
-    rows = (
+async def _open_groups(
+    session: AsyncSession, page: int
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Deliveries needing review, one entry per courier and AWB (newest first).
+
+    Grouped in the database. A busy account has tens of thousands of failed or
+    unmatched deliveries (47,609 on the live data); reading every one into the
+    application to count them made this page take over 30 seconds, longer than
+    the browser waits. Only the requested page and three counts leave the database.
+
+    Returns (the page: id of the newest delivery and how many there are for that
+    AWB, counts: groups / failed / stale)."""
+    key = func.coalesce(
+        func.nullif(WebhookEvent.external_resource_id, ""), cast(WebhookEvent.id, String)
+    )
+    by_group = (Integration.code, key)
+    ranked = (
+        select(
+            WebhookEvent.id.label("id"),
+            WebhookEvent.status.label("status"),
+            WebhookEvent.received_at.label("received_at"),
+            func.row_number()
+            .over(
+                partition_by=by_group, order_by=(WebhookEvent.received_at.desc(), WebhookEvent.id)
+            )
+            .label("rn"),
+            func.count().over(partition_by=by_group).label("n"),
+        )
+        .join(Integration, Integration.id == WebhookEvent.integration_id)
+        .where(Integration.code.in_(list(COURIERS)), needs_action_condition())
+        .subquery()
+    )
+    newest = (
+        select(ranked.c.id, ranked.c.status, ranked.c.received_at, ranked.c.n)
+        .where(ranked.c.rn == 1)
+        .subquery()
+    )
+    total, failed, stale = (
         await session.execute(
             select(
-                WebhookEvent.id,
-                Integration.code,
-                WebhookEvent.external_resource_id,
-                WebhookEvent.status,
-            )
-            .join(Integration, Integration.id == WebhookEvent.integration_id)
-            .where(Integration.code.in_(list(COURIERS)), needs_action_condition())
-            .order_by(WebhookEvent.received_at.desc(), WebhookEvent.id)
+                func.count(),
+                func.coalesce(
+                    func.sum(case((newest.c.status == WebhookEventStatus.FAILED, 1), else_=0)), 0
+                ),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (
+                                newest.c.status.in_(
+                                    (WebhookEventStatus.RECEIVED, WebhookEventStatus.PROCESSING)
+                                ),
+                                1,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ),
+            ).select_from(newest)
+        )
+    ).one()
+    rows = (
+        await session.execute(
+            select(newest.c.id, newest.c.n)
+            .order_by(newest.c.received_at.desc(), newest.c.id)
+            .offset((page - 1) * PAGE_SIZE)
+            .limit(PAGE_SIZE)
         )
     ).all()
-    groups: dict[tuple, dict[str, Any]] = {}
-    for event_id, code, resource, status in rows:
-        key = (code, resource or str(event_id))
-        if key in groups:
-            groups[key]["deliveries"] += 1
-        else:
-            groups[key] = {"id": event_id, "status": status, "deliveries": 1}
-    return list(groups.values())
+    return (
+        [{"id": event_id, "deliveries": n} for event_id, n in rows],
+        {"groups": int(total), "failed": int(failed), "stale": int(stale)},
+    )
 
 
 async def activity(
@@ -263,8 +313,7 @@ async def activity(
     )
 
     recent = (await session.execute(_deliveries().limit(LIMIT))).all()
-    groups = await _open_by_awb(session)
-    shown = groups[(unmatched_page - 1) * PAGE_SIZE : unmatched_page * PAGE_SIZE]
+    shown, group_counts = await _open_groups(session, unmatched_page)
     details = {
         event.id: (event, code)
         for event, code in (
@@ -274,12 +323,8 @@ async def activity(
         ).all()
     }
     unmatched = [{**_delivery(*details[g["id"]]), "deliveries": g["deliveries"]} for g in shown]
-    failed = sum(1 for g in groups if g["status"] == WebhookEventStatus.FAILED)
-    stale = sum(
-        1
-        for g in groups
-        if g["status"] in (WebhookEventStatus.RECEIVED, WebhookEventStatus.PROCESSING)
-    )
+    failed = group_counts["failed"]
+    stale = group_counts["stale"]
 
     kinds = dict(
         (
@@ -314,10 +359,10 @@ async def activity(
             "needs_review": states.get(STOCK_NEEDS_REVIEW, 0),
             "pending_contents": pending_contents["total"],
             "pending_returns": pending_returns["total"],
-            "unmatched": len(groups) - failed - stale,
+            "unmatched": group_counts["groups"] - failed - stale,
             "failed": failed,
             "stale": stale,
-            "open_deliveries": len(groups),
+            "open_deliveries": group_counts["groups"],
             "duplicates_7_days": duplicates,
             "other_source_events": other_events,
         },

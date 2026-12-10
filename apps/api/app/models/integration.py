@@ -182,6 +182,9 @@ class WebhookEvent(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         UniqueConstraint(
             "integration_id", "external_event_id", name="uq_webhook_events_integration_external"
         ),
+        # "Latest deliveries" without sorting the whole table (it holds hundreds of
+        # thousands of rows). Created by migration a9d3f5b7c1e2.
+        Index("ix_webhook_events_received_at_id", text("received_at DESC"), "id"),
     )
 
     integration_id: Mapped[uuid.UUID] = mapped_column(

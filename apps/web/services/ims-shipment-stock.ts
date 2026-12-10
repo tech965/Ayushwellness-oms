@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 
-import { apiClient } from "@/lib/api-client"
+import { apiClient, REPORT_TIMEOUT_MS } from "@/lib/api-client"
 import type { ApiResponse } from "@/types/api"
 import type {
   CourierActivity,
@@ -22,8 +22,8 @@ import type {
 
 const BASE = "/ims/shipment-stock"
 
-async function get<T>(url: string, params?: Record<string, string | number>): Promise<T> {
-  const res = await apiClient.get<ApiResponse<T>>(`${BASE}${url}`, { params })
+async function get<T>(url: string, params?: Record<string, string | number>, timeout?: number): Promise<T> {
+  const res = await apiClient.get<ApiResponse<T>>(`${BASE}${url}`, { params, timeout })
   if (res.data.data === null) throw new Error("Empty response")
   return res.data.data
 }
@@ -158,7 +158,9 @@ export const useReconcileRto = (receiptId: string) =>
 export const useCourierActivity = (pages: { unmatched_page: number; contents_page: number; returns_page: number }) =>
   useQuery({
     queryKey: ["ims", "shipment-stock", "activity", pages],
-    queryFn: () => get<CourierActivity>("/activity", pages),
+    // Reads whole webhook and event tables: allowed the report time, not the 15 s default
+    // (on the live data it took 30+ seconds before it was grouped in the database).
+    queryFn: () => get<CourierActivity>("/activity", pages, REPORT_TIMEOUT_MS),
     placeholderData: (p) => p,
     refetchInterval: 60_000,
     retry: false,
