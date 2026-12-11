@@ -20,7 +20,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tests.conftest import _TestSessionLocal
-from tests.ims_shipment_stock_helpers import START, World, activate
+from tests.ims_shipment_stock_helpers import START, World, activate, hold_automatic_rto
 
 pytestmark = pytest.mark.asyncio
 
@@ -57,6 +57,7 @@ async def travel(w: World, awb: str, *codes: str, first_hour: float = 24) -> Non
 @pytest.fixture(autouse=True)
 def _active(monkeypatch):
     activate(monkeypatch)
+    hold_automatic_rto(monkeypatch)
 
 
 @pytest.fixture
@@ -129,7 +130,7 @@ async def test_only_rto_delivered_asks_for_receipt_and_only_staff_restore(world:
 
     await send(world.db, awb, "RT-DL", 90)
     await send(world.db, awb, "RT-DL", 90)
-    assert await world.status(shipment_id) == ("awaiting_return_verification", None)
+    assert await world.status(shipment_id) == ("awaiting_return_verification", "rto_time_unproven")
     assert await world.balance("SKU-A") == 88  # courier status alone restores nothing
     assert (await world.db.execute(select(RTO))).scalar_one().source_system == "nimbuspost"
     # A new request: the rejected one above rolled its session back.

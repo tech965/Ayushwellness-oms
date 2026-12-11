@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
-import uuid
 import pathlib
+import uuid
 
 import pytest
 from app.models.audit_log import AuditLog

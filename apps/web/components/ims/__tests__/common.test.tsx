@@ -54,6 +54,7 @@ describe("IMS helpers", () => {
       "/ims/shipment-stock",
       "/ims/skus",
       "/ims/delivery-report",
+      "/ims/distributor-dispatch",
     ])
   })
 })

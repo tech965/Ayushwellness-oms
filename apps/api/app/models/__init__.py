@@ -45,6 +45,11 @@ from app.models.ims import (
     ImsTransferLine,
     ImsUnitConversion,
 )
+from app.models.ims_dispatch import (
+    ImsDistributorDispatch,
+    ImsDistributorDispatchInvoice,
+    ImsDistributorDispatchLine,
+)
 from app.models.ims_sku import ImsSku
 from app.models.ims_stock_activation import ImsStockActivationState
 from app.models.ims_rto import ImsRtoReceipt, ImsRtoReceiptLine, ImsRtoReconciliation
@@ -118,6 +123,9 @@ __all__ = [
     "InventoryMovement",
     "ImsAdjustment",
     "ImsBalance",
+    "ImsDistributorDispatch",
+    "ImsDistributorDispatchInvoice",
+    "ImsDistributorDispatchLine",
     "ImsExternalParty",
     "ImsItem",
     "ImsLedger",

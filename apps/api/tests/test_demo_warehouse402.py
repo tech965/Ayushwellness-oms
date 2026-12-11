@@ -18,15 +18,21 @@ async def test_demo_movements_reconcile_and_stay_isolated(db_session):
     stock = [(s["masala"], s["gummy"]) for s in result["steps"]]
     assert stock[0] == stock[1] == (100, 50)  # confirming contents moves nothing
     assert stock[2] == (98, 47)  # one 120-pack = 2 Outer; 3 Jar
-    assert stock[3:9] == [(96, 47)] * 6  # second order, duplicates, sweep, delivered, RTO scans
-    assert stock[9] == (97, 50)  # only the sellable units come back
-    assert stock[10:14] == [(97, 50)] * 4  # refused again and the held cases
-    assert stock[14] == (97, 50)  # deactivated SKU held
-    assert stock[15] == (97, 49)  # reactivated: deducted once
-    assert stock[16:18] == [(97, 46), (97, 44)]  # split order: each parcel its own quantity
-    assert stock[18] == (95, 44)  # partial fulfilment: 2 of 6
-    assert stock[19:21] == [(95, 44)] * 2  # ambiguous and unmatched parcels move nothing
-    assert stock[21] == (95, 45)  # damaged and missing do not come back
+    assert stock[3:8] == [(96, 47)] * 5  # second order, duplicates, sweep, delivered, RTO scans
+    # RTO Delivered credits the deducted units back, once, with no staff step.
+    assert stock[8:13] == [(98, 50)] * 5  # refused again and the held cases
+    # E: one Shopify fulfilment lists two AWBs, so the order's contents are not
+    # this parcel's: held, nothing deducted (never the whole order against one AWB).
+    assert stock[13] == (98, 50)
+    assert stock[14] == (98, 50)  # deactivated SKU held
+    assert stock[15] == (98, 49)  # reactivated: deducted once
+    assert stock[16:18] == [(98, 46), (98, 44)]  # split order: each parcel its own quantity
+    assert stock[18] == (96, 44)  # partial fulfilment: 2 of 6
+    # I: its own order has the one AWB, so it deducts 1 Jar. J: no fulfilment
+    # lists its AWB, so its contents are unconfirmed and it is held.
+    assert stock[19:21] == [(96, 43), (96, 43)]
+    assert stock[21] == (96, 46)  # G first parcel RTO Delivered: its own 3 Jar come back
+    assert stock[22] == (96, 46)  # a staff receipt after that is refused
 
     by_step = {s["step"].split(":")[0]: s for s in result["steps"]}
     assert by_step["Scheduled sweep run twice"]["failures"] == 0
@@ -43,12 +49,13 @@ async def test_demo_movements_reconcile_and_stay_isolated(db_session):
             ("#DEMO-A", "DEMO-MASALA-60", -2),
             ("#DEMO-B", "DEMO-MASALA-60", -2),
             ("#DEMO-A", "DEMO-GUMMY-30", 3),
-            ("#DEMO-A", "DEMO-MASALA-60", 1),
+            ("#DEMO-A", "DEMO-MASALA-60", 2),
+            ("#DEMO-G", "DEMO-GUMMY-30", 3),
             ("#DEMO-F", "DEMO-GUMMY-30", -1),
             ("#DEMO-G", "DEMO-GUMMY-30", -3),
             ("#DEMO-G", "DEMO-GUMMY-30", -2),
             ("#DEMO-H", "DEMO-MASALA-60", -2),
-            ("#DEMO-G", "DEMO-GUMMY-30", 1),
+            ("#DEMO-I", "DEMO-GUMMY-30", -1),
         ]
     )
     # Every courier movement carries warehouse, order, AWB, event and its time.

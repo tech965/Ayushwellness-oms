@@ -4,17 +4,19 @@ Rules (see docs/inventory/warehouse-402-shipment-stock.md):
 
 * OFF unless `activation_blockers` is empty. While off, the tracking pipeline
   never reaches the database through this module.
-* Deduct once, on a persisted, courier-timed PICKUP event (the courier has
-  taken the parcel; else the first courier-timed Out for Delivery), only the
-  staff-confirmed contents of that AWB, converted by approved SKU rules. All
-  products of a shipment move together or not at all.
-* Out for Delivery with a courier time is the fallback trigger when no pickup
-  scan exists; it can never deduct a second time. In transit or Delivered with
-  neither scan, an unrecognised status and every doubtful case deduct nothing;
-  they are flagged for a person.
-* RTO DELIVERED never restores stock. It only asks warehouse staff to confirm
-  what was received; `confirm_return` restores the sellable part, never more
-  than was deducted, into warehouse 402.
+* Deduct once, ONLY on a persisted, courier-timed PICKED UP event at or after
+  the start time (IMS_SHIPMENT_STOCK_START_AT), only the confirmed contents of
+  that AWB, converted by approved SKU rules. All products of a shipment move
+  together or not at all.
+* Out for Delivery, Delivered, shipment creation and AWB assignment never
+  deduct. A parcel that left without a pickup scan, an unrecognised status and
+  every doubtful case deduct nothing; they are held for a person.
+* A parcel picked up before the start time is never deducted.
+* RTO DELIVERED (courier-timed, at or after the start time) credits back,
+  automatically and once, exactly what was deducted for that AWB, into
+  warehouse 402 (business rule, 11 Dec 2026: no staff confirmation). A return
+  that cannot be matched safely to its deduction is held for review, and staff
+  can still record it with `confirm_return`.
 * Decisions are made from the persisted events and movements, never from
   `Shipment.current_status` alone (it only ever BLOCKS, e.g. cancelled).
 
@@ -64,6 +66,8 @@ from app.integrations.shiprocket.normalizer import (
 )
 from app.models.audit_log import AuditLog
 from app.models.auth import User
+from app.models.commerce_snapshot import CommerceOrderSnapshot
+from app.models.courier_snapshot import CourierShipmentSnapshot
 from app.models.enums import ShipmentStatus
 from app.models.ims import KIND_FINISHED, ImsBalance, ImsItem, ImsLedger
 from app.models.ims_shipment_stock import (
@@ -122,9 +126,18 @@ _LEFT_WAREHOUSE = frozenset(
         ShipmentStatus.RTO_DELIVERED,
     }
 )
-# Pickup is the preferred proof that the courier has the parcel. A courier-timed
-# Out for Delivery scan is the fallback when the pickup scan never arrived.
-_DEDUCTION_TRIGGERS = frozenset({ShipmentStatus.PICKED_UP, ShipmentStatus.OUT_FOR_DELIVERY})
+# Picked Up is the only stock trigger (business rule, 11 Dec 2026). Out for
+# Delivery or Delivered without a pickup scan is held for review, never deducted.
+_DEDUCTION_TRIGGERS = frozenset({ShipmentStatus.PICKED_UP})
+# Older parcels whose state was settled under the earlier "created before
+# activation" rule; re-evaluated under the pickup-time boundary.
+_LEGACY_NOT_ELIGIBLE = "created_before_activation"
+# Reason recorded on a parcel whose return was credited automatically.
+AUTO_RETURN = "auto_rto_credit"
+AUTO_RETURN_NOTE = "Automatic credit: courier reported RTO Delivered"
+# A stored courier time may be up to this far after the moment it was saved
+# (clock differences) and still be read as unshifted.
+_STORAGE_TOLERANCE = timedelta(minutes=2)
 _RELEVANT = _LEFT_WAREHOUSE | {ShipmentStatus.CANCELLED}
 # Documented Shiprocket wording that is known NOT to mean the courier has the
 # parcel, but has no OMS status. Anything else unmapped is held for review.
@@ -428,6 +441,19 @@ def _courier_timed(event: ShipmentEvent) -> bool:
     )
 
 
+def _maybe_shifted(event: ShipmentEvent) -> bool:
+    """True unless the event was saved after the courier time it carries. An
+    IST time wrongly stored as UTC lies 5h30 in the future when it is saved
+    promptly; a correctly stored time never lies after its own save time."""
+    saved = event.created_at
+    if saved is None:
+        return True
+    saved = saved if saved.tzinfo else saved.replace(tzinfo=UTC)
+    when = event.event_timestamp
+    when = when if when.tzinfo else when.replace(tzinfo=UTC)
+    return when > saved + _STORAGE_TOLERANCE
+
+
 def _first(scans: list[_Scan], status: ShipmentStatus) -> _Scan | None:
     found = [s for s in scans if s.status == status]
     return min(found, key=lambda s: s.event.event_timestamp) if found else None
@@ -446,6 +472,7 @@ def eligibility(scans: list[_Scan], shipment: Shipment, begin: datetime) -> tupl
     if any(
         s.event.source in SHIPROCKET_EVENT_SOURCES
         and s.event.event_timestamp - SHIPROCKET_CLOCK_MARGIN < begin
+        and _maybe_shifted(s.event)
         for s in left
     ):
         return "review", "too_close_to_start_time"
@@ -715,10 +742,6 @@ class ShipmentStockService:
         # Only a pickup timed by the courier proves the handover.
         pickup = _first([s for s in scans if s.courier_timed], ShipmentStatus.PICKED_UP)
         ofd = _first(scans, ShipmentStatus.OUT_FOR_DELIVERY)
-        # Fallback trigger: only a courier-timed Out for Delivery, and only
-        # while no pickup scan exists. A pickup arriving later finds the
-        # deduction already made and moves nothing (see the check below).
-        fallback = _first([s for s in scans if s.courier_timed], ShipmentStatus.OUT_FOR_DELIVERY)
         delivered = _first(scans, ShipmentStatus.DELIVERED)
         returned = _first(scans, ShipmentStatus.RTO_DELIVERED)
         cancelled = (
@@ -729,11 +752,16 @@ class ShipmentStockService:
         state.rto_delivered_at = returned.event.event_timestamp if returned else None
 
         # What has already moved decides first -- never the current status.
-        if any(m.movement_kind == KIND_DEDUCTION for m in await self._movements(shipment.id)):
+        moved = await self._movements(shipment.id)
+        if any(m.movement_kind == KIND_DEDUCTION for m in moved):
             if state.return_confirmed_at is not None:
-                self._set(state, STOCK_RETURN_CONFIRMED)
+                self._set(
+                    state,
+                    STOCK_RETURN_CONFIRMED,
+                    AUTO_RETURN if state.return_confirmed_by is None else None,
+                )
             elif returned:
-                self._set(state, STOCK_AWAITING_RETURN)
+                await self._auto_credit(state, shipment, returned, moved)
             elif cancelled:
                 self._set(state, STOCK_NEEDS_REVIEW, "cancelled_after_deduction")
             else:
@@ -753,18 +781,11 @@ class ShipmentStockService:
 
         begin = start_at()
         assert begin is not None  # guaranteed by is_configured()
-        # A parcel that already existed when automation was activated is never
-        # deducted automatically.
-        activated = (self.activated_at or begin).replace(microsecond=0)
-        if shipment.created_at is not None and shipment.created_at < activated:
-            self._set(state, STOCK_NOT_ELIGIBLE, "created_before_activation")
-            return
+        # The boundary is the courier's pickup time, not when the OMS record was
+        # created: a parcel picked up before the start is never deducted.
         verdict, why = eligibility(scans, shipment, begin)
         if verdict == "not_eligible":
             self._set(state, STOCK_NOT_ELIGIBLE, why)
-            return
-        if pickup is None and fallback is not None and verdict == "ok" and not cancelled:
-            await self._deduct(state, shipment, fallback, returned is not None)
             return
         if pickup is None:
             if returned:
@@ -1012,6 +1033,8 @@ class ShipmentStockService:
         )
         if linked_by_hand:
             return []
+        if await self._other_parcels_on_record(shipment):
+            return []
         items = await self._items_of_order(shipment.order_id)
         if not items or any(not (i.sku or "").strip() or i.quantity <= 0 for i in items):
             return []
@@ -1040,6 +1063,44 @@ class ShipmentStockService:
             },
         )
         return sorted(lines, key=lambda line: line.sku)
+
+    async def _other_parcels_on_record(self, shipment: Shipment) -> bool:
+        """Whether stored Shopify fulfilments or courier records show this order
+        shipped in more than one parcel (or under another AWB) although the OMS
+        holds only this one. Then the order's contents are not this parcel's."""
+        awb = (shipment.awb or "").strip()
+        order = await self.session.get(Order, shipment.order_id)
+        number = ((order.order_number if order else "") or "").strip().lstrip("#")
+        if number:
+            snapshot = (
+                await self.session.execute(
+                    select(CommerceOrderSnapshot).where(
+                        CommerceOrderSnapshot.provider == "shopify",
+                        CommerceOrderSnapshot.order_number == number,
+                    )
+                )
+            ).scalar_one_or_none()
+            if snapshot is not None:
+                tracking = {
+                    str(t).strip()
+                    for f in snapshot.fulfillments or []
+                    if isinstance(f, dict) and f.get("status") != "CANCELLED"
+                    for t in f.get("tracking") or []
+                    if str(t).strip()
+                }
+                if tracking - {awb}:
+                    return True
+        if awb:
+            counts = (
+                await self.session.execute(
+                    select(CourierShipmentSnapshot.shipments_in_order).where(
+                        CourierShipmentSnapshot.awb == awb
+                    )
+                )
+            ).scalars().all()
+            if any((n or 0) > 1 for n in counts):
+                return True
+        return False
 
     @staticmethod
     def _note(event: str, shipment: Shipment) -> str:
@@ -1156,6 +1217,187 @@ class ShipmentStockService:
         return await self.detail(shipment_id)
 
     # ------------------------------------------------------ staff: returns
+    # ------------------------------------------------ returns (shared)
+    async def _drawn(
+        self, deductions: dict[uuid.UUID, ImsShipmentMovement]
+    ) -> tuple[dict[uuid.UUID, list[tuple[uuid.UUID, int]]], dict[uuid.UUID, ImsItem]]:
+        """Per deduction, the (stock record, units) its ledger rows took out."""
+        ledger = (
+            (
+                await self.session.execute(
+                    select(ImsLedger)
+                    .where(ImsLedger.shipment_movement_id.in_(deductions))
+                    .order_by(ImsLedger.item_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        drawn: dict[uuid.UUID, list[tuple[uuid.UUID, int]]] = defaultdict(list)
+        for row in ledger:
+            drawn[row.shipment_movement_id].append((row.item_id, -row.quantity_delta))
+        item_rows = {
+            i.id: i
+            for i in (
+                await self.session.execute(
+                    select(ImsItem).where(ImsItem.id.in_({r.item_id for r in ledger}))
+                )
+            ).scalars()
+        }
+        return drawn, item_rows
+
+    async def _restore(
+        self,
+        shipment: Shipment,
+        state: ImsShipmentStock,
+        warehouse: Warehouse,
+        original: ImsShipmentMovement,
+        quantity: int,
+        *,
+        drawn: dict[uuid.UUID, list[tuple[uuid.UUID, int]]],
+        item_rows: dict[uuid.UUID, ImsItem],
+        locked: dict,
+        reference: str,
+        now: datetime,
+        actor_id: uuid.UUID | None,
+        event_text: str,
+    ) -> None:
+        """One restoration movement against one deduction, refilling the same
+        stock records it drew from. Its unique key rejects a second one."""
+        restoration = ImsShipmentMovement(
+            id=uuid.uuid4(),
+            idempotency_key=(
+                f"{shipment.id}:{warehouse.id}:{original.product_key}:{KIND_RESTORATION}"
+            ),
+            movement_kind=KIND_RESTORATION,
+            shipment_id=shipment.id,
+            order_id=shipment.order_id,
+            awb=shipment.awb,
+            warehouse_id=warehouse.id,
+            product_key=original.product_key,
+            ims_item_id=original.ims_item_id,
+            quantity=quantity,
+            count_unit=original.count_unit,
+            sku_breakdown=original.sku_breakdown,
+            original_movement_id=original.id,
+            courier_event_at=state.rto_delivered_at,
+            actor_user_id=actor_id,
+        )
+        self.session.add(restoration)
+        await self.session.flush()
+        left = quantity
+        # Refill in the order stock was drawn (`_product_items`): the mapped
+        # record first, then the other pack sizes by rank.
+        for item_id, amount in sorted(
+            drawn[original.id],
+            key=lambda d, first=original.ims_item_id: (
+                d[0] != first,
+                ims_catalog.pack_rank(item_rows[d[0]].sku),
+                item_rows[d[0]].name,
+            ),
+        ):
+            take = min(amount, left)
+            if not take:
+                continue
+            self.ims._move(  # noqa: SLF001
+                locked[(warehouse.id, item_id)],
+                take,
+                "shipment_return_in",
+                item=item_rows[item_id],
+                reference_no=reference,
+                occurred_at=now,
+                notes=self._note(event_text, shipment),
+                shipment_movement_id=restoration.id,
+            )
+            left -= take
+        if left:
+            raise ConflictError(
+                "The ledger does not account for the deducted quantity; nothing was restored."
+            )
+
+    async def _auto_credit(
+        self,
+        state: ImsShipmentStock,
+        shipment: Shipment,
+        returned: _Scan,
+        moved: list[ImsShipmentMovement],
+    ) -> None:
+        """Courier RTO Delivered: credit back exactly what was deducted for this
+        AWB, once, into warehouse 402. Anything doubtful is held (the parcel
+        stays awaiting return with a reason) and staff can still record it."""
+
+        def hold(reason: str, detail: dict | None = None) -> None:
+            self._set(state, STOCK_AWAITING_RETURN, reason, detail)
+
+        begin = start_at()
+        assert begin is not None
+        if not returned.courier_timed:
+            return hold("rto_time_unproven")
+        if returned.event.event_timestamp < begin:
+            return hold("rto_before_start")
+        deductions = {m.id: m for m in moved if m.movement_kind == KIND_DEDUCTION}
+        restored = {
+            m.original_movement_id for m in moved if m.movement_kind == KIND_RESTORATION
+        }
+        if restored:
+            # Only staff `confirm_return` restores otherwise, and it sets
+            # return_confirmed_at; a restoration without it is never topped up.
+            return hold("rto_partly_restored")
+        warehouse = await warehouse_402(self.session)
+        if warehouse is None:
+            return hold("warehouse_402_unavailable")
+        if any(m.warehouse_id != warehouse.id for m in deductions.values()):
+            return hold("rto_other_warehouse")
+        if state.contents_confirmed_by is None:
+            # Contents taken from the OMS order: only reliable while the order
+            # still has this one AWB.
+            others = await self.session.scalar(
+                select(func.count())
+                .select_from(Shipment)
+                .where(Shipment.order_id == shipment.order_id, Shipment.id != shipment.id)
+            )
+            if others:
+                return hold("rto_multi_parcel_order")
+        drawn, item_rows = await self._drawn(deductions)
+        if any(sum(n for _, n in drawn[m.id]) != m.quantity for m in deductions.values()):
+            return hold("rto_ledger_mismatch")
+        inactive = sorted({display_name(i) for i in item_rows.values() if not i.is_active})
+        if inactive:
+            return hold("rto_item_inactive", {"products": inactive})
+
+        state.rto_delivered_at = state.rto_delivered_at or returned.event.event_timestamp
+        locked = await self.ims._lock_balances(  # noqa: SLF001
+            (warehouse.id, item_id) for rows in drawn.values() for item_id, _ in rows
+        )
+        now = datetime.now(UTC)
+        reference = new_reference("RTO")
+        for original in sorted(deductions.values(), key=lambda m: m.product_key):
+            await self._restore(
+                shipment, state, warehouse, original, original.quantity,
+                drawn=drawn, item_rows=item_rows, locked=locked, reference=reference,
+                now=now, actor_id=None, event_text="RTO Delivered (automatic)",
+            )
+        state.return_confirmed_by = None
+        state.return_confirmed_at = now
+        state.return_notes = AUTO_RETURN_NOTE
+        self._set(state, STOCK_RETURN_CONFIRMED, AUTO_RETURN)
+        await self.audit.record(
+            user=None,
+            action="ims.shipment_return_credited_automatically",
+            entity_type="shipment",
+            entity_id=str(shipment.id),
+            new_value={
+                "reference_no": reference,
+                "awb": shipment.awb,
+                "warehouse_id": str(warehouse.id),
+                "rto_delivered_at": returned.event.event_timestamp.isoformat(),
+                "products": [
+                    {"product": m.product_key, "units": m.quantity, "unit": m.count_unit}
+                    for m in sorted(deductions.values(), key=lambda m: m.product_key)
+                ],
+            },
+        )
+
     async def confirm_return(
         self,
         shipment_id: uuid.UUID,
@@ -1217,28 +1459,7 @@ class ShipmentStockService:
                     "is held for review and nothing was credited."
                 )
 
-            ledger = (
-                (
-                    await self.session.execute(
-                        select(ImsLedger)
-                        .where(ImsLedger.shipment_movement_id.in_(deductions))
-                        .order_by(ImsLedger.item_id)
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            drawn: dict[uuid.UUID, list[tuple[uuid.UUID, int]]] = defaultdict(list)
-            for row in ledger:
-                drawn[row.shipment_movement_id].append((row.item_id, -row.quantity_delta))
-            item_rows = {
-                i.id: i
-                for i in (
-                    await self.session.execute(
-                        select(ImsItem).where(ImsItem.id.in_({r.item_id for r in ledger}))
-                    )
-                ).scalars()
-            }
+            drawn, item_rows = await self._drawn(deductions)
             inactive = [display_name(i) for i in item_rows.values() if not i.is_active]
             if inactive:
                 raise ConflictError(
@@ -1277,57 +1498,11 @@ class ShipmentStockService:
                 )
                 if sellable == 0:
                     continue
-                restoration = ImsShipmentMovement(
-                    id=uuid.uuid4(),
-                    idempotency_key=(
-                        f"{shipment.id}:{warehouse.id}:{original.product_key}:{KIND_RESTORATION}"
-                    ),
-                    movement_kind=KIND_RESTORATION,
-                    shipment_id=shipment.id,
-                    order_id=shipment.order_id,
-                    awb=shipment.awb,
-                    warehouse_id=warehouse.id,
-                    product_key=original.product_key,
-                    ims_item_id=original.ims_item_id,
-                    quantity=sellable,
-                    count_unit=original.count_unit,
-                    sku_breakdown=original.sku_breakdown,
-                    original_movement_id=original.id,
-                    courier_event_at=state.rto_delivered_at,
-                    actor_user_id=self.actor.id,
+                await self._restore(
+                    shipment, state, warehouse, original, sellable,
+                    drawn=drawn, item_rows=item_rows, locked=locked, reference=reference,
+                    now=now, actor_id=self.actor.id, event_text="Return received",
                 )
-                self.session.add(restoration)
-                await self.session.flush()
-                left = sellable
-                # Refill in the order stock was drawn (`_product_items`): the
-                # mapped record first, then the other pack sizes by rank.
-                for item_id, amount in sorted(
-                    drawn[original.id],
-                    key=lambda d, first=original.ims_item_id: (
-                        d[0] != first,
-                        ims_catalog.pack_rank(item_rows[d[0]].sku),
-                        item_rows[d[0]].name,
-                    ),
-                ):
-                    take = min(amount, left)
-                    if not take:
-                        continue
-                    self.ims._move(  # noqa: SLF001
-                        locked[(warehouse.id, item_id)],
-                        take,
-                        "shipment_return_in",
-                        item=item_rows[item_id],
-                        reference_no=reference,
-                        occurred_at=now,
-                        notes=self._note("Return received", shipment),
-                        shipment_movement_id=restoration.id,
-                    )
-                    left -= take
-                if left:
-                    raise ConflictError(
-                        "The ledger does not account for the deducted quantity; "
-                        "nothing was restored."
-                    )
             state.return_confirmed_by = self.actor.id
             state.return_confirmed_at = now
             state.return_notes = (notes or "").strip() or None
@@ -2190,6 +2365,68 @@ class ShipmentStockService:
 
 
 # ------------------------------------------------------------ entry points
+@dataclass(frozen=True)
+class AutoReturnLine:
+    """An automatic RTO credit read like a staff return line: everything
+    deducted came back sellable. There is no person, so no return-line row."""
+
+    shipment_id: uuid.UUID
+    deduction_movement_id: uuid.UUID
+    sellable_quantity: int
+    confirmed_at: datetime
+    damaged_quantity: int = 0
+    not_received_quantity: int = 0
+    confirmed_by: uuid.UUID | None = None
+
+
+async def automatic_return_lines(
+    session: AsyncSession,
+    *,
+    warehouse_id: uuid.UUID | None = None,
+    start: datetime | None = None,
+    end: datetime | None = None,
+    deduction_ids: Any = None,
+) -> list[tuple[AutoReturnLine, ImsShipmentMovement]]:
+    """(automatic credit, its deduction) for reports that read staff receipts.
+    An automatic credit is a restoration with no user and no return line."""
+    from sqlalchemy.orm import aliased  # noqa: PLC0415
+
+    restoration = aliased(ImsShipmentMovement)
+    stmt = (
+        select(restoration, ImsShipmentMovement)
+        .join(ImsShipmentMovement, ImsShipmentMovement.id == restoration.original_movement_id)
+        .where(
+            restoration.movement_kind == KIND_RESTORATION,
+            restoration.actor_user_id.is_(None),
+            ~select(ImsShipmentReturnLine.id)
+            .where(ImsShipmentReturnLine.deduction_movement_id == ImsShipmentMovement.id)
+            .exists(),
+        )
+    )
+    if warehouse_id is not None:
+        stmt = stmt.where(ImsShipmentMovement.warehouse_id == warehouse_id)
+    if start is not None:
+        stmt = stmt.where(restoration.created_at >= start)
+    if end is not None:
+        stmt = stmt.where(restoration.created_at < end)
+    if deduction_ids is not None:
+        stmt = stmt.where(ImsShipmentMovement.id.in_(list(deduction_ids)))
+    return [
+        (
+            AutoReturnLine(
+                shipment_id=deduction.shipment_id,
+                deduction_movement_id=deduction.id,
+                sellable_quantity=back.quantity,
+                confirmed_at=back.created_at,
+            ),
+            deduction,
+        )
+        for back, deduction in (
+            await session.execute(stmt.order_by(restoration.created_at, restoration.product_key))
+        ).all()
+    ]
+
+
 async def run_shipment_stock_hook(session: AsyncSession, shipment_id: uuid.UUID) -> None:
     """Called by the Shiprocket webhook and tracking-refresh paths AFTER their
     tracking writes are committed. Runs in its own session and never raises, so
@@ -2231,12 +2468,14 @@ async def sweep(session_factory: Any, *, limit: int = 500) -> dict[str, Any]:
                             ImsShipmentStock.status.not_in(
                                 (STOCK_RETURN_CONFIRMED, STOCK_NOT_ELIGIBLE)
                             ),
+                            ImsShipmentStock.reason_code == _LEGACY_NOT_ELIGIBLE,
                         ),
                     )
                     .group_by(
                         ShipmentEvent.shipment_id,
                         ImsShipmentStock.id,
                         ImsShipmentStock.status,
+                        ImsShipmentStock.reason_code,
                         ImsShipmentStock.scan_count,
                         ImsShipmentStock.last_evaluated_at,
                     )
@@ -2247,6 +2486,7 @@ async def sweep(session_factory: Any, *, limit: int = 500) -> dict[str, Any]:
                         or_(
                             ImsShipmentStock.id.is_(None),
                             ImsShipmentStock.status == STOCK_BLOCKED,
+                            ImsShipmentStock.reason_code == _LEGACY_NOT_ELIGIBLE,
                             func.count(ShipmentEvent.id) != ImsShipmentStock.scan_count,
                         ),
                     )

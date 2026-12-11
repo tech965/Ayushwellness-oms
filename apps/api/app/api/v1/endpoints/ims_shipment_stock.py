@@ -181,7 +181,7 @@ async def summary(
 ) -> ApiResponse[dict]:
     """Totals for the summary box: units deducted, units added back by confirmed
     RTO receipts, returns awaiting a receipt, and today's (IST) courier shipments
-    with Out for Delivery / RTO Delivered scans. Read-only, warehouse 402."""
+    with Picked Up / RTO Delivered scans. Read-only, warehouse 402."""
     data = await ShipmentStockService(session, user).history_summary()
     data["today"] = await courier_day_service.day_summary(session, ist_today())
     return ApiResponse(data=data)
@@ -204,14 +204,14 @@ async def warehouse_stock(
 @router.get("/courier-day", response_model=ApiResponse[dict])
 async def courier_day(
     day: date | None = None,
-    status: str | None = Query(default=None, pattern="^(ofd|rto_delivered)$"),
+    status: str | None = Query(default=None, pattern="^(picked_up|rto_delivered)$"),
     q: str | None = Query(default=None, max_length=120),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=25, ge=1, le=200),
     session: AsyncSession = Depends(get_db),
     _: User = Depends(require_permission(READ)),
 ) -> ApiResponse[dict]:
-    """Every shipment (AWB) with an Out for Delivery or RTO Delivered courier scan
+    """Every shipment (AWB) with a Picked Up or RTO Delivered courier scan
     on one IST day (default today), one row per AWB, with the warehouse 402 stock
     actually moved for it. Courier status never implies a stock movement. Also
     lists deliveries for AWBs the OMS does not have. Read-only."""

@@ -40,6 +40,8 @@ from app.models.ims_shipment_stock import (
     KIND_DEDUCTION,
     KIND_RESTORATION,
     STOCK_AWAITING_RETURN,
+    STOCK_BLOCKED,
+    STOCK_NEEDS_REVIEW,
     ImsShipmentAllocationLine,
     ImsShipmentMovement,
     ImsShipmentStock,
@@ -59,9 +61,11 @@ from app.services.ims_shipment_stock_service import (
 )
 from app.services.ims_shopify_delivered import STOCK_OUTERS, STOCK_UNIT
 
-OFD = ShipmentStatus.OUT_FOR_DELIVERY
+PICKED = ShipmentStatus.PICKED_UP  # the only stock trigger
 RTO_DELIVERED = ShipmentStatus.RTO_DELIVERED
-STATUS_FILTERS = {"ofd": {OFD}, "rto_delivered": {RTO_DELIVERED}, None: {OFD, RTO_DELIVERED}}
+STATUS_FILTERS = {
+    "picked_up": {PICKED}, "rto_delivered": {RTO_DELIVERED}, None: {PICKED, RTO_DELIVERED}
+}
 UNMATCHED_LIMIT = 500
 # The business-verified SKU table, in warehouse Outers (`STOCK_OUTERS`):
 # SKU -> (product, counting unit, Outers in one sale). Used here only to show the
@@ -227,11 +231,25 @@ async def day_summary(session: AsyncSession, day: date) -> dict[str, Any]:
     unmatched = await unmatched_deliveries(session, day)
     return {
         "day": day.isoformat(),
-        "ofd_shipments": await _count_shipments(session, day, OFD),
+        "picked_up_shipments": await _count_shipments(session, day, PICKED),
         "rto_delivered_shipments": await _count_shipments(session, day, RTO_DELIVERED),
         **await _ledger_today(session, day),
         "unmatched_awbs": len(unmatched),
+        "held_shipments": await _held(session),
     }
+
+
+async def _held(session: AsyncSession) -> dict[str, Any]:
+    """Shipments the automation is holding for a person, by reason (all days)."""
+    rows = (
+        await session.execute(
+            select(ImsShipmentStock.reason_code, func.count())
+            .where(ImsShipmentStock.status.in_((STOCK_BLOCKED, STOCK_NEEDS_REVIEW)))
+            .group_by(ImsShipmentStock.reason_code)
+        )
+    ).all()
+    by_reason = {reason or "unspecified": int(n) for reason, n in rows}
+    return {"total": sum(by_reason.values()), "by_reason": by_reason}
 
 
 def _unmatched_reading(
@@ -254,7 +272,7 @@ async def unmatched_deliveries(
     """Courier deliveries for the day whose AWB matched no OMS shipment, one
     entry per courier and AWB (latest first). Only identifiers, status and time
     are read from the payload, which also carries customer details."""
-    statuses = statuses or {OFD, RTO_DELIVERED}
+    statuses = statuses or {PICKED, RTO_DELIVERED}
     start, end = ist_day_bounds_for_date(day)
     rows = (
         await session.execute(
@@ -352,7 +370,9 @@ async def _rows(session: AsyncSession, day: date, ids: list[uuid.UUID]) -> list[
         (
             await session.execute(
                 select(ShipmentEvent)
-                .where(ShipmentEvent.shipment_id.in_(ids), _day_filter(day, {OFD, RTO_DELIVERED}))
+                .where(
+                    ShipmentEvent.shipment_id.in_(ids), _day_filter(day, {PICKED, RTO_DELIVERED})
+                )
                 .order_by(ShipmentEvent.event_timestamp)
             )
         )
@@ -362,10 +382,10 @@ async def _rows(session: AsyncSession, day: date, ids: list[uuid.UUID]) -> list[
     scans: dict[uuid.UUID, dict[str, Any]] = defaultdict(dict)
     for event in events:
         mapped = _event_status(event)
-        if mapped not in (OFD, RTO_DELIVERED):
+        if mapped not in (PICKED, RTO_DELIVERED):
             continue
         entry = scans[event.shipment_id]
-        key = "ofd_at" if mapped == OFD else "rto_delivered_at"
+        key = "picked_up_at" if mapped == PICKED else "rto_delivered_at"
         if entry.get(key) is None or event.event_timestamp > entry[key]:
             entry[key] = event.event_timestamp
         if entry.get("event_at") is None or event.event_timestamp >= entry["event_at"]:
@@ -517,7 +537,7 @@ async def _rows(session: AsyncSession, day: date, ids: list[uuid.UUID]) -> list[
                 "courier": _courier(scan.get("source", "")) if scan else None,
                 "latest_status": scan["status"].value if scan.get("status") else None,
                 "event_at": _iso(event_at),
-                "ofd_at": _iso(scan.get("ofd_at")),
+                "picked_up_at": _iso(scan.get("picked_up_at")),
                 "rto_delivered_at": _iso(scan.get("rto_delivered_at")),
                 "lines": [
                     {

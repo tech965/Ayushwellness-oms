@@ -837,7 +837,7 @@ function SkuRulesTab() {
 
 const HISTORY_VIEWS = [
   { label: "Shipments by day", value: "today" },
-  { label: "OFD", value: "ofd" },
+  { label: "Picked Up", value: "picked_up" },
   { label: "RTO Delivered", value: "rto_delivered" },
   { label: "Warehouse 402 stock", value: "stock" },
   { label: "All inventory movements", value: "movements" },
@@ -870,7 +870,7 @@ function HistoryViews() {
       ) : (
         <CourierDayShipments
           key={view}
-          status={view === "today" ? undefined : (view as "ofd" | "rto_delivered")}
+          status={view === "today" ? undefined : (view as "picked_up" | "rto_delivered")}
         />
       )}
     </div>

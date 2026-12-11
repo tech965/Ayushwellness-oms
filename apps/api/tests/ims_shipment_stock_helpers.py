@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from app.core.config import settings
+from app.models.audit_log import AuditLog
 from app.models.auth import User
 from app.models.ims import ImsBalance, ImsItem, ImsLedger
 from app.models.ims_shipment_stock import (
@@ -43,6 +44,19 @@ def activate(monkeypatch) -> None:
     monkeypatch.setattr(settings, "IMS_SHIPMENT_STOCK_COUNT_REFERENCE", "TEST-COUNT-1")
     monkeypatch.setattr(settings, "IMS_SHIPMENT_STOCK_TRACKING_MODE_VERIFIED", True)
     monkeypatch.setattr(settings, "SHOPIFY_LIVE_MODE", False)
+
+
+def hold_automatic_rto(monkeypatch) -> None:
+    """Make every RTO Delivered a held return, as when the automatic credit's
+    safety checks fail. Tests of the staff receipt path (a held return staff
+    record by hand) and of the receipt reports use this; the automatic credit
+    itself is covered in test_ims_auto_rto_credit.py."""
+    from app.services import ims_shipment_stock_service as stock
+
+    async def held(self, state, shipment, returned, moved):
+        self._set(state, stock.STOCK_AWAITING_RETURN, "rto_time_unproven")
+
+    monkeypatch.setattr(ShipmentStockService, "_auto_credit", held)
 
 
 def courier_time(hours_after_start: float) -> str:
@@ -169,13 +183,31 @@ class World:
         )
 
     async def parcel(
-        self, sku: str = "SKU-A", quantity: int = 2, *, confirm: bool = True, warehouse_id=None
+        self,
+        sku: str = "SKU-A",
+        quantity: int = 2,
+        *,
+        confirm: bool = True,
+        warehouse_id=None,
+        linked_by_hand: bool = False,
     ) -> tuple[uuid.UUID, str]:
         """A single-AWB order with confirmed contents. `warehouse_id` simulates a
         "supplied by" value recorded by an EARLIER version (written straight to
-        the state row, since the API no longer accepts it): it must be ignored."""
+        the state row, since the API no longer accepts it): it must be ignored.
+        `linked_by_hand` records that staff linked the AWB to the order, so the
+        automation never takes its contents from the order: with
+        `confirm=False` the contents stay unconfirmed."""
         order_id, rows = await self.order((sku, quantity))
         shipment_id, awb = await self.shipment(order_id)
+        if linked_by_hand:
+            self.db.add(
+                AuditLog(
+                    action="courier.awb_linked",
+                    entity_type="shipment",
+                    entity_id=str(shipment_id),
+                )
+            )
+            await self.db.commit()
         if confirm:
             await self.confirm(shipment_id, {rows[sku]: quantity})
         if warehouse_id is not None:

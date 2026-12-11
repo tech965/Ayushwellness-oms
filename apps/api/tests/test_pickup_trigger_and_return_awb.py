@@ -40,7 +40,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tests.conftest import _TestSessionLocal
-from tests.ims_shipment_stock_helpers import World, activate, courier_time
+from tests.ims_shipment_stock_helpers import World, activate, courier_time, hold_automatic_rto
 from tests.test_ims_shipment_stock_nimbuspost import payload
 from tests.test_nimbuspost_sync import FakeNimbus, record, run, scan
 
@@ -50,6 +50,7 @@ pytestmark = pytest.mark.asyncio
 @pytest.fixture(autouse=True)
 def _tracking_only(monkeypatch, _box_inventory_automation_on):
     activate(monkeypatch)
+    hold_automatic_rto(monkeypatch)
     monkeypatch.setattr(settings, "OMS_BOX_INVENTORY_AUTOMATION_ENABLED", False)
 
 
@@ -289,7 +290,7 @@ async def test_return_awb_full_cycle_with_partial_sellable_quantity(world: World
         result = await _np_send(world, "RET1", code, hours, rto_awb="RET1")
         assert (result.matched, result.shipment_id) == (True, shipment_id)
 
-    assert await world.status(shipment_id) == ("awaiting_return_verification", None)
+    assert await world.status(shipment_id) == ("awaiting_return_verification", "rto_time_unproven")
     assert await world.balance("SKU-A") == 96  # courier status alone restores nothing
     assert await _awb(world, shipment_id) == "FWD1"
     assert await _count(world.db, Shipment) == 1
@@ -316,7 +317,7 @@ async def test_return_leg_that_declares_itself_on_the_same_nimbuspost_order(worl
 
     assert (result.match_strategy, result.shipment_id) == ("declared_return_awb", shipment_id)
     assert await _awb(world, shipment_id) == "FWD2"
-    assert await world.status(shipment_id) == ("awaiting_return_verification", None)
+    assert await world.status(shipment_id) == ("awaiting_return_verification", "rto_time_unproven")
     again = await _np_send(world, "RET2", "RT-DL", 60)
     assert again.match_strategy == "rto_awb"
 
@@ -399,7 +400,7 @@ async def test_split_order_with_separate_return_awbs(world: World):
     await _np_send(world, "SPLR2", "RT-DL", 60)
 
     assert await world.status(first) == ("deducted", None)
-    assert await world.status(second) == ("awaiting_return_verification", None)
+    assert await world.status(second) == ("awaiting_return_verification", "rto_time_unproven")
     await _return(world, second, 2)
     assert await world.balance("SKU-A") == 97
     await _np_send(world, "SPLR1", "RT-DL", 70)
@@ -439,7 +440,7 @@ async def test_signed_return_delivery_that_arrived_too_early_can_be_retried(
     response = await client.post(f"/api/v1/ims/shipment-stock/webhooks/{early}/retry")
 
     assert response.status_code == 200, response.text
-    assert await world.status(shipment_id) == ("awaiting_return_verification", None)
+    assert await world.status(shipment_id) == ("awaiting_return_verification", "rto_time_unproven")
     assert await world.balance("SKU-A") == 96
 
 

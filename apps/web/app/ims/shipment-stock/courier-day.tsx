@@ -63,9 +63,9 @@ const COLUMNS: DataTableColumn<CourierDayRow>[] = [
     cell: (r) => (
       <div>
         {r.event_at ? formatDateTime(r.event_at) : "—"}
-        {r.ofd_at && r.rto_delivered_at && (
+        {r.picked_up_at && r.rto_delivered_at && (
           <div className="text-muted-foreground">
-            OFD {formatDateTime(r.ofd_at)} · RTO {formatDateTime(r.rto_delivered_at)}
+            Picked up {formatDateTime(r.picked_up_at)} · RTO {formatDateTime(r.rto_delivered_at)}
           </div>
         )}
       </div>
@@ -164,14 +164,15 @@ function shiftDay(day: string, days: number): string {
 
 function DayTotals({ s }: { s: NonNullable<CourierDay["summary"]> }) {
   const cells: [string, string][] = [
-    ["OFD shipments", fmt(s.ofd_shipments)],
+    ["Picked Up shipments", fmt(s.picked_up_shipments)],
     ["RTO Delivered shipments", fmt(s.rto_delivered_shipments)],
     ["Stock deducted", `${fmt(s.deductions.units)} units`],
     ["RTO stock added", `${fmt(s.additions.units)} units`],
     ["AWBs not in OMS", fmt(s.unmatched_awbs)],
+    ["Held for review", fmt(s.held_shipments?.total ?? 0)],
   ]
   return (
-    <dl aria-label="Day totals" className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+    <dl aria-label="Day totals" className="grid grid-cols-2 gap-2 sm:grid-cols-6">
       {cells.map(([k, v]) => (
         <div key={k} className="bg-card rounded-md border px-3 py-2">
           <dt className="text-muted-foreground text-xs">{k}</dt>
@@ -182,10 +183,10 @@ function DayTotals({ s }: { s: NonNullable<CourierDay["summary"]> }) {
   )
 }
 
-/** Shipments (IST day, default today) with an Out for Delivery or RTO Delivered
+/** Shipments (IST day, default today) with a Picked Up or RTO Delivered
  * scan, one row per AWB. Any earlier day can be picked. The courier status is
  * shown as it is; the stock columns are the movements actually recorded. */
-export function CourierDayShipments({ status }: { status?: "ofd" | "rto_delivered" }) {
+export function CourierDayShipments({ status }: { status?: "picked_up" | "rto_delivered" }) {
   const automationOn = useActivation().data?.controls?.warehouse_402_stock
   const today = istDateKey(new Date())
   const [day, setDay] = React.useState(today)
@@ -195,7 +196,7 @@ export function CourierDayShipments({ status }: { status?: "ofd" | "rto_delivere
   const q = useDebounced(search.trim(), 400)
   const query = useCourierDay({ status, day: day === today ? undefined : day, q, page, page_size: pageSize })
   const refreshing = query.isFetching && !query.isLoading
-  const label = status === "ofd" ? "Out for Delivery" : status === "rto_delivered" ? "RTO Delivered" : "OFD / RTO Delivered"
+  const label = status === "picked_up" ? "Picked Up" : status === "rto_delivered" ? "RTO Delivered" : "Picked Up / RTO Delivered"
   const pick = (next: string) => {
     if (!next || next > today) return
     setDay(next)

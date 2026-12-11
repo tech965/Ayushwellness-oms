@@ -35,7 +35,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tests.conftest import _TestSessionLocal
-from tests.ims_shipment_stock_helpers import World, activate
+from tests.ims_shipment_stock_helpers import World, activate, hold_automatic_rto
 from tests.test_ims_shipment_stock_nimbuspost import payload as np_payload
 from tests.test_shiprocket_sync import (
     _make_order_with_shipment,
@@ -320,6 +320,7 @@ async def test_history_import_never_calls_stock_or_rto_code(db_session, monkeypa
 
 async def test_imported_history_never_moves_warehouse_402_stock(db_session, monkeypatch):
     activate(monkeypatch)
+    hold_automatic_rto(monkeypatch)
     w = await World(db_session).setup()
     await w.item("SKU-A", stock=100)
     await w.approve("SKU-A", ("SKU-A", 1))
@@ -472,6 +473,7 @@ async def test_unknown_or_ambiguous_return_awb_is_never_guessed(db_session):
 
 async def test_return_awb_lets_warehouse_402_await_the_receipt(db_session, monkeypatch):
     activate(monkeypatch)
+    hold_automatic_rto(monkeypatch)
     w = await World(db_session).setup()
     await w.item("SKU-A", stock=100)
     await w.approve("SKU-A", ("SKU-A", 1))
@@ -487,7 +489,7 @@ async def test_return_awb_lets_warehouse_402_await_the_receipt(db_session, monke
         await service.apply_tracking_webhook(np_payload("NPF2", code, hours))
     await service.apply_tracking_webhook(np_payload("NPF2", "RT", 40, rto_awb="NPR2"))
     await service.apply_tracking_webhook(np_payload("NPR2", "RT-DL", 60))
-    assert await w.status(shipment.id) == ("awaiting_return_verification", None)
+    assert await w.status(shipment.id) == ("awaiting_return_verification", "rto_time_unproven")
     assert await w.balance("SKU-A") == 96  # nothing restored without staff
 
 

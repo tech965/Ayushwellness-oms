@@ -60,6 +60,7 @@ from app.services.ims_shipment_stock_service import (
     SHIPROCKET_HISTORY_SOURCE,
     STOCK_EVENT_SOURCES,
     WAREHOUSE_CODE,
+    automatic_return_lines,
     is_configured,
     relevant_event_filter,
     start_at,
@@ -807,6 +808,19 @@ class ImsAnalyticsService:
                 )
             )
         ).all()
+        automatic = await automatic_return_lines(self.session, start=start, end=end)
+        if automatic:
+            items = {
+                i.id: i
+                for i in (
+                    await self.session.execute(
+                        select(ImsItem).where(
+                            ImsItem.id.in_({m.ims_item_id for _, m in automatic})
+                        )
+                    )
+                ).scalars()
+            }
+            lines = [*lines, *((line, m, items[m.ims_item_id]) for line, m in automatic)]
         unit_label = (unit_selected or "").split(":", 1)[-1]
         mine = [
             line
