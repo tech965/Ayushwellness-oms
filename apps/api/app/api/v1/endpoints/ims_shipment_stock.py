@@ -187,6 +187,20 @@ async def summary(
     return ApiResponse(data=data)
 
 
+@router.get("/warehouse-stock", response_model=ApiResponse[dict])
+async def warehouse_stock(
+    day: date | None = None,
+    session: AsyncSession = Depends(get_db),
+    _: User = Depends(require_permission(READ)),
+) -> ApiResponse[dict]:
+    """Warehouse 402 balances (Outers) and the courier stock moved on one IST day
+    (default today), per stock record. Read-only."""
+    day = day or ist_today()
+    if day > ist_today():
+        raise ValidationError("Pick today or an earlier day.")
+    return ApiResponse(data=await courier_day_service.warehouse_stock(session, day))
+
+
 @router.get("/courier-day", response_model=ApiResponse[dict])
 async def courier_day(
     day: date | None = None,
@@ -201,9 +215,13 @@ async def courier_day(
     on one IST day (default today), one row per AWB, with the warehouse 402 stock
     actually moved for it. Courier status never implies a stock movement. Also
     lists deliveries for AWBs the OMS does not have. Read-only."""
+    day = day or ist_today()
+    if day > ist_today():
+        raise ValidationError("Pick today or an earlier day.")
     data = await courier_day_service.day_shipments(
-        session, day or ist_today(), status=status, q=q, page=page, page_size=page_size
+        session, day, status=status, q=q, page=page, page_size=page_size
     )
+    data["summary"] = await courier_day_service.day_summary(session, day)
     return ApiResponse(data=data)
 
 

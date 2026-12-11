@@ -666,9 +666,37 @@ faster once migration `a9d3f5b7c1e2` (index on `received_at`) is applied.
   Verified SKU table): one manager confirmation approves every ready SKU through the
   normal approval (audit, one counting unit per product). Each SKU converts to units
   of its product's 1-unit pack record (AW-SG-GM-60 = 2 Jar of AW-SG-GM-30). Hosted
-  plan: 34 ready (Nutraceutical and Ayurvedic), 9 held (Herbal Masala), 1 left
-  alone (ARJ-PLS-30 already has a different approved rule). Not applied: the button
+  plan (11 Dec 2026): 43 to approve (42 new, plus ARJ-PLS-30 whose old test rule "1"
+  is replaced), 4 held (Royal Tobacco: no stock record). Not applied: the button
   writes production rules, so a manager presses it after deployment.
-* **Held: Herbal Masala.** Its stock is on the 180-pack records (Paan 1,320, Gutka 540),
-  but the table counts a 180 pack as 3 Outers. Before Herbal Masala can be converted,
-  the owner must say whether those figures are Outers or 180-packs.
+* **Herbal Masala.** Owner confirmed on 10 Dec 2026: 1 Outer = 60 pouches for every
+  Herbal Masala, so 60/120/180 packs are 1/2/3 Outers. Its stock is counted in Outers
+  on whichever pack record holds it in warehouse 402 (Paan on AW-HM-PN-180 with 1,320,
+  Gutka on AW-HM-CR-180 with 540), and all three pack SKUs convert to that record. A
+  flavour is held if no record, or more than one, holds its 402 stock (Royal Tobacco
+  today: none).
+
+## 17. Everything in Outers, history by day, automatic contents (11 December 2026)
+
+* **Every product is counted in Outers** (owner, 11 Dec 2026). The smallest pack of
+  each product is 1 Outer, the next 2, the next 3: Herbal Masala 60/120/180 pouches;
+  Brain Fuel "Pack of 1" (AW-BF-CP-30, 60 capsules); Arjuna 30 tablets; Shilajit 30 ml
+  (60 ml = 2); gummies 30; Vajrashakti 30/60/90 = 1/2/3. Checked against the store
+  (`store.aayushwellness.com`): every "Pack of 1" is the smallest SKU. The store's
+  Herbal Masala bulk order "21 OUTERS" (AW-HM-PN/CR/RG-21) is 21 Outers.
+  `ims_shopify_delivered.STOCK_OUTERS` is the single source; the Delivered & RTO
+  report keeps its own Bottle/Jar labels.
+* **Differing rules are replaced** by the verified table (audited, the old rule kept
+  in the audit). Hosted, that is only ARJ-PLS-30 (unit "1", a test entry).
+* **History by day.** Inventory History > Shipments by day / OFD / RTO Delivered has a
+  day picker (any earlier IST day, never a future one) with that day's totals.
+  Warehouse 402 stock lists each stock record's balance in Outers with the day's
+  courier deductions and RTO additions. Days before activation show expected units
+  only: no stock was moved then, and none is moved for them afterwards.
+* **Contents from the OMS order.** A parcel no longer waits for staff when its order
+  has exactly this one shipment, nothing of the order is on another AWB, the AWB was
+  not linked by hand, and every line has a SKU and a quantity: the order lines become
+  the parcel contents (audit `ims.shipment_contents_from_order`, no user). Split
+  orders, hand-linked AWBs and lines without SKU still need staff. Every other rule is
+  unchanged: approved SKU conversion, warehouse 402 only, one deduction per parcel,
+  parcels created before activation never deducted.

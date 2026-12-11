@@ -81,6 +81,28 @@ SKU_UNITS: dict[str, tuple[str, int]] = {
     sku: (p.unit, units) for p in PRODUCTS for sku, units in p.skus
 }
 
+# Warehouse stock (owner, 11 Dec 2026): every product is counted in Outers. The
+# smallest pack of each product is 1 Outer (Herbal Masala 60 pouches, Brain Fuel
+# 60 capsules, Arjuna 30 tablets, Shilajit 30 ml, gummies 30), the next pack 2 and
+# the next 3. The store's Herbal Masala bulk order is "21 OUTERS".
+STOCK_UNIT = OUTER
+BULK_OUTERS: dict[str, tuple[str, int]] = {
+    "Paan Flavour": ("AW-HM-PN-21", 21),
+    "Gutka Flavour": ("AW-HM-CR-21", 21),
+    "Royal Tobacco Flavour": ("AW-HM-RG-21", 21),
+}
+
+
+def stock_skus(product: Product) -> tuple[tuple[str, int], ...]:
+    """Every SKU of `product` and the Outers one sale of it takes from stock."""
+    bulk = BULK_OUTERS.get(product.name)
+    return product.skus + ((bulk,) if bulk else ())
+
+
+STOCK_OUTERS: dict[str, tuple[str, int]] = {
+    sku: (p.name, units) for p in PRODUCTS for sku, units in stock_skus(p)
+}
+
 DELIVERED = "DELIVERED"
 # Fulfilled, with no word from a courier about what happened next.
 NO_DELIVERY_STATUS = {

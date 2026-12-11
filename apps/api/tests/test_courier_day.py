@@ -147,6 +147,53 @@ async def test_stock_columns_come_only_from_real_movements(world: World, monkeyp
     assert await world.balance("SKU-A") == 100 - 6 + 5  # reading changed nothing
 
 
+async def test_warehouse_stock_shows_balances_and_the_days_real_movements(
+    world: World, monkeypatch, make_authenticated_client, db_session
+):
+    from app.core.timezone import ist_today
+
+    activate(monkeypatch)
+    await world.approve("SKU-A", ("SKU-A", 3))
+    shipment_id, awb = await world.parcel("SKU-A", 2)
+    await world.travel(awb, "PICKED UP", "OUT FOR DELIVERY")
+    await world.webhook(awb, "RTO DELIVERED", 90)
+    [move] = await world.movements(shipment_id)
+    await ShipmentStockService(world.db, await world.user()).confirm_return(
+        shipment_id, [{"movement_id": move.id, "sellable_quantity": 4, "damaged_quantity": 2}], None
+    )
+    await world.item("AW-SG-GM-30", stock=12)
+    await world.item("GTDT-BDL1", stock=45)  # a bundle: shown, not in the Outers total
+
+    ledger_day = (await svc.warehouse_stock(world.db, ist_today()))["items"]
+    rows = {r["sku"]: r for r in ledger_day}
+    assert (rows["SKU-A"]["balance"], rows["SKU-A"]["deducted"], rows["SKU-A"]["added"]) == (
+        98,
+        6,
+        4,
+    )
+    assert (rows["AW-SG-GM-30"]["product"], rows["AW-SG-GM-30"]["unit"]) == (
+        "Sleep Gummies (30)",
+        "Outer",
+    )
+    assert rows["GTDT-BDL1"]["in_sku_table"] is False
+    data = await svc.warehouse_stock(world.db, ist_today())
+    assert data["totals"]["balance"] == 12  # only verified-table products
+    assert (data["totals"]["deducted"], data["totals"]["added"]) == (6, 4)
+    # Another day shows the balance but none of today's movements.
+    other = {r["sku"]: r for r in (await svc.warehouse_stock(world.db, DAY))["items"]}
+    assert (other["SKU-A"]["deducted"], other["SKU-A"]["added"]) == (0, 0)
+
+    reader = await make_authenticated_client(
+        db_session, permission_codes=["ims.read"], email="ws@x.com"
+    )
+    outsider = await make_authenticated_client(
+        db_session, permission_codes=["orders.read"], email="wo@x.com"
+    )
+    assert (await outsider.get(f"{URL}/warehouse-stock")).status_code == 403
+    r = await reader.get(f"{URL}/warehouse-stock")
+    assert r.status_code == 200 and r.json()["data"]["totals"]["deducted"] == 6
+
+
 async def test_nimbuspost_scans_count_by_status_code(world: World):
     shipment_id, _ = await world.parcel(confirm=False)
     await _scan(
@@ -262,6 +309,13 @@ async def test_endpoint_filters_pages_and_stays_protected(
         r["shipment_id"] for r in second["items"]
     }
     assert (await reader.get(f"{URL}/courier-day", params={"status": "x"})).status_code == 422
+    # Any earlier day is history: it carries that day's own totals.
+    past = await get()
+    assert past["day"] == DAY.isoformat()
+    assert (past["summary"]["ofd_shipments"], past["summary"]["rto_delivered_shipments"]) == (5, 1)
+    assert (await get(status="ofd"))["summary"]["ofd_shipments"] == 5  # totals ignore the filter
+    future = (date.today() + timedelta(days=2)).isoformat()
+    assert (await reader.get(f"{URL}/courier-day", params={"day": future})).status_code == 422
     summary = (await reader.get(f"{URL}/summary")).json()["data"]
     assert set(summary["today"]) >= {
         "ofd_shipments",
@@ -284,51 +338,95 @@ async def test_expected_units_come_from_the_verified_sku_table(world: World):
 
     assert sorted((e["product"], e["unit"], e["units"]) for e in row["expected"]) == [
         ("Paan Flavour", "Outer", 3),
-        ("Sleep Gummies (30)", "Jar", 4),
+        ("Sleep Gummies (30)", "Outer", 4),
     ]
     assert "not_in_sku_table" in row["issues"]
     assert row["deducted"] == [] and row["stock_status"] == "no_movement"  # expected is not moved
 
 
-async def test_the_verified_table_plan_holds_herbal_masala_and_missing_records(world: World):
+async def test_the_verified_table_plan_converts_herbal_masala_to_its_stocked_record(world: World):
     await world.item("AW-SG-GM-30", stock=10)
-    await world.item("AW-HM-PN-180", stock=100)
+    paan = await world.item("AW-HM-PN-180", stock=100)
+    await world.item("AW-HM-PN-60", stock=0)  # an empty pack record is ignored
+    await world.item("AW-HM-CR-60", stock=5)
+    await world.item("AW-HM-CR-180", stock=7)  # Gutka split across two records
 
     plan = await ShipmentStockService(world.db, await world.user()).verified_table_plan()
     by_sku = {e["sku"]: e for e in plan["items"]}
 
     assert by_sku["AW-SG-GM-60"]["state"] == "ready"
-    assert (by_sku["AW-SG-GM-60"]["units_per_sale"], by_sku["AW-SG-GM-60"]["unit"]) == (2, "Jar")
+    # Every product is counted in Outers: smallest pack 1, then 2, then 3.
+    assert (by_sku["AW-SG-GM-60"]["units_per_sale"], by_sku["AW-SG-GM-60"]["unit"]) == (2, "Outer")
     assert by_sku["AW-SG-GM-60"]["stock_sku"] == "AW-SG-GM-30"
-    assert by_sku["AW-HM-PN-60"]["state"] == "held"
-    assert "Outers" in by_sku["AW-HM-PN-60"]["reason"]
+    # 1 Outer = 60 pouches: 60/120/180 packs are 1/2/3 Outers of the stocked 180-pack
+    # record, and the store's bulk order is 21 Outers.
+    for sku, units in (
+        ("AW-HM-PN-60", 1),
+        ("AW-HM-PN-120", 2),
+        ("AW-HM-PN-180", 3),
+        ("AW-HM-PN-21", 21),
+    ):
+        e = by_sku[sku]
+        assert (e["state"], e["unit"], e["units_per_sale"]) == ("ready", "Outer", units)
+        assert (e["stock_sku"], e["stock_item_id"]) == ("AW-HM-PN-180", str(paan))
+    assert by_sku["AW-HM-CR-60"]["state"] == "held"
+    assert "split across 2" in by_sku["AW-HM-CR-60"]["reason"]
+    assert by_sku["AW-HM-RG-60"]["state"] == "held"  # no stock at all
     assert by_sku["AW-LC-TB-30"]["state"] == "held"  # no IMS stock record
     assert "No active IMS stock record" in by_sku["AW-LC-TB-30"]["reason"]
 
 
-async def test_applying_the_table_approves_only_ready_skus_and_keeps_existing_rules(world: World):
+async def test_applying_the_table_approves_ready_skus_and_replaces_differing_rules(world: World):
     sg = await world.item("AW-SG-GM-30", stock=10)
-    await world.item("AW-BF-CP-30", stock=10)
+    bf = await world.item("AW-BF-CP-30", stock=10)
     await world.approve("AW-BF-CP-30", ("AW-BF-CP-30", 2))  # a different, existing rule
     service = ShipmentStockService(world.db, await world.user())
 
+    before = {e["sku"]: e["state"] for e in (await service.verified_table_plan())["items"]}
+    assert before["AW-BF-CP-30"] == "replace"
     result = await service.apply_verified_table()
 
+    assert result["failed"] == []
     assert sorted(result["approved"]) == sorted(
-        ["AW-SG-GM-30", "AW-SG-GM-60", "AW-SG-GM-90", "AW-BF-CP-60", "AW-BF-CP-90"]
+        ["AW-SG-GM-30", "AW-SG-GM-60", "AW-SG-GM-90", "AW-BF-CP-30", "AW-BF-CP-60", "AW-BF-CP-90"]
     )
     rules = {r["sku"]: r for r in await service.list_sku_rules() if r["approved"]}
     assert [
         (c["ims_item_id"], c["units_per_sale"], c["count_unit"])
         for c in rules["AW-SG-GM-90"]["components"]
-    ] == [(str(sg), 3, "Jar")]
-    assert rules["AW-BF-CP-30"]["components"][0]["units_per_sale"] == 2  # untouched
+    ] == [(str(sg), 3, "Outer")]
+    # Brain Fuel "Pack of 1" (60 capsules) is 1 Outer: the old rule (2) is replaced.
+    assert [
+        (c["ims_item_id"], c["units_per_sale"], c["count_unit"])
+        for c in rules["AW-BF-CP-30"]["components"]
+    ] == [(str(bf), 1, "Outer")]
     by_sku = {e["sku"]: e["state"] for e in result["plan"]["items"]}
-    assert by_sku["AW-SG-GM-60"] == "approved" and by_sku["AW-BF-CP-30"] == "different_rule"
+    assert by_sku["AW-SG-GM-60"] == "approved" and by_sku["AW-BF-CP-30"] == "approved"
     assert by_sku["AW-HM-PN-60"] == "held"
     assert await world.balance("SKU-A") == 100  # no stock moved
     # Applying again changes nothing.
     assert (await service.apply_verified_table())["approved"] == []
+
+
+async def test_applying_the_table_maps_herbal_masala_packs_to_outers(world: World):
+    paan = await world.item("AW-HM-PN-180", stock=100)
+    service = ShipmentStockService(world.db, await world.user())
+
+    result = await service.apply_verified_table()
+
+    assert sorted(result["approved"]) == [
+        "AW-HM-PN-120",
+        "AW-HM-PN-180",
+        "AW-HM-PN-21",
+        "AW-HM-PN-60",
+    ]
+    rules = {r["sku"]: r for r in await service.list_sku_rules() if r["approved"]}
+    assert [
+        (rules[s]["components"][0]["ims_item_id"], rules[s]["components"][0]["units_per_sale"])
+        for s in ("AW-HM-PN-60", "AW-HM-PN-120", "AW-HM-PN-180", "AW-HM-PN-21")
+    ] == [(str(paan), 1), (str(paan), 2), (str(paan), 3), (str(paan), 21)]
+    assert {rules[s]["components"][0]["count_unit"] for s in rules} == {"Outer"}
+    assert await world.balance("AW-HM-PN-180") == 100  # no stock moved
 
 
 async def test_verified_table_endpoints_need_permission_and_confirmation(

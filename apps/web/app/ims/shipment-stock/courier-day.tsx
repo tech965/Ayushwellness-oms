@@ -1,9 +1,12 @@
 "use client"
 
 import * as React from "react"
-import { Loader2 } from "lucide-react"
+import { ChevronLeft, ChevronRight, Loader2 } from "lucide-react"
 
 import { fmt, useDebounced } from "@/components/ims/common"
+import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
+import { istDateKey } from "@/lib/ist-date"
 import { DataTable, type DataTableColumn } from "@/components/shared/data-table"
 import { FilterBar } from "@/components/shared/filter-bar"
 import { PaginationBar } from "@/components/shared/pagination-bar"
@@ -12,7 +15,7 @@ import { Badge } from "@/components/ui/badge"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { formatDateTime } from "@/lib/format"
 import { useActivation, useCourierDay } from "@/services/ims-shipment-stock"
-import type { CourierDayMovement, CourierDayRow } from "@/types/ims-shipment-stock"
+import type { CourierDay, CourierDayMovement, CourierDayRow } from "@/types/ims-shipment-stock"
 
 const STATUS_TEXT: Record<string, string> = {
   out_for_delivery: "Out for delivery",
@@ -152,18 +155,52 @@ const COLUMNS: DataTableColumn<CourierDayRow>[] = [
   },
 ]
 
-/** Today's shipments (IST) with an Out for Delivery or RTO Delivered scan, one
- * row per AWB. The courier status is shown as it is; the stock columns are the
- * movements actually recorded for that shipment. */
+/** "YYYY-MM-DD" moved by `days` calendar days. */
+function shiftDay(day: string, days: number): string {
+  const d = new Date(`${day}T00:00:00Z`)
+  d.setUTCDate(d.getUTCDate() + days)
+  return d.toISOString().slice(0, 10)
+}
+
+function DayTotals({ s }: { s: NonNullable<CourierDay["summary"]> }) {
+  const cells: [string, string][] = [
+    ["OFD shipments", fmt(s.ofd_shipments)],
+    ["RTO Delivered shipments", fmt(s.rto_delivered_shipments)],
+    ["Stock deducted", `${fmt(s.deductions.units)} units`],
+    ["RTO stock added", `${fmt(s.additions.units)} units`],
+    ["AWBs not in OMS", fmt(s.unmatched_awbs)],
+  ]
+  return (
+    <dl aria-label="Day totals" className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+      {cells.map(([k, v]) => (
+        <div key={k} className="bg-card rounded-md border px-3 py-2">
+          <dt className="text-muted-foreground text-xs">{k}</dt>
+          <dd className="text-base font-semibold tabular-nums">{v}</dd>
+        </div>
+      ))}
+    </dl>
+  )
+}
+
+/** Shipments (IST day, default today) with an Out for Delivery or RTO Delivered
+ * scan, one row per AWB. Any earlier day can be picked. The courier status is
+ * shown as it is; the stock columns are the movements actually recorded. */
 export function CourierDayShipments({ status }: { status?: "ofd" | "rto_delivered" }) {
   const automationOn = useActivation().data?.controls?.warehouse_402_stock
+  const today = istDateKey(new Date())
+  const [day, setDay] = React.useState(today)
   const [search, setSearch] = React.useState("")
   const [page, setPage] = React.useState(1)
   const [pageSize, setPageSize] = React.useState(25)
   const q = useDebounced(search.trim(), 400)
-  const query = useCourierDay({ status, q, page, page_size: pageSize })
+  const query = useCourierDay({ status, day: day === today ? undefined : day, q, page, page_size: pageSize })
   const refreshing = query.isFetching && !query.isLoading
   const label = status === "ofd" ? "Out for Delivery" : status === "rto_delivered" ? "RTO Delivered" : "OFD / RTO Delivered"
+  const pick = (next: string) => {
+    if (!next || next > today) return
+    setDay(next)
+    setPage(1)
+  }
 
   return (
     <div className="flex flex-col gap-4">
@@ -174,7 +211,37 @@ export function CourierDayShipments({ status }: { status?: "ofd" | "rto_delivere
           setPage(1)
         }}
         searchPlaceholder="Search order or AWB"
+        extra={
+        <div className="flex items-center gap-1">
+          <Button variant="outline" size="sm" aria-label="Previous day" onClick={() => pick(shiftDay(day, -1))}>
+            <ChevronLeft className="size-4" />
+          </Button>
+          <Input
+            type="date"
+            aria-label="Day"
+            className="h-8 w-[150px]"
+            value={day}
+            max={today}
+            onChange={(e) => pick(e.target.value)}
+          />
+          <Button
+            variant="outline"
+            size="sm"
+            aria-label="Next day"
+            disabled={day >= today}
+            onClick={() => pick(shiftDay(day, 1))}
+          >
+            <ChevronRight className="size-4" />
+          </Button>
+          {day !== today && (
+            <Button variant="ghost" size="sm" onClick={() => pick(today)}>
+              Today
+            </Button>
+          )}
+        </div>
+        }
       />
+      {query.data?.summary && <DayTotals s={query.data.summary} />}
       {refreshing && (
         <div className="text-muted-foreground flex items-center gap-2 text-xs">
           <Loader2 className="size-3.5 animate-spin" />
@@ -188,7 +255,7 @@ export function CourierDayShipments({ status }: { status?: "ofd" | "rto_delivere
         data={query.data}
         onRetry={() => void query.refetch()}
         isEmpty={(d) => d.items.length === 0 && d.unmatched.length === 0}
-        emptyTitle={q ? "No shipments match this search" : `No ${label} shipments today.`}
+        emptyTitle={q ? "No shipments match this search" : `No ${label} shipments on ${day === today ? "today" : day}.`}
       >
         {(d) => (
           <div className={refreshing ? "pointer-events-none space-y-4 opacity-50 transition-opacity" : "space-y-4"}>

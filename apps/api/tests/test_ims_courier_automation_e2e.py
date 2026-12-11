@@ -74,6 +74,10 @@ async def test_webhook_to_inventory_history_and_back_again(
     await world.approve("SKU-A", ("SKU-A", 1))
     order_id, rows = await world.order(("SKU-A", 5))
     first, first_awb = await world.shipment(order_id)
+    # The order is split: Shiprocket already has its second shipment (no AWB yet),
+    # so the first parcel's contents cannot be taken from the order.
+    db_session.add(Shipment(order_id=order_id, source_system="shiprocket", external_id="SR-SECOND"))
+    await db_session.commit()
     client = await make_authenticated_client(
         db_session, permission_codes=["ims.read", "ims.stock.write", "ims.manage"]
     )
@@ -130,7 +134,7 @@ async def test_webhook_to_inventory_history_and_back_again(
     assert (waiting["awb"], waiting["deliveries"], waiting["reason"]) == (
         "SECOND-AWB",
         2,
-        "awb_differs_from_order_shipment",
+        "ambiguous_multiple_shipments_for_order",
     )
 
     linked = await _data(

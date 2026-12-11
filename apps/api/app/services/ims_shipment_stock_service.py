@@ -62,9 +62,10 @@ from app.integrations.shiprocket.normalizer import (
     WEBHOOK_TRACKING_NORMALIZER,
     normalize_shipment_status,
 )
+from app.models.audit_log import AuditLog
 from app.models.auth import User
 from app.models.enums import ShipmentStatus
-from app.models.ims import KIND_FINISHED, ImsItem, ImsLedger
+from app.models.ims import KIND_FINISHED, ImsBalance, ImsItem, ImsLedger
 from app.models.ims_shipment_stock import (
     KIND_DEDUCTION,
     KIND_RESTORATION,
@@ -797,6 +798,8 @@ class ShipmentStockService:
         self, state: ImsShipmentStock, shipment: Shipment, pickup: _Scan, already_returned: bool
     ) -> None:
         allocation = await self._allocation(shipment.id)
+        if state.contents_confirmed_at is None and not allocation:
+            allocation = await self._contents_from_order(state, shipment)
         if state.contents_confirmed_at is None or not allocation:
             self._set(state, STOCK_BLOCKED, "contents_unconfirmed")
             return
@@ -978,6 +981,65 @@ class ShipmentStockService:
                 ],
             },
         )
+
+    async def _contents_from_order(
+        self, state: ImsShipmentStock, shipment: Shipment
+    ) -> list[ImsShipmentAllocationLine]:
+        """The parcel's contents taken from its OMS order, only when that is
+        certain: the order has this one shipment (AWB) and nothing else, nothing
+        of it is allocated to another AWB, and every line has a SKU and a
+        quantity. Anything else (a split order, a line without SKU) still needs
+        staff to confirm the contents. Recorded in the audit as automatic."""
+        others = await self.session.scalar(
+            select(func.count())
+            .select_from(Shipment)
+            .where(Shipment.order_id == shipment.order_id, Shipment.id != shipment.id)
+        )
+        if others:
+            return []
+        if await self._allocated_elsewhere(shipment.order_id, shipment.id):
+            return []
+        # An AWB that staff linked to this order by hand (`courier_link_service`)
+        # was not matched by the OMS itself: its contents stay a staff decision.
+        linked_by_hand = await self.session.scalar(
+            select(func.count())
+            .select_from(AuditLog)
+            .where(
+                AuditLog.action == "courier.awb_linked",
+                AuditLog.entity_type == "shipment",
+                AuditLog.entity_id == str(shipment.id),
+            )
+        )
+        if linked_by_hand:
+            return []
+        items = await self._items_of_order(shipment.order_id)
+        if not items or any(not (i.sku or "").strip() or i.quantity <= 0 for i in items):
+            return []
+        lines = [
+            ImsShipmentAllocationLine(
+                shipment_id=shipment.id,
+                order_id=shipment.order_id,
+                order_item_id=i.id,
+                sku=i.sku.strip(),
+                quantity=i.quantity,
+            )
+            for i in items
+        ]
+        self.session.add_all(lines)
+        state.contents_confirmed_by = None
+        state.contents_confirmed_at = datetime.now(UTC)
+        await self.session.flush()
+        await self.audit.record(
+            user=None,
+            action="ims.shipment_contents_from_order",
+            entity_type="shipment",
+            entity_id=str(shipment.id),
+            new_value={
+                "reason": "single_parcel_order",
+                "lines": [{"sku": line.sku, "quantity": line.quantity} for line in lines],
+            },
+        )
+        return sorted(lines, key=lambda line: line.sku)
 
     @staticmethod
     def _note(event: str, shipment: Shipment) -> str:
@@ -1954,15 +2016,17 @@ class ShipmentStockService:
             raise
 
     async def verified_table_plan(self) -> dict[str, Any]:
-        """What applying the business-verified SKU table (`ims_shopify_delivered.
-        PRODUCTS`, approved 2 Dec 2026) to the stock rules would do. Read-only.
+        """What applying the business-verified SKU table to the stock rules would do.
+        Read-only.
 
-        Each SKU converts to units of its product's 1-unit pack record (where the
-        IMS counts that product). A product is HELD when that record is missing or
-        ambiguous, or when its stock unit is not confirmed (Herbal Masala: stock is
-        held on the 180-pack records, so it is unclear whether those figures are
-        Outers or 180-packs). Existing approved rules are never changed."""
-        from app.services.ims_shopify_delivered import PRODUCTS
+        Every product is counted in Outers (owner, 11 Dec 2026): its smallest pack is
+        1 Outer, the next 2, the next 3; Herbal Masala bulk orders are 21 Outers
+        (`ims_shopify_delivered.stock_skus`). Every SKU of a product converts to the
+        one pack record that holds the product's warehouse 402 stock, else to its
+        1-Outer pack record. A product is HELD when that record is missing or
+        ambiguous (several records hold its stock, or the base record is
+        duplicated). An approved rule that differs from the table is REPLACED."""
+        from app.services.ims_shopify_delivered import PRODUCTS, STOCK_UNIT, stock_skus
 
         items = (
             (
@@ -1986,21 +2050,38 @@ class ShipmentStockService:
             )
         ).scalars():
             rules[rule.sku].append(rule)
+        wh = await warehouse_402(self.session)
+        stocked: set[uuid.UUID] = set()
+        if wh is not None:
+            stocked = set(
+                (
+                    await self.session.execute(
+                        select(ImsBalance.item_id).where(
+                            ImsBalance.warehouse_id == wh.id, ImsBalance.quantity > 0
+                        )
+                    )
+                ).scalars()
+            )
         entries = []
         for product in PRODUCTS:
             base = product.skus[0][0]
-            records = by_sku.get(base, [])
             held = None
-            if product.category == ims_catalog.HERBAL_MASALA:
+            # The stock may sit on any pack record (Herbal Masala: the 180-pack one).
+            pack_records = {r.id: r for sku, _ in stock_skus(product) for r in by_sku.get(sku, [])}
+            holding = [r for r in pack_records.values() if r.id in stocked]
+            records = holding if holding else by_sku.get(base, [])
+            if len(holding) > 1:
                 held = (
-                    "Stock unit not confirmed: Herbal Masala stock is held on the 180-pack "
-                    "records, so it is unclear whether it was counted in Outers or packs."
+                    f"{product.name} stock is split across {len(holding)} pack records "
+                    f"({', '.join(sorted((r.sku or '').strip() for r in holding))}); "
+                    "move it onto one record first."
                 )
             elif not records:
-                held = f"No active IMS stock record for {base}."
+                held = f"No active IMS stock record for {product.name} ({base})."
             elif len(records) > 1:
                 held = f"{base} is on {len(records)} IMS stock records; merge them first."
-            for sku, units in product.skus:
+            stock_sku = (records[0].sku or base).strip() if records and not held else base
+            for sku, units in stock_skus(product):
                 existing = rules.get(sku, [])
                 state, reason = "ready", None
                 if held:
@@ -2010,18 +2091,22 @@ class ShipmentStockService:
                         len(existing) == 1
                         and existing[0].ims_item_id == records[0].id
                         and existing[0].units_per_sale == units
-                        and existing[0].count_unit.casefold() == product.unit.casefold()
+                        and existing[0].count_unit.casefold() == STOCK_UNIT.casefold()
                     )
-                    state = "approved" if same else "different_rule"
-                    reason = None if same else "An approved rule already differs; left as it is."
+                    state = "approved" if same else "replace"
+                    reason = (
+                        None
+                        if same
+                        else "An approved rule differs from the verified table; it is replaced."
+                    )
                 entries.append(
                     {
                         "sku": sku,
                         "product": product.name,
                         "category": product.category,
-                        "unit": product.unit,
+                        "unit": STOCK_UNIT,
                         "units_per_sale": units,
-                        "stock_sku": base,
+                        "stock_sku": stock_sku,
                         "stock_item_id": str(records[0].id) if records and not held else None,
                         "state": state,
                         "reason": reason,
@@ -2033,15 +2118,16 @@ class ShipmentStockService:
         return {"items": entries, "counts": dict(counts)}
 
     async def apply_verified_table(self) -> dict[str, Any]:
-        """Approve every "ready" SKU of `verified_table_plan`, through the normal
-        approval (same validation, audit and one-unit-per-product rule). Held,
-        already approved and differing SKUs are not touched."""
+        """Approve every "ready" SKU of `verified_table_plan` and replace every
+        differing rule ("replace"), through the normal approval (same validation,
+        audit and one-unit-per-product rule; the previous rule is revoked and kept
+        in the audit). Held and already approved SKUs are not touched."""
         if self.actor is None:
             raise ValidationError("A signed-in user must approve conversions.")
         plan = await self.verified_table_plan()
         approved, failed = [], []
         for entry in plan["items"]:
-            if entry["state"] != "ready":
+            if entry["state"] not in ("ready", "replace"):
                 continue
             try:
                 await self.approve_sku_rule(
@@ -2053,7 +2139,8 @@ class ShipmentStockService:
                             "count_unit": entry["unit"],
                         }
                     ],
-                    "From the verified SKU table approved on 2 Dec 2026.",
+                    "From the verified SKU table: every product counted in Outers "
+                    "(owner, 11 Dec 2026).",
                 )
                 approved.append(entry["sku"])
             except (ConflictError, ValidationError) as exc:

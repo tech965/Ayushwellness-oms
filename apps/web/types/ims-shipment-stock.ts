@@ -322,6 +322,28 @@ export interface CourierDay {
   page: number
   page_size: number
   unmatched: CourierDayUnmatched[]
+  /** The same day's totals (all statuses). */
+  summary?: NonNullable<StockSummary["today"]>
+}
+
+export interface WarehouseStockRow {
+  item_id: string
+  sku: string | null
+  name: string
+  /** The verified-table product, or null for bundles and records it does not cover. */
+  product: string | null
+  unit: string | null
+  balance: number
+  deducted: number
+  added: number
+  in_sku_table: boolean
+}
+
+export interface WarehouseStock {
+  day: string
+  warehouse_code: string
+  items: WarehouseStockRow[]
+  totals: { balance: number; deducted: number; added: number }
 }
 
 export interface CourierAlert {
@@ -478,7 +500,7 @@ export interface VerifiedTableEntry {
   units_per_sale: number
   stock_sku: string
   stock_item_id: string | null
-  state: "ready" | "approved" | "held" | "different_rule"
+  state: "ready" | "approved" | "held" | "replace"
   reason: string | null
 }
 

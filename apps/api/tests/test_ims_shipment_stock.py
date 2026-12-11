@@ -78,7 +78,11 @@ async def test_courier_pickup_deducts_confirmed_contents_in_ims_units(world: Wor
     assert await world.status(shipment_id) == ("deducted", None)
     [move] = await world.movements(shipment_id)
     assert (move.quantity, move.count_unit, move.awb, move.warehouse_id) == (
-        6, "Bottle", awb, world.w402)
+        6,
+        "Bottle",
+        awb,
+        world.w402,
+    )
     assert move.sku_breakdown[0]["sku"] == "SKU-A"
     assert move.courier_event_at == START + timedelta(hours=48)
     assert move.trigger_event_id is not None and move.created_at is not None
@@ -86,7 +90,10 @@ async def test_courier_pickup_deducts_confirmed_contents_in_ims_units(world: Wor
         await world.db.execute(select(ImsLedger).where(ImsLedger.movement_type == "shipment_out"))
     ).scalar_one()
     assert (row.quantity_delta, row.warehouse_id, row.shipment_movement_id) == (
-        -6, world.w402, move.id)
+        -6,
+        world.w402,
+        move.id,
+    )
     assert awb in row.notes and str(shipment_id) in row.notes
 
 
@@ -129,8 +136,12 @@ async def test_every_unmet_prerequisite_keeps_it_off(world: World, monkeypatch, 
     monkeypatch.setattr(ShipmentStockService, "reconcile", explode)
     # Saved directly: in live mode the webhook route does not use the stored path.
     world.db.add_all(
-        ShipmentEvent(shipment_id=shipment_id, status=s, source="shiprocket",
-                      event_timestamp=START + timedelta(hours=h))
+        ShipmentEvent(
+            shipment_id=shipment_id,
+            status=s,
+            source="shiprocket",
+            event_timestamp=START + timedelta(hours=h),
+        )
         for s, h in (("PICKED UP", 24), (OFD, 48))
     )
     await world.db.commit()
@@ -163,12 +174,28 @@ async def test_missing_warehouse_402_blocks_without_touching_others(world: World
     assert await world.shipment_ledger_rows() == 0
 
 
-async def test_unconfirmed_contents_block_until_staff_confirm(world: World):
+async def test_a_single_parcel_order_takes_its_contents_from_the_order(world: World):
     order_id, rows = await world.order(("SKU-A", 2))
     shipment_id, awb = await world.shipment(order_id)
     await world.travel(awb, "PICKED UP", OFD)
+
+    # The order has this one AWB, so its lines are the parcel: deducted once.
+    assert await world.status(shipment_id) == ("deducted", None)
+    assert await world.balance("SKU-A") == 94
+    assert [(a.sku, a.quantity) for a in await world.allocation(shipment_id)] == [("SKU-A", 2)]
+    state = await world.state(shipment_id)
+    assert state.contents_confirmed_at is not None and state.contents_confirmed_by is None
+    with pytest.raises(ConflictError, match="can no longer be changed"):
+        await world.confirm(shipment_id, {rows["SKU-A"]: 1})
+
+
+async def test_a_split_order_blocks_until_staff_confirm(world: World):
+    order_id, rows = await world.order(("SKU-A", 2))
+    shipment_id, awb = await world.shipment(order_id)
+    await world.shipment(order_id)  # a second AWB of the same order
+    await world.travel(awb, "PICKED UP", OFD)
     assert await world.status(shipment_id) == ("blocked", "contents_unconfirmed")
-    assert await world.balance("SKU-A") == 100  # a single AWB is never inferred
+    assert await world.balance("SKU-A") == 100  # which parcel holds what is never guessed
 
     result = await world.confirm(shipment_id, {rows["SKU-A"]: 2})  # after OFD
 
@@ -209,8 +236,13 @@ async def test_a_conversion_needs_explicit_whole_units(world: World, units):
     with pytest.raises(ValidationError):
         await ShipmentStockService(world.db, await world.user()).approve_sku_rule(
             "SKU-X",
-            [{"ims_item_id": world.items["SKU-A"], "units_per_sale": units,
-              "count_unit": "Bottle"}],
+            [
+                {
+                    "ims_item_id": world.items["SKU-A"],
+                    "units_per_sale": units,
+                    "count_unit": "Bottle",
+                }
+            ],
         )
 
 
@@ -223,7 +255,9 @@ async def test_changing_a_conversion_keeps_history(world: World):
     await world.approve("SKU-A", ("SKU-A", 5))
     rules = (await world.db.execute(select(ImsSkuUnitRule))).scalars().all()
     assert sorted((r.units_per_sale, r.revoked_at is None) for r in rules) == [
-        (3, False), (5, True)]
+        (3, False),
+        (5, True),
+    ]
 
 
 async def test_insufficient_stock_moves_nothing_then_retries(world: World):
@@ -237,7 +271,10 @@ async def test_insufficient_stock_moves_nothing_then_retries(world: World):
     state = await world.state(shipment_id)
     assert (state.status, state.reason_code) == ("blocked", "insufficient_stock")
     assert state.reason_detail["products"][0] | {"product": None} == {
-        "product": None, "available": 1, "required": 4}
+        "product": None,
+        "available": 1,
+        "required": 4,
+    }
     assert (await world.balance("SKU-A"), await world.balance("SKU-B")) == (100, 1)
     assert await world.shipment_ledger_rows() == 0
 
@@ -355,7 +392,10 @@ async def test_partial_and_damaged_returns_restore_only_sellable_once(world: Wor
     assert result["status"] == "return_confirmed" and result["can_confirm_return"] is False
     [deducted] = [m for m in result["movements"] if m["kind"] == "deduction"]
     assert deducted["return"] == {
-        "sellable_quantity": 7, "damaged_quantity": 3, "not_received_quantity": 2}
+        "sellable_quantity": 7,
+        "damaged_quantity": 3,
+        "not_received_quantity": 2,
+    }
     [restored] = await world.movements(shipment_id, "restoration")
     assert (restored.quantity, restored.warehouse_id) == (7, world.w402)
     assert restored.original_movement_id == (await world.movements(shipment_id))[0].id
@@ -473,10 +513,12 @@ async def test_inventory_history_search_by_order_awb_and_reference(world: World)
     assert row["closing"] == row["opening"] + 3 - 3
     # Opening is the product's true balance, the same as a product search shows,
     # over a range that starts after its stock was booked.
-    later = await svc.item_date_summary(q=awb, date_from=today + timedelta(days=1),
-                                        date_to=today + timedelta(days=1))
-    by_sku = await svc.item_date_summary(q="SKU-A", date_from=today + timedelta(days=1),
-                                         date_to=today + timedelta(days=1))
+    later = await svc.item_date_summary(
+        q=awb, date_from=today + timedelta(days=1), date_to=today + timedelta(days=1)
+    )
+    by_sku = await svc.item_date_summary(
+        q="SKU-A", date_from=today + timedelta(days=1), date_to=today + timedelta(days=1)
+    )
     key = row["item"]["product_key"]
     [later_row] = [r for r in later["items"] if r["item"]["product_key"] == key]
     [sku_row] = [r for r in by_sku["items"] if r["item"]["product_key"] == key]
@@ -502,8 +544,10 @@ async def test_a_return_cannot_exceed_the_deduction(world: World):
     with pytest.raises(ValidationError):
         await _return(world, shipment_id, (-1, 0))
     service = ShipmentStockService(world.db, await world.user())
-    for lines in ([], [{"movement_id": uuid.uuid4(), "sellable_quantity": 1,
-                        "damaged_quantity": 0}]):
+    for lines in (
+        [],
+        [{"movement_id": uuid.uuid4(), "sellable_quantity": 1, "damaged_quantity": 0}],
+    ):
         with pytest.raises(ValidationError, match="every deducted product"):
             await service.confirm_return(shipment_id, lines)
     assert await world.balance("SKU-A") == 94
@@ -635,14 +679,17 @@ async def test_cancellation(world: World):
     await world.db.commit()
     await world.db.refresh(shipment)
     world.db.add_all(
-        ShipmentEvent(shipment_id=cancelled_first, status=s, source="shiprocket",
-                      event_timestamp=START + timedelta(hours=h))
+        ShipmentEvent(
+            shipment_id=cancelled_first,
+            status=s,
+            source="shiprocket",
+            event_timestamp=START + timedelta(hours=h),
+        )
         for s, h in (("PICKED UP", 24), (OFD, 48))
     )
     await world.db.commit()
     await ShipmentStockService(world.db).reconcile(cancelled_first)
-    assert await world.status(cancelled_first) == (
-        "needs_review", "cancelled_after_pickup")
+    assert await world.status(cancelled_first) == ("needs_review", "cancelled_after_pickup")
     assert await world.balance("SKU-A") == 94
 
 
@@ -671,7 +718,8 @@ async def test_a_deducted_shipment_cannot_be_marked_manual(world: World):
     await world.travel(awb, "PICKED UP", OFD)
     with pytest.raises(ConflictError, match="already deducted"):
         await ShipmentStockService(world.db, await world.user()).mark_handled_manually(
-            shipment_id, "by hand")
+            shipment_id, "by hand"
+        )
 
 
 async def test_sweep_revisits_only_shipments_that_can_have_changed(world: World, monkeypatch):
@@ -693,8 +741,14 @@ async def test_sweep_revisits_only_shipments_that_can_have_changed(world: World,
     assert seen == [blocked]
 
     seen.clear()
-    world.db.add(ShipmentEvent(shipment_id=settled, status="RTO DELIVERED", source="shiprocket",
-                               event_timestamp=START + timedelta(hours=90)))
+    world.db.add(
+        ShipmentEvent(
+            shipment_id=settled,
+            status="RTO DELIVERED",
+            source="shiprocket",
+            event_timestamp=START + timedelta(hours=90),
+        )
+    )
     await world.db.commit()  # saved, but the immediate hook never ran
     await sweep(_TestSessionLocal)
     assert sorted(seen) == sorted([blocked, settled])
@@ -716,9 +770,14 @@ async def test_only_real_courier_events_count(world: World, source):
     shipment_id, _ = await world.parcel()
     for status, hours in (("PICKED UP", 24), (OFD, 48)):
         await ShipmentService(world.db).add_tracking_event(
-            shipment_id, external_event_id=None, status=status, location=None,
-            event_timestamp=START + timedelta(hours=hours), description=None,
-            courier_name=None, source=source,
+            shipment_id,
+            external_event_id=None,
+            status=status,
+            location=None,
+            event_timestamp=START + timedelta(hours=hours),
+            description=None,
+            courier_name=None,
+            source=source,
         )
     await ShipmentStockService(world.db).reconcile(shipment_id)
     await sweep(_TestSessionLocal)
@@ -745,8 +804,10 @@ async def test_a_stock_failure_never_blocks_tracking(world: World, monkeypatch):
     await world.travel(awb, "PICKED UP", OFD)  # must not raise
 
     events = await world.db.scalar(
-        select(func.count()).select_from(ShipmentEvent).where(
-            ShipmentEvent.shipment_id == shipment_id))
+        select(func.count())
+        .select_from(ShipmentEvent)
+        .where(ShipmentEvent.shipment_id == shipment_id)
+    )
     assert events == 2 and await world.shipment_ledger_rows() == 0
     monkeypatch.undo()
     activate(monkeypatch)
@@ -757,7 +818,8 @@ async def test_a_stock_failure_never_blocks_tracking(world: World, monkeypatch):
 async def test_bulk_tracking_refresh_also_triggers_stock(world: World):
     shipment_id, awb = await world.parcel()
     job = SyncJob(
-        integration_id=await _integration(world.db), entity_type="tracking",
+        integration_id=await _integration(world.db),
+        entity_type="tracking",
         sync_type=SyncType.FULL,
     )
     world.db.add(job)
@@ -766,10 +828,14 @@ async def test_bulk_tracking_refresh_also_triggers_stock(world: World):
     class Adapter:
         async def get_tracking(self, value: str):
             assert value == awb
-            return {"tracking_data": {"shipment_track_activities": [
-                {"id": "2", "status": OFD, "date": courier_time(48)},
-                {"id": "1", "status": "PICKED UP", "date": courier_time(24)},
-            ]}}
+            return {
+                "tracking_data": {
+                    "shipment_track_activities": [
+                        {"id": "2", "status": OFD, "date": courier_time(48)},
+                        {"id": "1", "status": "PICKED UP", "date": courier_time(24)},
+                    ]
+                }
+            }
 
     await refresh_tracking(world.db, job.id, Adapter())
 
@@ -781,8 +847,12 @@ async def _integration(db: AsyncSession) -> uuid.UUID:
     from app.models.enums import IntegrationStatus, IntegrationType
     from app.models.integration import Integration
 
-    row = Integration(name="Shiprocket", code="shiprocket", type=IntegrationType.COURIER,
-                      status=IntegrationStatus.CONNECTED)
+    row = Integration(
+        name="Shiprocket",
+        code="shiprocket",
+        type=IntegrationType.COURIER,
+        status=IntegrationStatus.CONNECTED,
+    )
     db.add(row)
     await db.commit()
     return row.id
@@ -806,26 +876,33 @@ async def test_api_permissions_validation_and_review_flow(
     shipment_id, awb = await world.shipment(order_id)
     assert (await client.get(f"{URL}/status")).status_code == 401
     outsider = await make_authenticated_client(
-        db_session, permission_codes=["orders.read"], email="o@x.com")
+        db_session, permission_codes=["orders.read"], email="o@x.com"
+    )
     assert (await outsider.get(f"{URL}/shipments")).status_code == 403
 
     reader = await make_authenticated_client(
-        db_session, permission_codes=["ims.read"], email="r@x.com")
-    body = {"lines": [{"order_item_id": str(rows["SKU-A"]), "quantity": 2}],
-            "parcel_checked": True}
-    rule = {"sku": "NEW", "components": [{"ims_item_id": str(world.items["SKU-A"]),
-            "units_per_sale": 1, "count_unit": "Bottle"}]}
+        db_session, permission_codes=["ims.read"], email="r@x.com"
+    )
+    body = {"lines": [{"order_item_id": str(rows["SKU-A"]), "quantity": 2}], "parcel_checked": True}
+    rule = {
+        "sku": "NEW",
+        "components": [
+            {"ims_item_id": str(world.items["SKU-A"]), "units_per_sale": 1, "count_unit": "Bottle"}
+        ],
+    }
     assert (await reader.get(f"{URL}/status")).json()["data"]["active"] is True
     found = (await reader.get(f"{URL}/lookup?q={awb}")).json()["data"]["items"]
     assert [f["shipment_id"] for f in found] == [str(shipment_id)]
     detail = (await reader.get(f"{URL}/shipments/{shipment_id}")).json()["data"]
     assert detail["status"] is None and detail["order_items"][0]["suggested_quantity"] == 2
-    assert (await reader.put(f"{URL}/shipments/{shipment_id}/contents", json=body)
-            ).status_code == 403
+    assert (
+        await reader.put(f"{URL}/shipments/{shipment_id}/contents", json=body)
+    ).status_code == 403
     assert (await reader.put(f"{URL}/sku-rules", json=rule)).status_code == 403
 
     writer = await make_authenticated_client(
-        db_session, permission_codes=["ims.read", "ims.stock.write"], email="w@x.com")
+        db_session, permission_codes=["ims.read", "ims.stock.write"], email="w@x.com"
+    )
     assert (await writer.put(f"{URL}/sku-rules", json=rule)).status_code == 403
     path = f"{URL}/shipments/{shipment_id}/contents"
     assert (await writer.put(path, json={**body, "parcel_checked": False})).status_code == 422
@@ -835,28 +912,34 @@ async def test_api_permissions_validation_and_review_flow(
     assert (await writer.put(path, json=body)).status_code == 200
 
     manager = await make_authenticated_client(
-        db_session, permission_codes=["ims.read", "ims.manage"], email="m@x.com")
-    no_units = {"sku": "NEW", "components": [
-        {"ims_item_id": str(world.items["SKU-A"]), "count_unit": "Bottle"}]}
+        db_session, permission_codes=["ims.read", "ims.manage"], email="m@x.com"
+    )
+    no_units = {
+        "sku": "NEW",
+        "components": [{"ims_item_id": str(world.items["SKU-A"]), "count_unit": "Bottle"}],
+    }
     assert (await manager.put(f"{URL}/sku-rules", json=no_units)).status_code == 422
     assert (await manager.put(f"{URL}/sku-rules", json=rule)).status_code == 200
     listed = (await reader.get(f"{URL}/sku-rules")).json()["data"]["items"]
     assert {r["sku"]: r["approved"] for r in listed} == {"NEW": True, "SKU-A": True}
-    assert (await manager.post(f"{URL}/sku-rules/revoke", json={"sku": "NEW"})
-            ).status_code == 200
+    assert (await manager.post(f"{URL}/sku-rules/revoke", json={"sku": "NEW"})).status_code == 200
 
     await world.travel(awb, "PICKED UP", OFD, "RTO DELIVERED")
     queue = (await reader.get(f"{URL}/shipments?view=action")).json()["data"]
     assert [(i["awb"], i["status"]) for i in queue["items"]] == [
-        (awb, "awaiting_return_verification")]
+        (awb, "awaiting_return_verification")
+    ]
     detail = (await reader.get(f"{URL}/shipments/{shipment_id}")).json()["data"]
     movement = detail["movements"][0]["movement_id"]
-    receipt = {"lines": [{"movement_id": movement, "sellable_quantity": 4,
-                          "damaged_quantity": 1}], "physically_received": True}
+    receipt = {
+        "lines": [{"movement_id": movement, "sellable_quantity": 4, "damaged_quantity": 1}],
+        "physically_received": True,
+    }
     path = f"{URL}/shipments/{shipment_id}/return-receipt"
     assert (await reader.post(path, json=receipt)).status_code == 403
-    assert (await writer.post(path, json={**receipt, "physically_received": False})
-            ).status_code == 422
+    assert (
+        await writer.post(path, json={**receipt, "physically_received": False})
+    ).status_code == 422
     assert (await writer.post(path, json=receipt)).status_code == 200
     assert (await writer.post(path, json=receipt)).status_code == 409
     assert await world.balance("SKU-A") == 98
@@ -865,9 +948,7 @@ async def test_api_permissions_validation_and_review_flow(
     assert {"shipment_out", "shipment_return_in"} <= {m["movement_type"] for m in ledger}
 
 
-async def test_contents_can_be_prepared_while_off_without_moving_stock(
-    world: World, monkeypatch
-):
+async def test_contents_can_be_prepared_while_off_without_moving_stock(world: World, monkeypatch):
     monkeypatch.setattr(settings, "IMS_SHIPMENT_STOCK_ENABLED", False)
     shipment_id, _ = await world.parcel()
     assert (await world.state(shipment_id)).contents_confirmed_at is not None
@@ -932,8 +1013,10 @@ async def test_a_second_parcel_never_moves_the_first_parcels_stock(world: World,
     order = await world.db.get(Order, order_id)
     before = await world.balance("SKU-A")
     payload = {
-        "awb": "AWB-SECOND-PARCEL", "current_status": "OUT FOR DELIVERY",
-        "current_timestamp": courier_time(30), "channel_order_id": order.order_number,
+        "awb": "AWB-SECOND-PARCEL",
+        "current_status": "OUT FOR DELIVERY",
+        "current_timestamp": courier_time(30),
+        "channel_order_id": order.order_number,
     }
     if new_shipment_id:
         payload["shipment_id"] = new_shipment_id

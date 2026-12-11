@@ -9,7 +9,11 @@ from decimal import Decimal
 from app.core.config import settings
 from app.models.auth import User
 from app.models.ims import ImsBalance, ImsItem, ImsLedger
-from app.models.ims_shipment_stock import ImsShipmentMovement, ImsShipmentStock
+from app.models.ims_shipment_stock import (
+    ImsShipmentAllocationLine,
+    ImsShipmentMovement,
+    ImsShipmentStock,
+)
 from app.models.inventory_architecture import Warehouse
 from app.models.order import Order, OrderItem
 from app.models.shipment import Shipment
@@ -146,9 +150,18 @@ class World:
         await self.db.commit()
         return shipment.id, awb
 
-    async def confirm(
-        self, shipment_id, lines: dict[uuid.UUID, int], warehouse_id=None
-    ) -> dict:
+    async def allocation(self, shipment_id) -> list[ImsShipmentAllocationLine]:
+        return list(
+            (
+                await self.db.execute(
+                    select(ImsShipmentAllocationLine)
+                    .where(ImsShipmentAllocationLine.shipment_id == shipment_id)
+                    .order_by(ImsShipmentAllocationLine.sku)
+                )
+            ).scalars()
+        )
+
+    async def confirm(self, shipment_id, lines: dict[uuid.UUID, int], warehouse_id=None) -> dict:
         return await ShipmentStockService(self.db, await self.user()).confirm_contents(
             shipment_id,
             [{"order_item_id": k, "quantity": v} for k, v in lines.items()],
