@@ -32,7 +32,13 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tests.conftest import _TestSessionLocal
-from tests.ims_shipment_stock_helpers import START, World, activate, courier_time
+from tests.ims_shipment_stock_helpers import (
+    START,
+    World,
+    activate,
+    courier_time,
+    hold_automatic_rto,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -43,6 +49,7 @@ URL = "/api/v1/ims/shipment-stock"
 @pytest.fixture(autouse=True)
 def _active(monkeypatch):
     activate(monkeypatch)
+    hold_automatic_rto(monkeypatch)
 
 
 @pytest.fixture
@@ -187,6 +194,16 @@ async def test_a_single_parcel_order_takes_its_contents_from_the_order(world: Wo
     assert state.contents_confirmed_at is not None and state.contents_confirmed_by is None
     with pytest.raises(ConflictError, match="can no longer be changed"):
         await world.confirm(shipment_id, {rows["SKU-A"]: 1})
+
+
+async def test_a_hand_linked_awb_never_takes_its_contents_from_the_order(world: World):
+    shipment_id, awb = await world.parcel(quantity=2, confirm=False, linked_by_hand=True)
+    await world.travel(awb, "PICKED UP", OFD)
+
+    # Staff matched this AWB to the order, not the OMS: its contents stay theirs to confirm.
+    assert await world.status(shipment_id) == ("blocked", "contents_unconfirmed")
+    assert await world.balance("SKU-A") == 100
+    assert await world.allocation(shipment_id) == []
 
 
 async def test_a_split_order_blocks_until_staff_confirm(world: World):
@@ -376,7 +393,7 @@ async def test_rto_never_restores_until_staff_confirm_receipt(world: World):
     await world.webhook(awb, "RTO DELIVERED", 90)
     await world.webhook(awb, "RTO DELIVERED", 90)
 
-    assert await world.status(shipment_id) == ("awaiting_return_verification", None)
+    assert await world.status(shipment_id) == ("awaiting_return_verification", "rto_time_unproven")
     assert await world.balance("SKU-A") == 88
     # The existing OMS workflow is unchanged: it also waits for its own verification.
     rto = (await world.db.execute(select(RTO))).scalar_one()
@@ -602,18 +619,27 @@ async def test_return_reported_before_the_pickup_scan(world: World):
     assert await world.balance("SKU-A") == 94
 
 
-async def test_out_for_delivery_is_the_fallback_and_a_late_pickup_never_deducts_twice(
+async def test_out_for_delivery_alone_never_deducts_and_a_late_pickup_deducts_once(
     world: World,
 ):
+    """Picked Up is the only trigger: Out for Delivery or Delivered without a
+    pickup scan are held for review, never deducted."""
     shipment_id, awb = await world.parcel()
     await world.webhook(awb, OFD, 48)
+    await world.webhook(awb, OFD, 48)
+    assert await world.status(shipment_id) == ("needs_review", "no_reliable_pickup_scan")
+    assert await world.balance("SKU-A") == 100
+    await world.webhook(awb, "DELIVERED", 50)
+    assert await world.balance("SKU-A") == 100
+    await world.webhook(awb, "PICKED UP", 24)  # the missed pickup scan arrives afterwards
     assert await world.status(shipment_id) == ("deducted", None)
     assert await world.balance("SKU-A") == 94
-    await world.webhook(awb, "PICKED UP", 72)  # the missed pickup scan arrives afterwards
-    await world.webhook(awb, OFD, 47)  # repeated scans
-    await world.webhook(awb, "PICKED UP", 72)
+    await world.webhook(awb, "PICKED UP", 24)  # repeated scans and a sweep
+    await world.webhook(awb, OFD, 47)
+    await sweep(_TestSessionLocal)
     assert await world.status(shipment_id) == ("deducted", None)
     assert await world.balance("SKU-A") == 94
+    assert len(await world.movements(shipment_id)) == 1
 
 
 async def test_pickup_then_out_for_delivery_deducts_once(world: World):
@@ -630,7 +656,6 @@ async def test_pickup_then_out_for_delivery_deducts_once(world: World):
     ("pickup_hours", "expected"),
     [
         (-48, ("not_eligible", "dispatched_before_start")),
-        (3, ("needs_review", "too_close_to_start_time")),  # may be IST, before start
         (None, ("needs_review", "no_reliable_pickup_scan")),  # webhook stamped "now"
     ],
 )
@@ -639,8 +664,7 @@ async def test_historical_or_unproven_shipments_never_move_stock(
 ):
     shipment_id, awb = await world.parcel()
     await world.webhook(awb, "PICKED UP", pickup_hours)
-    if pickup_hours is not None:  # a timed Out for Delivery would be the fallback trigger
-        await world.webhook(awb, OFD, 48)
+    await world.webhook(awb, OFD, 48)
     await sweep(_TestSessionLocal)
     assert await world.status(shipment_id) == expected
     assert await world.balance("SKU-A") == 100
@@ -752,7 +776,7 @@ async def test_sweep_revisits_only_shipments_that_can_have_changed(world: World,
     await world.db.commit()  # saved, but the immediate hook never ran
     await sweep(_TestSessionLocal)
     assert sorted(seen) == sorted([blocked, settled])
-    assert await world.status(settled) == ("awaiting_return_verification", None)
+    assert await world.status(settled) == ("awaiting_return_verification", "rto_time_unproven")
 
 
 async def test_current_status_alone_never_moves_stock(world: World):
@@ -811,6 +835,7 @@ async def test_a_stock_failure_never_blocks_tracking(world: World, monkeypatch):
     assert events == 2 and await world.shipment_ledger_rows() == 0
     monkeypatch.undo()
     activate(monkeypatch)
+    hold_automatic_rto(monkeypatch)
     await sweep(_TestSessionLocal)  # interrupted work is recovered
     assert await world.balance("SKU-A") == 94
 
@@ -1029,3 +1054,63 @@ async def test_a_second_parcel_never_moves_the_first_parcels_stock(world: World,
     if new_shipment_id is None:
         assert result.matched is False  # held for a person: nothing to key it on
         assert result.match_strategy == "awb_differs_from_order_shipment"
+
+
+async def test_a_pickup_soon_after_the_start_deducts_when_its_time_is_unshifted(world: World):
+    """A courier time saved after the moment it names cannot be an IST time
+    stored 5h30 early, so a pickup 3 hours after the start counts."""
+    shipment_id, awb = await world.parcel()
+    await world.webhook(awb, "PICKED UP", 3)
+    assert await world.status(shipment_id) == ("deducted", None)
+    assert await world.balance("SKU-A") == 94
+
+
+async def test_a_pickup_time_that_looks_shifted_near_the_start_is_held(
+    world: World, monkeypatch
+):
+    """A Shiprocket time that lies after its own save time may be IST stored as
+    UTC: within 5h30 of the start it is held, never deducted."""
+    monkeypatch.setattr(settings, "IMS_SHIPMENT_STOCK_ENABLED", False)
+    shipment_id, awb = await world.parcel()
+    await world.webhook(awb, "PICKED UP", 3)
+    query = select(ShipmentEvent).where(ShipmentEvent.shipment_id == shipment_id)
+    [event] = (await world.db.execute(query)).scalars().all()
+    event.created_at = event.event_timestamp - timedelta(hours=1)  # saved "before" it happened
+    await world.db.commit()
+    activate(monkeypatch)
+    hold_automatic_rto(monkeypatch)
+    await sweep(_TestSessionLocal)
+    assert await world.status(shipment_id) == ("needs_review", "too_close_to_start_time")
+    assert await world.balance("SKU-A") == 100
+
+
+async def test_a_parcel_booked_before_the_start_but_picked_up_after_deducts_once(
+    world: World,
+):
+    """The boundary is the pickup time, not when the OMS shipment was created."""
+    shipment_id, awb = await world.parcel()
+    shipment = await world.db.get(Shipment, shipment_id)
+    shipment.created_at = START - timedelta(days=2)
+    await world.db.commit()
+    await world.webhook(awb, "PICKED UP", 5)
+    await world.webhook(awb, "PICKED UP", 5)
+    await sweep(_TestSessionLocal)
+    assert await world.status(shipment_id) == ("deducted", None)
+    assert await world.balance("SKU-A") == 94
+
+
+async def test_a_state_settled_by_the_old_creation_rule_is_reevaluated(world: World):
+    """Parcels marked "created before activation" under the earlier rule are
+    looked at again by the sweep and judged by their pickup time."""
+    shipment_id, awb = await world.parcel()
+    await world.webhook(awb, "PICKED UP", 5)
+    before = await world.balance("SKU-A")
+    picked_early, awb_early = await world.parcel()
+    await world.webhook(awb_early, "PICKED UP", -5)
+    for sid in (picked_early,):
+        state = await world.state(sid)
+        state.status, state.reason_code = "not_eligible", "created_before_activation"
+    await world.db.commit()
+    await sweep(_TestSessionLocal)
+    assert await world.status(picked_early) == ("not_eligible", "dispatched_before_start")
+    assert await world.balance("SKU-A") == before

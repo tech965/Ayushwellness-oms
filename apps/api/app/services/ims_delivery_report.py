@@ -99,6 +99,7 @@ from app.services.ims_shipment_stock_service import (
     NIMBUSPOST_EVENT_SOURCES,
     WAREHOUSE_CODE,
     activation_status,
+    automatic_return_lines,
     relevant_event_filter,
     warehouse_402,
 )
@@ -491,6 +492,13 @@ class DeliveryReport:
                 .order_by(ImsShipmentReturnLine.confirmed_at, ImsShipmentMovement.product_key)
             )
         ).all()
+        # Automatic RTO credits count as receipts of everything deducted.
+        receipts = [
+            *receipts,
+            *await automatic_return_lines(
+                self.session, warehouse_id=self.warehouse_id, start=start, end=end
+            ),
+        ]
 
         # Courier RTO Delivered in the range with no staff receipt (as of now).
         rto_deductions = [m for key in rto_scans for m in at_402.get(key, [])]
@@ -504,6 +512,10 @@ class DeliveryReport:
                         )
                     )
                 ).scalars()
+            )
+            received_ids.update(
+                line.deduction_movement_id
+                for line, _ in await automatic_return_lines(self.session, deduction_ids=chunk)
             )
         awaiting: list[Any] = [m for m in rto_deductions if m.id not in received_ids]
         # Received without a deduction: not awaiting. Their quantities are in the

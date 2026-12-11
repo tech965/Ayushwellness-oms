@@ -58,6 +58,8 @@ export interface StockOverview {
   page_size: number
   warehouses: ImsWarehouse[]
   totals: { by_warehouse: Record<string, number>; total: number }
+  /** Stock on bundle/kit records, which are not listed as products. */
+  excluded_bundle_stock?: { by_warehouse: Record<string, number>; total: number }
 }
 
 export interface PackagingUnitCell {

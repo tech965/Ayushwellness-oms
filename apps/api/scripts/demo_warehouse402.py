@@ -11,7 +11,9 @@ stock-count reference and baseline.
 
 Parcel contents are taken from the Shopify fulfilment that lists the AWB. That
 step is done HERE, by the demo, on behalf of staff: the live automation does not
-read Shopify fulfilments and still requires a person to confirm contents.
+read Shopify fulfilments. It takes a parcel's contents from the OMS order only
+when that order has this one AWB (and it was not linked by hand); otherwise a
+person confirms the contents.
 """
 
 from __future__ import annotations
@@ -396,16 +398,15 @@ async def run(connection: Any = None) -> dict[str, Any]:
             back_hour = await webhook(a[2], "RTO DELIVERED")
             await webhook(a[2], "RTO DELIVERED", back_hour)
             await sweep(factory)
-            await note("A RTO delivered, repeated: waits for staff", state=(await state(a[1]))[0])
+            await note("A RTO delivered, repeated: credited once", state=(await state(a[1]))[0])
             moves = await deductions(a[1])
             lines = [
-                {"movement_id": moves["Outer"].id, "sellable_quantity": 1, "damaged_quantity": 1},
+                {"movement_id": moves["Outer"].id, "sellable_quantity": 2, "damaged_quantity": 0},
                 {"movement_id": moves["Jar"].id, "sellable_quantity": 3, "damaged_quantity": 0},
             ]
-            assert await received(a[1], lines, "DEMO receipt: 1 Outer damaged") is None
-            await note("Staff confirm A: 1 Outer and 3 Jar sellable, 1 Outer damaged")
+            await note("A credited automatically: the 2 Outer and 3 Jar deducted, no staff step")
             refused = await received(a[1], lines, "again")
-            await note("Staff confirm A again (refused)", refused=refused)
+            await note("Staff confirm A (refused: already credited)", refused=refused)
 
             # ------------------------------------------------ cases that move nothing
             c = await order("DEMO-C", [(GUMMY, 4)])
@@ -469,14 +470,13 @@ async def run(connection: Any = None) -> dict[str, Any]:
             await webhook(j[2], "PICKED UP")
             await note("J: AWB in no Shopify fulfilment", held=held, state=(await state(j[1]))[1])
 
-            # ------------------------------------------------ damaged and missing return
+            # ------------------------------------------------ automatic return, split parcel
             await webhook(g1[2], "RTO DELIVERED")
-            await set_active(GUMMY, False)
+            await note("G first parcel RTO Delivered: its own 3 Jar credited, G second stays out")
             jar = (await deductions(g1[1]))["Jar"]
             one = [{"movement_id": jar.id, "sellable_quantity": 1, "damaged_quantity": 1}]
-            assert await received(g1[1], one, "DEMO: 1 sellable, 1 damaged, 1 missing") is None
-            await note("G first parcel back: 1 sellable, 1 damaged, 1 missing (SKU inactive)")
-            await set_active(GUMMY, True)
+            refused = await received(g1[1], one, "DEMO: a second receipt")
+            await note("G first parcel: a staff receipt is refused", refused=refused)
 
             # ------------------------------------------------ history and reconciliation
             found: list[dict[str, Any]] = []

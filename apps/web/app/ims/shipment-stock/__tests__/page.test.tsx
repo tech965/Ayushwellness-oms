@@ -63,13 +63,13 @@ vi.mock("@/services/ims-shipment-stock", () => ({
   useStockSummary: () => query(state.summary),
   useCourierDay: (params: { status: string }) => {
     state.courierDay(params)
-    const ofd = params.status === "ofd"
+    const ofd = params.status === "picked_up"
     return query({
       day: "2026-12-10", status: params.status, total_items: 1, page: 1, page_size: 25,
       items: [{
         shipment_id: ofd ? "c1" : "c2", order_number: ofd ? "#OFD1" : "#RTO1", awb: ofd ? "OFDAWB1" : "RTOAWB1",
-        courier: "Shiprocket", latest_status: ofd ? "out_for_delivery" : "rto_delivered",
-        event_at: "2026-12-10T05:00:00+00:00", ofd_at: ofd ? "2026-12-10T05:00:00+00:00" : null,
+        courier: "Shiprocket", latest_status: ofd ? "picked_up" : "rto_delivered",
+        event_at: "2026-12-10T05:00:00+00:00", picked_up_at: ofd ? "2026-12-10T05:00:00+00:00" : null,
         rto_delivered_at: ofd ? null : "2026-12-10T05:00:00+00:00",
         lines: [{ product: "Herbal Masala Paan", sku: "AW-HM-PN-60", ordered_quantity: 2, in_this_parcel: null, sku_mapped: !ofd }],
         expected: [{ product: "Paan Flavour", unit: "Outer", units: 2 }],
@@ -232,7 +232,7 @@ describe("Shipment Stock page", () => {
     state.summary = {
       warehouse_code: "402", deductions: { entries: 3, units: 36 }, additions: { entries: 1, units: 5 },
       awaiting_receipt: 0, test_entries: 0,
-      today: { day: "2026-12-10", ofd_shipments: 123, rto_delivered_shipments: 6,
+      today: { day: "2026-12-10", picked_up_shipments: 123, rto_delivered_shipments: 6,
         deductions: { entries: 0, units: 0 }, additions: { entries: 0, units: 0 }, unmatched_awbs: 3 },
     }
     state.courierDay.mockReset()
@@ -392,18 +392,18 @@ describe("Shipment Stock page", () => {
   it("shows today's courier numbers beside the actual stock moved", () => {
     renderWithProviders(<ShipmentStockPage />)
     const today = screen.getByLabelText("Today")
-    expect(today).toHaveTextContent("Today's OFD shipments123")
+    expect(today).toHaveTextContent("Today's Picked Up shipments123")
     expect(today).toHaveTextContent("Today's RTO Delivered shipments6")
     expect(today).toHaveTextContent("Today's stock deductions0")
     expect(today).toHaveTextContent("Today's RTO stock additions0")
   })
 
-  it("lists today's OFD shipments even without stock movement, and AWBs the OMS lacks", async () => {
+  it("lists today's Picked Up shipments even without stock movement, and AWBs the OMS lacks", async () => {
     const user = userEvent.setup()
     renderWithProviders(<ShipmentStockPage />)
     await user.click(screen.getByRole("tab", { name: "Inventory History" }))
-    await user.click(screen.getByRole("radio", { name: "OFD" }))
-    expect(state.courierDay.mock.calls.at(-1)?.[0]).toMatchObject({ status: "ofd", page: 1 })
+    await user.click(screen.getByRole("radio", { name: "Picked Up" }))
+    expect(state.courierDay.mock.calls.at(-1)?.[0]).toMatchObject({ status: "picked_up", page: 1 })
     const row = screen.getAllByRole("row")[1]
     for (const text of ["#OFD1", "OFDAWB1", "Shiprocket", "Out for delivery", "AW-HM-PN-60 × 2", "2 Outer Paan Flavour", "No stock movement", "No stock rule"])
       expect(row).toHaveTextContent(text)

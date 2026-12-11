@@ -79,7 +79,7 @@ from app.services.ims_delivery_sources import (
     status_category,
 )
 from app.services.ims_service import day_range_utc, display_name, group_key
-from app.services.ims_shipment_stock_service import warehouse_402
+from app.services.ims_shipment_stock_service import automatic_return_lines, warehouse_402
 from app.services.ims_shopify_delivered import SKU_UNITS
 from app.services.ims_sku_service import inactive_keys, registry
 
@@ -606,7 +606,12 @@ class DeliveredProducts:
                 line.damaged_quantity, line.not_received_quantity, line.confirmed_at,
                 STOCK_RESTORED,
             )
-            for line, movement in with_deduction.all()
+            for line, movement in [
+                *with_deduction.all(),
+                *await automatic_return_lines(
+                    self.session, warehouse_id=self.warehouse_id, start=start, end=end
+                ),
+            ]
         ]
         without = await self.session.execute(
             select(ImsRtoReceiptLine, ImsRtoReceipt, ImsRtoReconciliation.decision)

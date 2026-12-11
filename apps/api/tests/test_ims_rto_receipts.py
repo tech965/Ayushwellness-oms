@@ -30,7 +30,7 @@ from openpyxl import load_workbook
 from sqlalchemy import func, select
 
 from tests.conftest import _TestSessionLocal
-from tests.ims_shipment_stock_helpers import START, World, activate
+from tests.ims_shipment_stock_helpers import START, World, activate, hold_automatic_rto
 from tests.test_ims_shipment_stock_nimbuspost import nimbus_parcel, send, travel
 from tests.test_nimbuspost_sync import FakeNimbus, record, run, scan
 
@@ -41,6 +41,7 @@ URL = "/api/v1/ims/shipment-stock"
 @pytest.fixture(autouse=True)
 def _active(monkeypatch):
     activate(monkeypatch)
+    hold_automatic_rto(monkeypatch)
 
 
 @pytest.fixture
@@ -314,6 +315,7 @@ async def test_late_scans_after_a_receipt_never_deduct(world: World, monkeypatch
     shipment_id, awb, _ = await returned_parcel(world)
     await receive(world, shipment_id, {"SKU-A": (6, 0)})
     activate(monkeypatch)
+    hold_automatic_rto(monkeypatch)
 
     await send(world.db, awb, "PKD", 23)  # arrives late
     await send(world.db, awb, "DL", 26)

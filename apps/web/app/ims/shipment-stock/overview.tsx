@@ -77,11 +77,12 @@ export function SummaryBox() {
       {s?.today && (
         <div aria-label="Today" className="border-t pt-4">
           <p className="text-muted-foreground mb-2 text-xs font-medium uppercase">Today (IST)</p>
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-            <Metric label="Today's OFD shipments" value={fmt(s.today.ofd_shipments)} hint="courier status" />
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-5">
+            <Metric label="Today's Picked Up shipments" value={fmt(s.today.picked_up_shipments)} hint="courier status; the only stock trigger" />
             <Metric label="Today's RTO Delivered shipments" value={fmt(s.today.rto_delivered_shipments)} hint="courier status" />
             <Metric label="Today's stock deductions" value={fmt(s.today.deductions.units)} hint="units actually deducted" />
             <Metric label="Today's RTO stock additions" value={fmt(s.today.additions.units)} hint="units actually added back" />
+            <Metric label="Held for review" value={fmt(s.today.held_shipments?.total ?? 0)} hint="not deducted: see Courier shipments for the reason" />
           </div>
         </div>
       )}

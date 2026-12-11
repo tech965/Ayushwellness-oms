@@ -189,16 +189,22 @@ async def catalog_variants(
     total = len(all_choices)
     choices = all_choices[offset : offset + limit]
     reg = await _register_lookup(
-        session, [v for c in choices for v in c["variant_ids"]], warehouse_id=warehouse_id
+        session, [c["variant_id"] for c in choices], warehouse_id=warehouse_id
     )
+    # The product's stock is counted exactly as Stock Overview counts it: every
+    # stock record of the product (`group_key`), not only the records whose
+    # catalogue variant sits in this entry. A duplicate Shopify SKU renamed in
+    # the OMS catalogue ("AW-HM-PN-60-shopify-<id>") is grouped elsewhere here,
+    # but its stock still belongs to the product.
+    by_product = await IMSService(session).qty_by_product(warehouse_id=warehouse_id)
     items = []
     for choice in choices:
-        variant_ids = choice.pop("variant_ids")
+        choice.pop("variant_ids")
         items.append(
             {
                 **choice,
                 "item_id": reg.get(choice["variant_id"], {}).get("item_id"),
-                "total_stock": sum(reg[v]["total_stock"] for v in variant_ids if v in reg),
+                "total_stock": by_product.get(choice["product_key"], 0),
             }
         )
     return ApiResponse(

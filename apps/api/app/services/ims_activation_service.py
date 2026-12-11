@@ -22,7 +22,7 @@ from app.models.ims_stock_activation import ImsStockActivationState
 
 # Change this whenever the stock rules change, so that an API and a worker
 # running different rules refuse to move stock.
-STOCK_RULES_VERSION = "2026-12-06.1"
+STOCK_RULES_VERSION = "2026-12-11.1"  # Picked Up only; pickup-time boundary
 ROLES = ("api", "worker")
 HEARTBEAT_SECONDS = 300
 REPORT_TTL = timedelta(minutes=15)

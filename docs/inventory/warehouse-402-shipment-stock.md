@@ -36,7 +36,7 @@ of one is still recognised, and correcting them needs separate approval. The
 | Delivered | `DELIVERED` | `DL` |
 | NDR | `UNDELIVERED`, `NDR` | `EX` |
 | RTO not complete: no change | `RTO INITIATED`, `RTO IN TRANSIT`, `RTO` | `RT`, `RT-IT`, `RT-OFD`, `RT-UD` |
-| **RTO completed: await staff receipt** | `RTO DELIVERED` | `RT-DL` |
+| **RTO completed: automatic credit** | `RTO DELIVERED` | `RT-DL` |
 | Cancelled | `CANCELLED`, `CANCELED` | `CAN`, or an `order.updated` "cancelled" |
 | Recorded only, never moves stock | anything else | `PP`, `PF`, `PEX`, `DG`, `LT`, unknown codes |
 
@@ -56,12 +56,13 @@ as a pickup from the carrier's code.
 | What happens | Effect on warehouse 402 |
 |---|---|
 | The courier reports **pickup** and every check passes | The confirmed parcel contents are deducted, once |
-| **Out for Delivery** with a courier time, and no pickup scan | The confirmed contents are deducted, once (fallback trigger, rules `2026-12-06.1`). A pickup scan arriving later, or repeated scans, deduct nothing more |
-| In transit or Delivered with neither a pickup nor an Out for Delivery scan | Nothing. Flagged for manual review |
+| **Out for Delivery**, Delivered or in transit with no pickup scan | Nothing. Held for review (*no_reliable_pickup_scan*). Since rules `2026-12-11.1` Picked Up is the only trigger; a pickup scan arriving later deducts once |
+| Pickup at or before the start time (`IMS_SHIPMENT_STOCK_START_AT`) | Nothing, ever (*dispatched_before_start*) |
 | NDR (undelivered) alone | Nothing |
 | RTO initiated or in transit | Nothing |
-| **RTO Delivered** | Nothing yet. The shipment waits for staff to verify the parcel |
-| Staff confirm the return | Only the **sellable** units are added back, never more than were deducted |
+| **RTO Delivered** | The units deducted for that AWB are credited back to warehouse 402 automatically, once. No staff action. Never more than were deducted; repeated webhooks, refreshes and sweeps add nothing |
+| RTO Delivered but doubtful | Held as *Return awaiting verification* with a reason (courier time unproven, other warehouse, several parcels on the order with contents taken from the order, ledger mismatch, inactive item, 402 missing). Staff can record such a return with the form below |
+| RTO Delivered with no deduction | Nothing: *returned without deduction*. Parcels picked up before the start are never credited |
 | Cancelled before deduction | Nothing |
 | Cancelled after deduction | Nothing automatic. Flagged for manual review |
 
@@ -148,7 +149,21 @@ If you confirm after the pickup scan, the deduction happens then. Contents are
 locked once stock has been deducted. If you find a mistake after that, tell the
 inventory manager, who corrects it with an IMS stock adjustment.
 
-### Verify an RTO receipt (warehouse staff, with the parcel in hand)
+### Automatic RTO credit
+
+Returns are credited from the courier's RTO Delivered status, matched to the
+original deduction by shipment/AWB. Each credit is one `shipment_return_in`
+ledger row on warehouse 402 (no user: the courier status triggered it) plus an
+audit entry. The credit restores the **full** deducted quantity; courier status
+cannot tell damaged or missing units, so adjust those with a normal IMS
+adjustment. Only a held return uses the form below.
+
+**Several AWBs per order:** the whole order is never deducted against each AWB.
+Contents are taken from the OMS order only when it has one AWB and no stored
+Shopify fulfilment or courier record shows other parcels; otherwise they must
+be confirmed per AWB by staff, and until then the parcel is held.
+
+### Verify an RTO receipt (a held return, with the parcel in hand)
 
 1. Under **Needs action**, open a shipment marked **Return awaiting verification**.
 2. Open the parcel. Count each product and check its condition.
@@ -253,8 +268,15 @@ history page: the ledger model now reads the new column.
 Until it is applied, return AWBs are not recorded and their return legs stay
 unmatched.
 
-Deploying a change to the stock rules (the pickup trigger is one) starts a new
-activation: parcels created before it are not deducted automatically.
+The boundary is the courier's pickup time compared with
+`IMS_SHIPMENT_STOCK_START_AT`, not when the OMS shipment record was created
+(rules `2026-12-11.1`). A parcel booked earlier but picked up after the start is
+deducted once. Parcels marked *created_before_activation* by the earlier rule
+are re-evaluated by the sweep.
+
+A Shiprocket pickup time within 5h30 after the start is held for review only
+when it lies after the moment it was saved (a sign of an IST time stored as
+UTC); a time saved after the moment it names is used as it is.
 
 ## Activation (do not skip)
 
@@ -391,9 +413,8 @@ zone). The start time may not be earlier than the count time or in the future.
 Each process reports its own settings to `ims_stock_activation_state`
 (migration `e5b1d7f3a9c4`) on start and every 5 minutes. Stock moves only while
 both have reported within 15 minutes the same enabled settings and stock rules
-version. A parcel that existed before activation is never deducted
-automatically. Switching off and on again, or changing a setting, starts a new
-activation.
+version. Which parcels are deducted is decided by the pickup time and the
+start time, not by when the processes agreed.
 
 An API host that suspends idle processes stops reporting, and the worker then
 moves nothing: run the API as a long-lived process or expect that.

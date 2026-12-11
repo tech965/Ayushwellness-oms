@@ -16,7 +16,11 @@ from app.integrations.registry import clear_adapters, register_adapter
 from app.integrations.shopify.adapter import ShopifyAdapter
 from app.main import app
 from app.models.inventory import InventoryMovement
-from app.models.inventory_architecture import InventoryReservation, ProviderVariantMapping, Warehouse
+from app.models.inventory_architecture import (
+    InventoryReservation,
+    ProviderVariantMapping,
+    Warehouse,
+)
 from app.models.order_workflow import OrderWorkflow
 from app.models.product import Product, ProductVariant
 from app.services.inventory_reservation_service import (

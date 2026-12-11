@@ -31,7 +31,7 @@ from app.services.shiprocket_webhook_service import ShiprocketWebhookService
 from openpyxl import load_workbook
 from sqlalchemy import func, select, update
 
-from tests.ims_shipment_stock_helpers import START, World, activate
+from tests.ims_shipment_stock_helpers import START, World, activate, hold_automatic_rto
 from tests.test_ims_shipment_stock_nimbuspost import send as nimbus_send
 
 OFD = "OUT FOR DELIVERY"
@@ -48,6 +48,7 @@ def at(day: date, clock: str = "12:00:00") -> str:
 @pytest.fixture(autouse=True)
 def _active(monkeypatch):
     activate(monkeypatch)
+    hold_automatic_rto(monkeypatch)
 
 
 @pytest.fixture
@@ -209,8 +210,9 @@ async def test_out_for_delivery_alone_is_not_delivered(world: World):
 
 
 async def test_delivered_without_a_deduction_counts_only_verified_contents(world: World):
-    # Contents never confirmed: not verifiable.
-    _, unconfirmed = await world.parcel(quantity=2, confirm=False)
+    # Contents never confirmed (a hand-linked AWB, so not taken from the
+    # order either): not verifiable.
+    _, unconfirmed = await world.parcel(quantity=2, confirm=False, linked_by_hand=True)
     await dispatch(world, unconfirmed)
     await event(world, unconfirmed, "DELIVERED", at(D))
     # No pickup scan, but staff confirmed the contents: verified.
@@ -747,7 +749,7 @@ async def _mixed(w: World) -> None:
     _, waiting = await w.parcel("SKU-B", 1)
     await dispatch(w, waiting)
     await event(w, waiting, "RTO DELIVERED", at(D))
-    _, incomplete = await w.parcel(quantity=1, confirm=False)
+    _, incomplete = await w.parcel(quantity=1, confirm=False, linked_by_hand=True)
     await dispatch(w, incomplete)
     await event(w, incomplete, "DELIVERED", at(D))
 

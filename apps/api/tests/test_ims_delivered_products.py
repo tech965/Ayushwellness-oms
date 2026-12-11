@@ -33,7 +33,7 @@ from openpyxl import load_workbook
 from sqlalchemy import func, select
 
 from tests.conftest import _TestSessionLocal
-from tests.ims_shipment_stock_helpers import START, World, activate
+from tests.ims_shipment_stock_helpers import START, World, activate, hold_automatic_rto
 from tests.test_ims_delivery_report import at, dispatch, event
 from tests.test_ims_delivery_report_courier import courier_order, load, stamp, stock_state
 
@@ -47,6 +47,7 @@ BIG = "AW-HM-PN-100g"  # not on the Categories page and never approved
 @pytest.fixture(autouse=True)
 def _active(monkeypatch):
     activate(monkeypatch)
+    hold_automatic_rto(monkeypatch)
 
 
 @pytest.fixture

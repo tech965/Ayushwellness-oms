@@ -366,6 +366,16 @@ export default function ImsStockPage() {
               </Table>
             </div>
             <Pager page={page} pageSize={d.page_size} total={d.total_items} onPage={setPage} />
+            {(d.excluded_bundle_stock?.total ?? 0) > 0 && (
+              <p className="text-muted-foreground text-xs" aria-label="Bundle stock not listed">
+                Not listed above: {fmt(d.excluded_bundle_stock!.total)} units recorded on bundle or kit records (
+                {d.warehouses
+                  .filter((w) => (d.excluded_bundle_stock!.by_warehouse[w.id] ?? 0) > 0)
+                  .map((w) => `${w.code}: ${fmt(d.excluded_bundle_stock!.by_warehouse[w.id])}`)
+                  .join(", ")}
+                ). Bundles are not stocked products; this stock is in the ledger and needs a decision.
+              </p>
+            )}
           </div>
         )}
       </QueryStates>

@@ -26,7 +26,6 @@ from app.models.enums import (
 from app.models.order import OrderItem
 from app.models.shipment import Shipment
 from app.repositories.order import OrderRepository
-from app.schemas.common import PageParams
 from app.services.shipment_status import classify_unified_status
 from app.services.shipment_status_analytics_service import ShipmentStatusAnalyticsService
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -629,8 +628,9 @@ async def test_status_history_export_returns_xlsx(db_session: AsyncSession) -> N
 async def test_export_xlsx_has_header_row_with_all_13_statuses(
     db_session: AsyncSession,
 ) -> None:
-    from openpyxl import load_workbook
     from io import BytesIO
+
+    from openpyxl import load_workbook
 
     service = ShipmentStatusAnalyticsService(db_session)
     now = datetime.now(UTC)

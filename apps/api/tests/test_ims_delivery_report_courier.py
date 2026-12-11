@@ -30,7 +30,7 @@ from openpyxl import load_workbook
 from sqlalchemy import func, select
 
 from tests.conftest import _TestSessionLocal
-from tests.ims_shipment_stock_helpers import START, World, activate
+from tests.ims_shipment_stock_helpers import START, World, activate, hold_automatic_rto
 from tests.test_ims_delivery_report import (
     assert_products_add_up,
     at,
@@ -46,6 +46,7 @@ D = (START + timedelta(days=3)).date()
 @pytest.fixture(autouse=True)
 def _active(monkeypatch):
     activate(monkeypatch)
+    hold_automatic_rto(monkeypatch)
 
 
 @pytest.fixture

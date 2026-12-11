@@ -8,6 +8,7 @@ import {
   Truck,
   Warehouse,
   PackageSearch,
+  Send,
 } from "lucide-react"
 
 export interface ImsNavItem {
@@ -17,7 +18,7 @@ export interface ImsNavItem {
   permission?: string
 }
 
-// Only these eight entries are shown in the sidebar. Every other IMS page
+// Only these nine entries are shown in the sidebar. Every other IMS page
 // (Products, SKUs, Stock Returns, Packaging Inventory, Stock Adjustments,
 // Stock Delivered, Reports, Settings) still exists -- its API, DB tables and page are
 // untouched, it is just no longer linked from here.
@@ -30,5 +31,6 @@ export const imsNav: ImsNavItem[] = [
   { label: "Courier Stock Automation", href: "/ims/shipment-stock", icon: Truck, permission: "ims.read" },
   { label: "SKU Management", href: "/ims/skus", icon: Barcode, permission: "ims.read" },
   { label: "Delivered & RTO Products", href: "/ims/delivery-report", icon: BarChart3, permission: "ims.read" },
+  { label: "Direct Distributor Dispatch", href: "/ims/distributor-dispatch", icon: Send, permission: "ims.read" },
 ]
 

@@ -102,11 +102,14 @@ async def test_stock_moves_only_when_both_processes_report_the_same(
     await db_session.commit()
     await _report(db_session, "worker")
     await stock.ShipmentStockService(db_session).reconcile(shipment_id)
-    # That parcel existed before both processes were on: never deducted.
-    assert await world.status(shipment_id) == ("not_eligible", "created_before_activation")
-    assert await world.balance("SKU-A") == 10
-    await _out_for_delivery(world)
+    # Both agree now. The parcel was picked up after the start time, so it is
+    # deducted once, even though it was booked before both processes were on.
+    assert await world.status(shipment_id) == ("deducted", None)
     assert await world.balance("SKU-A") == 7
+    await stock.ShipmentStockService(db_session).reconcile(shipment_id)
+    assert await world.balance("SKU-A") == 7
+    await _out_for_delivery(world)
+    assert await world.balance("SKU-A") == 4
 
 
 async def test_a_worker_cannot_move_stock_while_the_api_is_off(

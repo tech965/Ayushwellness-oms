@@ -921,6 +921,26 @@ class IMSService:
             stmt = stmt.where(ImsBalance.warehouse_id == warehouse_id)
         return {r[0]: int(r[1] or 0) for r in (await self.session.execute(stmt)).all()}
 
+    async def qty_by_product(self, *, warehouse_id: uuid.UUID | None = None) -> dict[str, int]:
+        """Stock per product (`group_key`), over IMS warehouses or one warehouse:
+        the sum of every active, non-bundle stock record of the product, exactly
+        as Stock Overview rows and stock removals (`_draw`) count it. A record whose
+        catalogue variant is listed under another SKU (a renamed duplicate
+        Shopify SKU) still counts for its product."""
+        stmt = (
+            select(ImsItem, func.sum(ImsBalance.quantity))
+            .join(ImsBalance, ImsBalance.item_id == ImsItem.id)
+            .join(Warehouse, Warehouse.id == ImsBalance.warehouse_id)
+            .where(Warehouse.is_ims.is_(True), ImsItem.is_active.is_(True), ~bundle_condition())
+            .group_by(ImsItem.id)
+        )
+        if warehouse_id:
+            stmt = stmt.where(ImsBalance.warehouse_id == warehouse_id)
+        totals: dict[str, int] = defaultdict(int)
+        for item, quantity in (await self.session.execute(stmt)).all():
+            totals[group_key(item)] += int(quantity or 0)
+        return dict(totals)
+
     async def _qty_by_item_wh(self, item_ids: list[uuid.UUID]) -> dict[tuple, int]:
         if not item_ids:
             return {}
@@ -1027,6 +1047,21 @@ class IMSService:
         for r in rows:
             for wid, n in r["by_warehouse"].items():
                 totals_by_warehouse[wid] += n
+        # Stock the IMS holds on bundle/kit records is not a stocked product and
+        # is not listed above, but it is in the ledger: report it so the page
+        # still reconciles with the warehouse books.
+        excluded: dict[str, int] = defaultdict(int)
+        hidden = (
+            await self.session.execute(
+                select(ImsBalance.warehouse_id, func.sum(ImsBalance.quantity))
+                .join(ImsItem, ImsItem.id == ImsBalance.item_id)
+                .join(Warehouse, Warehouse.id == ImsBalance.warehouse_id)
+                .where(bundle_condition(), Warehouse.is_ims.is_(True), ImsBalance.quantity != 0)
+                .group_by(ImsBalance.warehouse_id)
+            )
+        ).all()
+        for wid, n in hidden:
+            excluded[str(wid)] = int(n or 0)
         return {
             "items": rows[start : start + page_size],
             "total_items": total_items,
@@ -1037,6 +1072,10 @@ class IMSService:
             "totals": {
                 "by_warehouse": dict(totals_by_warehouse),
                 "total": sum(r["total"] for r in rows),
+            },
+            "excluded_bundle_stock": {
+                "by_warehouse": dict(excluded),
+                "total": sum(excluded.values()),
             },
         }
 

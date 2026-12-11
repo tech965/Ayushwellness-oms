@@ -16,7 +16,7 @@ from app.services.ims_shipment_stock_service import ShipmentStockService
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from tests.ims_shipment_stock_helpers import World, activate
+from tests.ims_shipment_stock_helpers import World, activate, hold_automatic_rto
 
 pytestmark = pytest.mark.asyncio
 
@@ -289,6 +289,7 @@ async def test_rto_other_warehouse_is_not_applicable(world: World):
 
 async def test_automated_movements_returns_and_fastest_moving(world: World, monkeypatch):
     activate(monkeypatch)
+    hold_automatic_rto(monkeypatch)
     first, awb1 = await world.parcel("BOTTLE-1", 9)
     second, awb2 = await world.parcel("BOTTLE-2", 2)
     await world.travel(awb1, "PICKED UP", "OUT FOR DELIVERY", "RTO INITIATED", "RTO IN TRANSIT",

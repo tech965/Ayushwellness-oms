@@ -256,11 +256,13 @@ export interface StockSummary {
   /** Today (IST): courier shipments and the stock that actually moved. */
   today?: {
     day: string
-    ofd_shipments: number
+    picked_up_shipments: number
     rto_delivered_shipments: number
     deductions: { entries: number; units: number }
     additions: { entries: number; units: number }
     unmatched_awbs: number
+    /** Shipments the automation is holding for a person, by reason. */
+    held_shipments?: { total: number; by_reason: Record<string, number> }
   }
 }
 
@@ -281,15 +283,15 @@ export type CourierDayStockStatus =
   | "not_deducted"
   | "no_movement"
 
-/** One AWB with an Out for Delivery or RTO Delivered scan on the day. */
+/** One AWB with a Picked Up or RTO Delivered scan on the day. */
 export interface CourierDayRow {
   shipment_id: string
   order_number: string | null
   awb: string | null
   courier: string | null
-  latest_status: "out_for_delivery" | "rto_delivered" | null
+  latest_status: "picked_up" | "rto_delivered" | null
   event_at: string | null
-  ofd_at: string | null
+  picked_up_at: string | null
   rto_delivered_at: string | null
   lines: { product: string; sku: string | null; ordered_quantity: number; in_this_parcel: number | null; sku_mapped: boolean }[]
   /** Units this parcel should move, from the business-verified SKU table. Never applied by itself. */
@@ -316,7 +318,7 @@ export interface CourierDayUnmatched {
 
 export interface CourierDay {
   day: string
-  status: "ofd" | "rto_delivered" | null
+  status: "picked_up" | "rto_delivered" | null
   items: CourierDayRow[]
   total_items: number
   page: number

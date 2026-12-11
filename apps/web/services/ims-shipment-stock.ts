@@ -100,7 +100,7 @@ export const useWarehouseStock = (day?: string) =>
   })
 
 export const useCourierDay = (params: {
-  status?: "ofd" | "rto_delivered"
+  status?: "picked_up" | "rto_delivered"
   day?: string
   q: string
   page: number
