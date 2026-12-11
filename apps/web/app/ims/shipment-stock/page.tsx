@@ -47,6 +47,7 @@ import { CourierDayShipments } from "./courier-day"
 import { InventoryHistory } from "./inventory-history"
 import { SummaryBox } from "./overview"
 import { RtoReturnsTab, RtoSection } from "./rto-returns"
+import { WarehouseStockView } from "./warehouse-stock"
 import type { ImsItem } from "@/types/ims"
 import type { CourierAlert, SetupCheck, ShipmentStockDetail, ShipmentStockRow, SkuRule } from "@/types/ims-shipment-stock"
 
@@ -835,14 +836,15 @@ function SkuRulesTab() {
 }
 
 const HISTORY_VIEWS = [
-  { label: "Today's shipments", value: "today" },
-  { label: "Today's OFD", value: "ofd" },
-  { label: "Today's RTO Delivered", value: "rto_delivered" },
+  { label: "Shipments by day", value: "today" },
+  { label: "OFD", value: "ofd" },
+  { label: "RTO Delivered", value: "rto_delivered" },
+  { label: "Warehouse 402 stock", value: "stock" },
   { label: "All inventory movements", value: "movements" },
 ]
 
-/** Inventory History: today's courier shipments (with expected and actual stock),
- * or every stock movement actually recorded. */
+/** Inventory History: courier shipments of any day (with expected and actual
+ * stock), Warehouse 402 balances, or every stock movement actually recorded. */
 function HistoryViews() {
   const [view, setView] = React.useState("today")
   return (
@@ -863,6 +865,8 @@ function HistoryViews() {
       </div>
       {view === "movements" ? (
         <InventoryHistory />
+      ) : view === "stock" ? (
+        <WarehouseStockView />
       ) : (
         <CourierDayShipments
           key={view}
@@ -873,6 +877,13 @@ function HistoryViews() {
   )
 }
 
+const STATE_LABEL: Record<string, string> = {
+  ready: "Ready",
+  replace: "Replaces a different rule",
+  approved: "In use",
+  held: "Held",
+}
+
 /** The business-verified SKU table, applied to the stock rules in one step. */
 function VerifiedTableBox() {
   const { hasPermission } = useAuth()
@@ -881,8 +892,9 @@ function VerifiedTableBox() {
   const [asking, setAsking] = React.useState(false)
   const p = plan.data
   if (!p) return null
-  const ready = p.counts.ready ?? 0
-  const held = p.items.filter((e) => e.state === "held" || e.state === "different_rule")
+  const replace = p.counts.replace ?? 0
+  const ready = (p.counts.ready ?? 0) + replace
+  const held = p.items.filter((e) => e.state === "held")
   const reasons = Array.from(new Set(held.map((e) => e.reason ?? "")))
   return (
     <section aria-label="Verified SKU table" className="bg-card space-y-2 rounded-lg border p-3 text-sm">
@@ -890,8 +902,9 @@ function VerifiedTableBox() {
         <div>
           <h3 className="font-semibold">Verified SKU table</h3>
           <p className="text-muted-foreground text-xs">
-            Conversions from the OMS order SKUs and products, approved by the business on 2 Dec 2026:{" "}
-            {fmt(p.counts.approved ?? 0)} in use, {fmt(ready)} ready to approve, {fmt(held.length)} held.
+            Every product is counted in Outers: the smallest pack is 1 Outer, the next 2, the next 3 (Herbal Masala
+            bulk = 21). {fmt(p.counts.approved ?? 0)} in use, {fmt(ready)} to approve
+            {replace ? ` (${fmt(replace)} replacing a different rule)` : ""}, {fmt(held.length)} held.
           </p>
         </div>
         {hasPermission("ims.manage") && ready > 0 && (
@@ -909,6 +922,34 @@ function VerifiedTableBox() {
           ))}
         </ul>
       )}
+      <details>
+        <summary className="cursor-pointer text-xs font-medium">Show every conversion</summary>
+        <table className="mt-2 w-full text-xs">
+          <thead className="text-muted-foreground text-left">
+            <tr>
+              <th className="py-1 pr-2">SKU</th>
+              <th className="py-1 pr-2">Product</th>
+              <th className="py-1 pr-2">One sale takes</th>
+              <th className="py-1 pr-2">From stock record</th>
+              <th className="py-1">State</th>
+            </tr>
+          </thead>
+          <tbody>
+            {p.items.map((e) => (
+              <tr key={e.sku} className="border-t">
+                <td className="py-1 pr-2 font-mono">{e.sku}</td>
+                <td className="py-1 pr-2">{e.product}</td>
+                <td className="py-1 pr-2">
+                  {e.units_per_sale} {e.unit}
+                  {e.units_per_sale === 1 ? "" : "s"}
+                </td>
+                <td className="py-1 pr-2 font-mono">{e.state === "held" ? "—" : e.stock_sku}</td>
+                <td className="py-1">{STATE_LABEL[e.state]}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </details>
       <ConfirmDialog
         open={asking}
         onOpenChange={setAsking}
@@ -917,8 +958,9 @@ function VerifiedTableBox() {
         pending={apply.isPending}
         description={
           <p>
-            {fmt(ready)} SKUs will get the conversion from the verified table (for example AW-SG-GM-60 = 2 Jar of
-            AW-SG-GM-30). Held SKUs and existing rules do not change. No stock moves now.
+            {fmt(ready)} SKUs will get the conversion from the verified table, in Outers (for example AW-HM-PN-180 = 3
+            Outers). {replace ? "A different existing rule is replaced and kept in the audit. " : ""}Held SKUs do not
+            change. No stock moves now.
           </p>
         }
         onConfirm={() =>

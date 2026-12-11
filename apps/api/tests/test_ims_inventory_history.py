@@ -3,7 +3,8 @@ deductions and confirmed RTO additions, read from the IMS ledger."""
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from app.models.ims import ImsLedger
@@ -175,7 +176,9 @@ async def test_filters_search_dates_and_pagination(world: World, reader):
     assert (await _history(reader, q="Product SKU-A"))["total_items"] == 3  # by product name
     assert (await _history(reader, q="no-such-thing"))["items"] == []
 
-    today = (await _history(reader))["items"][0]["occurred_at"][:10]
+    # The filter works in IST days; the timestamp is UTC (a day behind before 05:30 IST).
+    occurred = datetime.fromisoformat((await _history(reader))["items"][0]["occurred_at"])
+    today = occurred.astimezone(ZoneInfo("Asia/Kolkata")).date().isoformat()
     assert (await _history(reader, date_from=today, date_to=today))["total_items"] == 4
     assert (await _history(reader, date_from="2000-01-01", date_to="2000-01-02"))["items"] == []
 

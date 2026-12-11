@@ -23,7 +23,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.timezone import ist_day_bounds_for_date
@@ -34,7 +34,7 @@ from app.integrations.nimbuspost.normalizer import (
 )
 from app.integrations.shiprocket.normalizer import normalize_shipment_status, tracking_time
 from app.models.enums import ShipmentStatus, WebhookEventStatus
-from app.models.ims import ImsItem, ImsLedger
+from app.models.ims import KIND_FINISHED, ImsBalance, ImsItem, ImsLedger
 from app.models.ims_rto import ImsRtoReceipt
 from app.models.ims_shipment_stock import (
     KIND_DEDUCTION,
@@ -57,17 +57,17 @@ from app.services.ims_shipment_stock_service import (
     looks_like_test_data,
     relevant_event_filter,
 )
-from app.services.ims_shopify_delivered import PRODUCTS
+from app.services.ims_shopify_delivered import STOCK_OUTERS, STOCK_UNIT
 
 OFD = ShipmentStatus.OUT_FOR_DELIVERY
 RTO_DELIVERED = ShipmentStatus.RTO_DELIVERED
 STATUS_FILTERS = {"ofd": {OFD}, "rto_delivered": {RTO_DELIVERED}, None: {OFD, RTO_DELIVERED}}
 UNMATCHED_LIMIT = 500
-# The business-verified SKU table (approved 2 Dec 2026, also used by the Delivered
-# & RTO reports): SKU -> (product, counting unit, units in one pack). Used here only
-# to show the EXPECTED units of a parcel; it never moves stock by itself.
+# The business-verified SKU table, in warehouse Outers (`STOCK_OUTERS`):
+# SKU -> (product, counting unit, Outers in one sale). Used here only to show the
+# EXPECTED units of a parcel; it never moves stock by itself.
 SKU_TABLE: dict[str, tuple[str, str, int]] = {
-    sku: (p.name, p.unit, units) for p in PRODUCTS for sku, units in p.skus
+    sku: (name, STOCK_UNIT, units) for sku, (name, units) in STOCK_OUTERS.items()
 }
 
 
@@ -130,6 +130,94 @@ async def _ledger_today(session: AsyncSession, day: date) -> dict[str, dict[str,
     return {
         "deductions": found.get("shipment_out", empty),
         "additions": found.get("shipment_return_in", empty),
+    }
+
+
+async def warehouse_stock(session: AsyncSession, day: date) -> dict[str, Any]:
+    """Warehouse 402 now: every finished stock record with a balance or with
+    courier stock moved on `day`, its balance (in Outers) and what the courier
+    automation deducted and added back that day. Read-only."""
+    start, end = ist_day_bounds_for_date(day)
+    moved = (
+        select(
+            ImsLedger.item_id.label("item_id"),
+            func.coalesce(
+                func.sum(
+                    case((ImsLedger.movement_type == "shipment_out", -ImsLedger.quantity_delta))
+                ),
+                0,
+            ).label("deducted"),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (ImsLedger.movement_type == "shipment_return_in", ImsLedger.quantity_delta)
+                    )
+                ),
+                0,
+            ).label("added"),
+        )
+        .join(Warehouse, Warehouse.id == ImsLedger.warehouse_id)
+        .where(
+            Warehouse.code == WAREHOUSE_CODE,
+            ImsLedger.shipment_movement_id.is_not(None),
+            ImsLedger.occurred_at >= start,
+            ImsLedger.occurred_at < end,
+        )
+        .group_by(ImsLedger.item_id)
+        .subquery()
+    )
+    rows = (
+        await session.execute(
+            select(
+                ImsItem.id,
+                ImsItem.sku,
+                ImsItem.name,
+                func.coalesce(ImsBalance.quantity, 0),
+                func.coalesce(moved.c.deducted, 0),
+                func.coalesce(moved.c.added, 0),
+            )
+            .select_from(ImsItem)
+            .join(Warehouse, Warehouse.code == WAREHOUSE_CODE)
+            .outerjoin(
+                ImsBalance,
+                (ImsBalance.item_id == ImsItem.id) & (ImsBalance.warehouse_id == Warehouse.id),
+            )
+            .outerjoin(moved, moved.c.item_id == ImsItem.id)
+            .where(
+                ImsItem.kind == KIND_FINISHED,
+                (func.coalesce(ImsBalance.quantity, 0) > 0) | moved.c.item_id.is_not(None),
+            )
+            .order_by(ImsItem.sku)
+        )
+    ).all()
+    items = []
+    for item_id, sku, name, quantity, deducted, added in rows:
+        key = (sku or "").strip()
+        product = STOCK_OUTERS.get(key, (None, 0))[0]
+        items.append(
+            {
+                "item_id": str(item_id),
+                "sku": key or None,
+                "name": name,
+                "product": product,
+                "unit": STOCK_UNIT if product else None,
+                "balance": int(quantity),
+                "deducted": int(deducted),
+                "added": int(added),
+                # A bundle, a record without SKU or anything else the verified
+                # table does not cover: shown, but never counted in the Outers total.
+                "in_sku_table": product is not None,
+            }
+        )
+    return {
+        "day": day.isoformat(),
+        "warehouse_code": WAREHOUSE_CODE,
+        "items": items,
+        "totals": {
+            "balance": sum(i["balance"] for i in items if i["in_sku_table"]),
+            "deducted": sum(i["deducted"] for i in items),
+            "added": sum(i["added"] for i in items),
+        },
     }
 
 

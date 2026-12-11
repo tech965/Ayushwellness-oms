@@ -21,6 +21,7 @@ import type {
   SkuRule,
   StockSummary,
   VerifiedTablePlan,
+  WarehouseStock,
 } from "@/types/ims-shipment-stock"
 
 const BASE = "/ims/shipment-stock"
@@ -89,7 +90,22 @@ export const useMovementHistory = (params: MovementHistoryParams) =>
     retry: false,
   })
 
-export const useCourierDay = (params: { status?: "ofd" | "rto_delivered"; q: string; page: number; page_size: number }) =>
+export const useWarehouseStock = (day?: string) =>
+  useQuery({
+    queryKey: ["ims", "shipment-stock", "warehouse-stock", day ?? "today"],
+    queryFn: () => get<WarehouseStock>("/warehouse-stock", day ? { day } : undefined, REPORT_TIMEOUT_MS),
+    placeholderData: (p) => p,
+    refetchInterval: 120_000,
+    retry: false,
+  })
+
+export const useCourierDay = (params: {
+  status?: "ofd" | "rto_delivered"
+  day?: string
+  q: string
+  page: number
+  page_size: number
+}) =>
   useQuery({
     queryKey: ["ims", "shipment-stock", "courier-day", params],
     queryFn: () =>
@@ -98,6 +114,7 @@ export const useCourierDay = (params: { status?: "ofd" | "rto_delivered"; q: str
         {
           page: params.page,
           page_size: params.page_size,
+          ...(params.day ? { day: params.day } : {}),
           ...(params.status ? { status: params.status } : {}),
           ...(params.q ? { q: params.q } : {}),
         },
