@@ -14,7 +14,7 @@ from app.services.courier_recovery_service import UNMATCHED
 from app.services.ims_shipment_stock_service import ShipmentStockService
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from tests.ims_shipment_stock_helpers import World, activate, hold_automatic_rto
+from tests.ims_shipment_stock_helpers import START, World, activate, hold_automatic_rto
 
 pytestmark = pytest.mark.asyncio
 
@@ -71,7 +71,7 @@ async def test_the_ist_day_includes_both_edges_and_nothing_outside(world: World)
     assert data["total_items"] == 2
 
 
-async def test_one_row_per_awb_with_the_latest_status_and_both_times(world: World):
+async def test_one_row_per_awb_with_the_first_pickup_and_both_times(world: World):
     shipment_id, awb = await world.parcel(confirm=False)
     for hours in (9, 9, 10):  # repeated pickup scans
         await _scan(world, shipment_id, "PICKED UP", at(hours))
@@ -82,13 +82,47 @@ async def test_one_row_per_awb_with_the_latest_status_and_both_times(world: Worl
 
     assert row["awb"] == awb
     assert row["latest_status"] == "rto_delivered"
-    assert row["picked_up_at"] == at(10).isoformat()
+    assert row["picked_up_at"] == at(9).isoformat()  # the first pickup scan, not a repeat
     assert row["rto_delivered_at"] == at(15).isoformat()
     assert row["event_at"] == at(15).isoformat()
     assert row["courier"] == "Shiprocket"
     # The status filters see it under both views, still once each.
     assert (await _rows(world, status="picked_up"))["total_items"] == 1
     assert (await _rows(world, status="rto_delivered"))["total_items"] == 1
+
+
+async def test_a_later_hub_scan_never_becomes_the_pickup_time_or_moves_the_day(world: World):
+    """Shiprocket reports SHIPPED (a hub inscan, here after midnight) as Picked
+    Up again. The pickup is the first scan: the parcel stays on its own day and
+    keeps that time."""
+    shipment_id, _ = await world.parcel(confirm=False)
+    await _scan(world, shipment_id, "PICKED UP", at(14.9))  # 14:54 IST on DAY
+    await _scan(world, shipment_id, "SHIPPED", at(24.9))  # 00:54 IST the next day
+
+    [row] = (await _rows(world))["items"]
+    assert row["picked_up_at"] == at(14.9).isoformat()
+    next_day = await svc.day_shipments(world.db, DAY + timedelta(days=1), page_size=50)
+    assert next_day["items"] == [] and next_day["total_items"] == 0
+    assert (await svc.day_summary(world.db, DAY))["picked_up_shipments"] == 1
+    assert (await svc.day_summary(world.db, DAY + timedelta(days=1)))["picked_up_shipments"] == 0
+
+
+async def test_a_shipped_only_parcel_takes_the_pickup_time_from_its_own_scan_list(world: World):
+    """Only a SHIPPED update (hub inscan at 00:54 the next day) was stored, but
+    its payload lists the carrier's PICKED UP scan at 14:52: that is the pickup."""
+    shipment_id, _ = await world.parcel(confirm=False)
+    payload = {
+        "scans": [
+            {"date": "2026-12-10 14:52:00", "sr-status-label": "PICKED UP"},
+            {"date": "2026-12-11 00:52:00", "sr-status-label": "SHIPPED"},
+        ]
+    }
+    await _scan(world, shipment_id, "SHIPPED", at(24.9), raw=payload)
+
+    [row] = (await _rows(world))["items"]  # listed on the day it was picked up
+    assert row["picked_up_at"] == (at(14) + timedelta(minutes=52)).isoformat()
+    next_day = await svc.day_shipments(world.db, DAY + timedelta(days=1), page_size=50)
+    assert next_day["items"] == []
 
 
 async def test_separate_awbs_of_one_order_stay_separate_rows(world: World):
@@ -127,13 +161,14 @@ async def test_stock_columns_come_only_from_real_movements(world: World, monkeyp
     await world.approve("SKU-A", ("SKU-A", 3))
     deducted_id, awb = await world.parcel("SKU-A", 2)  # 6 units once deducted
     await world.travel(awb, "PICKED UP", "OUT FOR DELIVERY")  # really deducts (test clock)
-    # The same parcel's scans on DAY: a repeated pickup scan never deducts again, and an
-    # RTO Delivered scan is not an addition until the receipt is confirmed.
-    await _scan(world, deducted_id, "PICKED UP", at(9))
-    await _scan(world, deducted_id, "RTO DELIVERED", at(14))
+    # A repeated pickup scan never deducts again, and an RTO Delivered scan is not an
+    # addition until the receipt is confirmed. The parcel sits on the day of its
+    # first (real) pickup scan.
+    await world.webhook(awb, "PICKED UP", 25)
+    pickup_day = (START + timedelta(hours=24, minutes=330)).date()
     await world.webhook(awb, "RTO DELIVERED", 90)  # the stock rules see the return
 
-    [row] = (await _rows(world))["items"]
+    [row] = (await svc.day_shipments(world.db, pickup_day, page_size=50))["items"]
     assert row["stock_status"] == "rto_awaiting_receipt"
     assert [(d["sku"], d["quantity"]) for d in row["deducted"]] == [("SKU-A", 6)]
     assert row["added"] == []
@@ -142,7 +177,7 @@ async def test_stock_columns_come_only_from_real_movements(world: World, monkeyp
     await ShipmentStockService(world.db, await world.user()).confirm_return(
         deducted_id, [{"movement_id": move.id, "sellable_quantity": 5, "damaged_quantity": 1}], None
     )
-    [row] = (await _rows(world))["items"]
+    [row] = (await svc.day_shipments(world.db, pickup_day, page_size=50))["items"]
     assert row["stock_status"] == "rto_added"
     assert [(a["sku"], a["quantity"]) for a in row["added"]] == [("SKU-A", 5)]
     assert await world.balance("SKU-A") == 100 - 6 + 5  # reading changed nothing
