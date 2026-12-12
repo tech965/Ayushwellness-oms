@@ -23,7 +23,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.timezone import ist_day_bounds_for_date
@@ -91,23 +91,59 @@ def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value else None
 
 
-def _day_filter(day: date, statuses: set[ShipmentStatus]):  # noqa: ANN202
+def scan_time(event: ShipmentEvent, status: ShipmentStatus | None = None) -> datetime:
+    """When the parcel was really scanned. Shiprocket's SHIPPED update (a hub
+    inscan, often hours later and after midnight) also reads as Picked Up, but
+    its payload still lists the carrier's own "PICKED UP" scan with its time:
+    that is the pickup. Anything else keeps the event's own time."""
+    moment = event.event_timestamp
+    if status == PICKED and isinstance(event.raw_payload, dict):
+        for scan in event.raw_payload.get("scans") or []:
+            if not isinstance(scan, dict):
+                continue
+            if str(scan.get("sr-status-label") or "").strip().upper() != "PICKED UP":
+                continue
+            found = tracking_time(str(scan.get("date") or "") or None)
+            # Only an earlier time can be the real scan; a later one is no pickup.
+            if found is not None and found < moment:
+                moment = found
+    return moment
+
+
+async def _first_moments(
+    session: AsyncSession, day: date, statuses: set[ShipmentStatus]
+) -> dict[uuid.UUID, datetime]:
+    """Shipments whose FIRST event of these statuses falls on `day` (IST), with
+    that time. A parcel is picked up once: later scans that also read as Picked
+    Up never move it to another day or change the pickup time."""
     start, end = ist_day_bounds_for_date(day)
-    return and_(
-        ShipmentEvent.event_timestamp >= start,
-        ShipmentEvent.event_timestamp < end,
-        relevant_event_filter(statuses, include_history=True),
+    relevant = relevant_event_filter(statuses, include_history=True)
+    # A hub scan can be stored a day or two after the pickup it reports.
+    candidates = (
+        select(ShipmentEvent.shipment_id)
+        .where(
+            relevant,
+            ShipmentEvent.event_timestamp >= start,
+            ShipmentEvent.event_timestamp < end + timedelta(days=2),
+        )
+        .distinct()
     )
+    first: dict[uuid.UUID, datetime] = {}
+    events = await session.execute(
+        select(ShipmentEvent).where(ShipmentEvent.shipment_id.in_(candidates), relevant)
+    )
+    for event in events.scalars():
+        mapped = _event_status(event)
+        if mapped not in statuses:
+            continue
+        moment = scan_time(event, mapped)
+        if event.shipment_id not in first or moment < first[event.shipment_id]:
+            first[event.shipment_id] = moment
+    return {sid: at for sid, at in first.items() if start <= at < end}
 
 
 async def _count_shipments(session: AsyncSession, day: date, status: ShipmentStatus) -> int:
-    return (
-        await session.execute(
-            select(func.count(func.distinct(ShipmentEvent.shipment_id))).where(
-                _day_filter(day, {status})
-            )
-        )
-    ).scalar_one()
+    return len(await _first_moments(session, day, {status}))
 
 
 async def _ledger_today(session: AsyncSession, day: date) -> dict[str, dict[str, int]]:
@@ -326,32 +362,19 @@ async def day_shipments(
     page_size: int = 25,
 ) -> dict[str, Any]:
     statuses = STATUS_FILTERS[status]
-    matching = (
-        select(
-            ShipmentEvent.shipment_id.label("shipment_id"),
-            func.max(ShipmentEvent.event_timestamp).label("last_at"),
-        )
-        .where(_day_filter(day, statuses))
-        .group_by(ShipmentEvent.shipment_id)
-        .subquery()
-    )
+    first = await _first_moments(session, day, statuses)
     stmt = (
-        select(matching.c.shipment_id, matching.c.last_at)
-        .join(Shipment, Shipment.id == matching.c.shipment_id)
+        select(Shipment.id.label("shipment_id"))
         .outerjoin(Order, Order.id == Shipment.order_id)
+        .where(Shipment.id.in_(list(first)))
     )
     if q and q.strip():
         like = f"%{q.strip()}%"
         stmt = stmt.where(or_(Shipment.awb.ilike(like), Order.order_number.ilike(like)))
-    total = (await session.execute(select(func.count()).select_from(stmt.subquery()))).scalar_one()
-    page_rows = (
-        await session.execute(
-            stmt.order_by(matching.c.last_at.desc(), matching.c.shipment_id)
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        )
-    ).all()
-    ids = [r.shipment_id for r in page_rows]
+    found = [r.shipment_id for r in (await session.execute(stmt)).all()]
+    found.sort(key=lambda sid: (first[sid], str(sid)), reverse=True)
+    total = len(found)
+    ids = found[(page - 1) * page_size : page * page_size]
     items = await _rows(session, day, ids) if ids else []
     return {
         "day": day.isoformat(),
@@ -371,7 +394,8 @@ async def _rows(session: AsyncSession, day: date, ids: list[uuid.UUID]) -> list[
             await session.execute(
                 select(ShipmentEvent)
                 .where(
-                    ShipmentEvent.shipment_id.in_(ids), _day_filter(day, {PICKED, RTO_DELIVERED})
+                    ShipmentEvent.shipment_id.in_(ids),
+                    relevant_event_filter({PICKED, RTO_DELIVERED}, include_history=True),
                 )
                 .order_by(ShipmentEvent.event_timestamp)
             )
@@ -386,8 +410,10 @@ async def _rows(session: AsyncSession, day: date, ids: list[uuid.UUID]) -> list[
             continue
         entry = scans[event.shipment_id]
         key = "picked_up_at" if mapped == PICKED else "rto_delivered_at"
-        if entry.get(key) is None or event.event_timestamp > entry[key]:
-            entry[key] = event.event_timestamp
+        # The first such scan is the pickup (or the return); later ones repeat it.
+        moment = scan_time(event, mapped)
+        if entry.get(key) is None or moment < entry[key]:
+            entry[key] = moment
         if entry.get("event_at") is None or event.event_timestamp >= entry["event_at"]:
             entry.update(event_at=event.event_timestamp, status=mapped, source=event.source)
 
