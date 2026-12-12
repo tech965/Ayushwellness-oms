@@ -405,7 +405,7 @@ describe("Shipment Stock page", () => {
     await user.click(screen.getByRole("radio", { name: "Picked Up" }))
     expect(state.courierDay.mock.calls.at(-1)?.[0]).toMatchObject({ status: "picked_up", page: 1 })
     const row = screen.getAllByRole("row")[1]
-    for (const text of ["#OFD1", "OFDAWB1", "Shiprocket", "Out for delivery", "AW-HM-PN-60 × 2", "2 Outer Paan Flavour", "No stock movement", "No stock rule"])
+    for (const text of ["#OFD1", "OFDAWB1", "Shiprocket", "10 Dec 2026", "AW-HM-PN-60 × 2", "2 Outer Paan Flavour", "No stock movement", "No stock rule"])
       expect(row).toHaveTextContent(text)
     const lost = screen.getByRole("region", { name: "AWBs not found in the OMS" })
     expect(lost).toHaveTextContent("LOSTAWB9")
@@ -419,7 +419,7 @@ describe("Shipment Stock page", () => {
     await user.click(screen.getByRole("radio", { name: "RTO Delivered" }))
     expect(state.courierDay.mock.calls.at(-1)?.[0]).toMatchObject({ status: "rto_delivered" })
     const row = screen.getAllByRole("row")[1]
-    expect(row).toHaveTextContent("RTO delivered")
+    expect(row).toHaveTextContent("RTO Delivered")
     expect(row).toHaveTextContent("−2")
     expect(row).toHaveTextContent("Deducted · RTO awaiting receipt")
     expect(screen.queryByRole("region", { name: "AWBs not found in the OMS" })).toBeNull()

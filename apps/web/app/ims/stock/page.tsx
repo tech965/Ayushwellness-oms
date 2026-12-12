@@ -1,7 +1,7 @@
 "use client"
 
 import * as React from "react"
-import { Plus, X } from "lucide-react"
+import { Plus, Trash2, X } from "lucide-react"
 import { toast } from "sonner"
 
 import {
@@ -16,6 +16,7 @@ import {
   WarehouseSelect,
 } from "@/components/ims/common"
 import { AddProductDialog } from "@/components/ims/add-product-dialog"
+import { RemoveProductDialog } from "@/components/ims/remove-product-dialog"
 import { PageHeader } from "@/components/shared/page-header"
 import { QueryStates } from "@/components/shared/query-states"
 import { Button } from "@/components/ui/button"
@@ -260,6 +261,7 @@ export default function ImsStockPage() {
   const [page, setPage] = React.useState(1)
   const [addOpen, setAddOpen] = React.useState(false)
   const [productOpen, setProductOpen] = React.useState(false)
+  const [removeOpen, setRemoveOpen] = React.useState(false)
   const [toggle, setToggle] = React.useState<{ id: string; name: string; is_active: boolean } | null>(null)
   const updateItem = useUpdateItem()
   const dq = useDebounced(q)
@@ -275,6 +277,11 @@ export default function ImsStockPage() {
           {hasPermission("ims.manage") && (
             <Button variant="outline" onClick={() => setProductOpen(true)}>
               <Plus className="size-4" /> Add product
+            </Button>
+          )}
+          {hasPermission("ims.manage") && (
+            <Button variant="outline" onClick={() => setRemoveOpen(true)}>
+              <Trash2 className="size-4" /> Remove product
             </Button>
           )}
           {hasPermission("ims.stock.write") && <Button onClick={() => setAddOpen(true)}>Add / Remove stock</Button>}
@@ -411,6 +418,7 @@ export default function ImsStockPage() {
         </AlertDialogContent>
       </AlertDialog>
       {productOpen && <AddProductDialog onClose={() => setProductOpen(false)} />}
+      {removeOpen && <RemoveProductDialog onClose={() => setRemoveOpen(false)} />}
     </div>
   )
 }

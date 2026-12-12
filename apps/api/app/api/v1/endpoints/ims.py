@@ -410,6 +410,15 @@ async def update_item(
     )
 
 
+@router.post("/items/{item_id}/remove-product", response_model=ApiResponse[dict])
+async def remove_product(
+    item_id: uuid.UUID,
+    session: AsyncSession = Depends(get_db),
+    user: User = Depends(require_permission(MANAGE)),
+) -> ApiResponse[dict]:
+    return ApiResponse(data=await _svc(session, user).remove_product(item_id))
+
+
 # --------------------------------------------------------------- warehouses
 @router.get("/warehouses", response_model=ApiResponse[dict])
 async def list_warehouses(

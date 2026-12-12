@@ -31,12 +31,21 @@ import { formatDateTime } from "@/lib/format"
 import { newIdempotencyKey, useCreateTransfer, useTransferDetail, useTransfers } from "@/services/ims"
 import { MOVEMENT_LABELS, type Transfer } from "@/types/ims"
 
+/** Today's date in the browser's local calendar, as yyyy-mm-dd. */
+function localToday(): string {
+  const d = new Date()
+  const pad = (n: number) => String(n).padStart(2, "0")
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+}
+
 function TransferForm() {
   const create = useCreateTransfer()
   const [src, setSrc] = React.useState<string>()
   const [dst, setDst] = React.useState<string>()
   const [lines, setLines] = React.useState<Line[]>([])
   const [notes, setNotes] = React.useState("")
+  const today = localToday()
+  const [date, setDate] = React.useState(today)
   const [confirm, setConfirm] = React.useState(false)
   const [key, setKey] = React.useState(newIdempotencyKey)
   const [error, setError] = React.useState<string | null>(null)
@@ -51,7 +60,9 @@ function TransferForm() {
           ? "Add at least one item."
           : parsed.some((l) => l.qty === null)
             ? "Every quantity must be a whole number above zero."
-            : null
+            : !date || date > today
+              ? "Choose the transfer date (today or earlier)."
+              : null
 
   function submit() {
     create.mutate(
@@ -61,12 +72,14 @@ function TransferForm() {
         destination_warehouse_id: dst,
         lines: parsed.map((l) => ({ item_id: l.item.id, quantity: l.qty })),
         notes: notes.trim() || null,
+        transfer_date: date,
       },
       {
         onSuccess: (t) => {
           toast.success(`Transfer ${t.reference_no} completed — stock updated immediately.`)
           setLines([])
           setNotes("")
+          setDate(localToday())
           setConfirm(false)
           setError(null)
           setKey(newIdempotencyKey())
@@ -107,6 +120,11 @@ function TransferForm() {
           )}
         </div>
         <div className="space-y-1">
+          <Label htmlFor="tr-date">Transfer date</Label>
+          <Input id="tr-date" type="date" className="w-44" value={date} max={today} onChange={(e) => setDate(e.target.value)} />
+          <p className="text-muted-foreground text-xs">The day the stock actually moved. Today by default; an earlier day is recorded on that day.</p>
+        </div>
+        <div className="space-y-1">
           <Label htmlFor="tr-notes">Reference / notes (optional)</Label>
           <Textarea id="tr-notes" value={notes} onChange={(e) => setNotes(e.target.value)} maxLength={2000} />
         </div>
@@ -125,6 +143,7 @@ function TransferForm() {
           description={
             <>
               <p>This moves stock immediately and cannot be edited afterwards (a mistake is corrected with another transfer or adjustment).</p>
+              <p>Transfer date: <strong>{date}</strong></p>
               <ul className="list-disc pl-5">
                 {parsed.map((l) => (
                   <li key={l.item.id}>
