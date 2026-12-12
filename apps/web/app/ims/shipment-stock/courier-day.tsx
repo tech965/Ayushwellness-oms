@@ -18,7 +18,7 @@ import { useActivation, useCourierDay } from "@/services/ims-shipment-stock"
 import type { CourierDay, CourierDayMovement, CourierDayRow } from "@/types/ims-shipment-stock"
 
 const STATUS_TEXT: Record<string, string> = {
-  out_for_delivery: "Out for delivery",
+  picked_up: "Picked up",
   rto_delivered: "RTO delivered",
 }
 
@@ -43,12 +43,15 @@ const ISSUE_TEXT: Record<CourierDayRow["issues"][number], string> = {
 function Moves({ items, sign }: { items: CourierDayMovement[]; sign: "−" | "+" }) {
   if (items.length === 0) return <span className="text-muted-foreground">—</span>
   return (
-    <ul className="space-y-0.5">
+    <ul className="space-y-1">
       {items.map((m, i) => (
         <li key={i} className={sign === "−" ? "text-red-600" : "text-emerald-600"}>
           {sign}
           {fmt(m.quantity)} <span className="text-muted-foreground text-xs">{m.count_unit}</span>{" "}
           <span className="text-foreground font-mono text-xs">{m.sku ?? m.product}</span>
+          {m.at && (
+            <span className="text-muted-foreground block text-xs">{formatDateTime(m.at)}</span>
+          )}
         </li>
       ))}
     </ul>
@@ -58,14 +61,14 @@ function Moves({ items, sign }: { items: CourierDayMovement[]; sign: "−" | "+"
 const COLUMNS: DataTableColumn<CourierDayRow>[] = [
   {
     id: "time",
-    header: "Courier date & time",
+    header: "Picked up (date & time)",
     className: "whitespace-nowrap text-xs",
     cell: (r) => (
       <div>
-        {r.event_at ? formatDateTime(r.event_at) : "—"}
-        {r.picked_up_at && r.rto_delivered_at && (
+        {r.picked_up_at ? formatDateTime(r.picked_up_at) : "—"}
+        {r.rto_delivered_at && (
           <div className="text-muted-foreground">
-            Picked up {formatDateTime(r.picked_up_at)} · RTO {formatDateTime(r.rto_delivered_at)}
+            RTO Delivered {formatDateTime(r.rto_delivered_at)}
           </div>
         )}
       </div>
@@ -84,9 +87,15 @@ const COLUMNS: DataTableColumn<CourierDayRow>[] = [
   { id: "awb", header: "AWB", className: "font-mono text-xs", cell: (r) => r.awb ?? "—" },
   { id: "courier", header: "Courier", cell: (r) => r.courier ?? "—" },
   {
-    id: "status",
-    header: "Latest status",
-    cell: (r) => (r.latest_status ? STATUS_TEXT[r.latest_status] : "—"),
+    id: "warehouse",
+    header: "Picked from",
+    className: "whitespace-nowrap",
+    cell: (r) =>
+      r.deducted.length > 0 || r.added.length > 0 ? (
+        "Warehouse 402"
+      ) : (
+        <span className="text-muted-foreground">—</span>
+      ),
   },
   {
     id: "products",
@@ -127,7 +136,7 @@ const COLUMNS: DataTableColumn<CourierDayRow>[] = [
         </ul>
       ),
   },
-  { id: "deducted", header: "Stock deducted", cell: (r) => <Moves items={r.deducted} sign="−" /> },
+  { id: "deducted", header: "Stock deducted (when)", cell: (r) => <Moves items={r.deducted} sign="−" /> },
   { id: "added", header: "RTO added", cell: (r) => <Moves items={r.added} sign="+" /> },
   {
     id: "stock",

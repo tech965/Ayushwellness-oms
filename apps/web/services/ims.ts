@@ -158,6 +158,13 @@ export const useUpdateItem = () =>
     send<ImsItem>("patch", `/items/${id}`, b)
   )
 
+/** Takes a whole product out of the stock list (all its records). The server
+ * refuses while the product still holds stock; history is kept. */
+export const useRemoveProduct = () =>
+  useImsMutation((id: string) =>
+    send<{ name: string; removed_records: number }>("post", `/items/${id}/remove-product`, {})
+  )
+
 export function useStock(params: Params) {
   return useQuery({
     queryKey: ["ims", "stock", params],

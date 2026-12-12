@@ -630,6 +630,40 @@ class IMSService:
         await self.session.commit()
         return item_dict(item)
 
+    async def remove_product(self, item_id: uuid.UUID) -> dict[str, Any]:
+        """Take a whole product out of the stock list: every stock record of it
+        is made inactive. Only when it holds no stock anywhere, so no stock is
+        hidden; its ledger history is kept and `update_item` restores a record."""
+        item = (
+            await self.session.execute(select(ImsItem).where(ImsItem.id == item_id))
+        ).scalar_one_or_none()
+        if item is None:
+            raise NotFoundError("Inventory item not found.")
+        members = await self._product_items(item, include_inactive=True)
+        held = (
+            await self.session.execute(
+                select(func.coalesce(func.sum(ImsBalance.quantity), 0)).where(
+                    ImsBalance.item_id.in_([m.id for m in members])
+                )
+            )
+        ).scalar_one()
+        if int(held) != 0:
+            raise ValidationError(
+                f"{item.name} still has {int(held):,} units in stock. Transfer it out or "
+                "adjust it to zero first, then remove the product."
+            )
+        changed = [m for m in members if m.is_active]
+        for m in changed:
+            m.is_active = False
+        await self._audit(
+            "ims.product_removed",
+            "ims_item",
+            item.id,
+            {"name": item.name, "records": [m.sku or m.name for m in changed]},
+        )
+        await self.session.commit()
+        return {"name": item.name, "removed_records": len(changed)}
+
     # ------------------------------------------------------------- packaging
     async def create_packaging_product(self, data: dict[str, Any]) -> dict[str, Any]:
         name = (data["name"] or "").strip()
@@ -1475,6 +1509,15 @@ class IMSService:
             items = await self._items(ids)
             for l in lines:
                 _check_qty(l["quantity"])
+            transfer_date: date | None = data.get("transfer_date")
+            today = ist_today()
+            if transfer_date is not None and transfer_date > today:
+                raise ValidationError("The transfer date cannot be in the future.")
+            now = datetime.now(UTC)
+            # A transfer of an earlier day is dated that day (noon IST), in the
+            # ledger and in the history; the audit entry keeps when it was entered.
+            backdated = transfer_date is not None and transfer_date < today
+            occurred = ist_day_start_utc(transfer_date) + timedelta(hours=12) if backdated else now
 
             transfer = ImsTransfer(
                 reference_no=new_reference("TRF"),
@@ -1483,6 +1526,7 @@ class IMSService:
                 destination_warehouse_id=dst.id,
                 notes=_clean(data.get("notes")),
                 created_by=self.actor.id if self.actor else None,
+                **({"created_at": occurred} if backdated else {}),
             )
             self.session.add(transfer)
             try:
@@ -1500,18 +1544,19 @@ class IMSService:
             members = {i: await self._product_items(items[i]) for i in ids}
             keys = [(w.id, m.id) for ms in members.values() for m in ms for w in (src, dst)]
             locked = await self._lock_balances(keys)
-            now = datetime.now(UTC)
             for l in lines:
                 for item, qty in self._draw(locked, src.id, members[l["item_id"]], l["quantity"]):
                     common = dict(
-                        item=item, reference_no=transfer.reference_no, occurred_at=now,
+                        item=item, reference_no=transfer.reference_no, occurred_at=occurred,
                         notes=transfer.notes, transfer_id=transfer.id,
                     )
                     self._move(locked[(src.id, item.id)], -qty, "transfer_out", **common)
                     self._move(locked[(dst.id, item.id)], qty, "transfer_in", **common)
             await self._audit("ims.stock_transferred", "ims_transfer", transfer.id,
                               {"reference_no": transfer.reference_no, "from": src.code,
-                               "to": dst.code, "lines": len(lines)})
+                               "to": dst.code, "lines": len(lines),
+                               "transfer_date": (transfer_date or today).isoformat(),
+                               "entered_at": now.isoformat()})
             await self.session.commit()
             return {**await self.get_transfer(transfer.id), "replayed": False}
 

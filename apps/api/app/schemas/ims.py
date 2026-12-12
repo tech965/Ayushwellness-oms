@@ -133,6 +133,8 @@ class TransferRequest(BaseModel):
     destination_warehouse_id: uuid.UUID
     lines: list[LineIn] = Field(min_length=1, max_length=100)
     notes: str | None = Field(default=None, max_length=2000)
+    # The day the stock really moved. Empty means now; never in the future.
+    transfer_date: date | None = None
 
 
 class ReturnRequest(BaseModel):
