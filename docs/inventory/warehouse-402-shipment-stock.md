@@ -451,3 +451,20 @@ recovery) -> `c3a7e9f1b5d2` (merge) -> `e5b1d7f3a9c4` (activation state) ->
 `f7a2c9e4b1d8` (courier return AWBs, one new table).
 `a1f4c7e9b3d8` is copied unchanged from `main`; its application code arrives
 with the merge of `main`.
+
+## Rollout notes: 12 Dec 2026 fixes (review before deploying)
+
+1. **Held "too close to start time" parcels.** The scan time is trusted unless it
+   looks shifted (stored more than 2 minutes after the event time), so a real
+   pickup well after the start deducts. Deploy the API and the worker together.
+2. **Distributor dispatch.** Production must be upgraded from `a9d3f5b7c1e2`
+   through `b4e8c2d6f0a3` (three new tables) to `c7f1a3e5b9d2` (one column,
+   default false). Both are additive; no stock moves and no existing row
+   changes. Preview the SQL with
+   `alembic upgrade a9d3f5b7c1e2:c7f1a3e5b9d2 --sql` (no connection is made).
+3. **Parcels the automation will not guess.** An order line with no SKU, or a SKU
+   with no approved conversion, stays held until staff confirm the contents or
+   approve the conversion. Nothing is deducted by name matching.
+4. **`AW-HM-PN-60` shows stock item `AW-HM-PN-180`.** Intended: pack sizes of one
+   product share one stock record (60 = 1 Outer, 120 = 2, 180 = 3), per the
+   approved SKU rules.
