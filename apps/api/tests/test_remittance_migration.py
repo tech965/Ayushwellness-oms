@@ -60,7 +60,13 @@ def _sqlite_friendly(module):
 
 def test_single_alembic_head_and_revision_chain():
     script = ScriptDirectory.from_config(Config(str(API_ROOT / "alembic.ini")))
-    assert script.get_heads() == ["f7a2c9e4b1d8"]  # one head: courier return AWBs
+    assert script.get_heads() == ["d8a4e2c6f1b9"]  # one head: pre-count return kind
+    assert script.get_revision("d8a4e2c6f1b9").down_revision == "c7f1a3e5b9d2"  # dispatch flag
+    assert script.get_revision("c7f1a3e5b9d2").down_revision == "b4e8c2d6f0a3"  # dispatch tables
+    assert script.get_revision("b4e8c2d6f0a3").down_revision == "a9d3f5b7c1e2"
+    # The courier return AWBs migration is still in the single chain below the head.
+    ancestors = {r.revision for r in script.walk_revisions("base", "d8a4e2c6f1b9")}
+    assert "f7a2c9e4b1d8" in ancestors
     assert script.get_revision("f7a2c9e4b1d8").down_revision == "e5b1d7f3a9c4"
     assert script.get_revision("e5b1d7f3a9c4").down_revision == "c3a7e9f1b5d2"
     # The merge of the two branches that both followed b6d8f0a2c4e6.

@@ -72,6 +72,7 @@ from app.models.enums import ShipmentStatus
 from app.models.ims import KIND_FINISHED, ImsBalance, ImsItem, ImsLedger
 from app.models.ims_shipment_stock import (
     KIND_DEDUCTION,
+    KIND_PRE_COUNT_RETURN,
     KIND_RESTORATION,
     STOCK_AWAITING_RETURN,
     STOCK_AWAITING_TRIGGER,
@@ -135,6 +136,8 @@ _LEGACY_NOT_ELIGIBLE = "created_before_activation"
 # Reason recorded on a parcel whose return was credited automatically.
 AUTO_RETURN = "auto_rto_credit"
 AUTO_RETURN_NOTE = "Automatic credit: courier reported RTO Delivered"
+PRE_COUNT_RETURN = "pre_count_return_credit"
+PRE_COUNT_NOTE = "Returned parcel that left the warehouse before the opening count"
 # A stored courier time may be up to this far after the moment it was saved
 # (clock differences) and still be read as unshifted.
 _STORAGE_TOLERANCE = timedelta(minutes=2)
@@ -768,6 +771,10 @@ class ShipmentStockService:
                 self._set(state, STOCK_DEDUCTED)
             return
 
+        if any(m.movement_kind == KIND_PRE_COUNT_RETURN for m in moved):
+            self._set(state, STOCK_RETURN_CONFIRMED, PRE_COUNT_RETURN)
+            return
+
         # Received back without a deduction (`ims_rto_receipt_service`): the
         # parcel is closed to automation for good, so a late scan cannot take
         # stock for goods that are already in the warehouse.
@@ -1397,6 +1404,188 @@ class ShipmentStockService:
                 ],
             },
         )
+
+    async def credit_pre_count_return(
+        self, shipment_id: uuid.UUID, counted_at: datetime, *, apply: bool
+    ) -> dict[str, Any]:
+        """Return of a parcel that left the warehouse BEFORE the opening stock
+        count. The count never held those goods and nothing was deducted, so the
+        courier's RTO Delivered brings real extra stock into warehouse 402: the
+        same SKUs and units the sale would have deducted, once. Anything doubtful
+        is held and reported, never guessed. With apply=False nothing is written."""
+        out: dict[str, Any] = {"shipment_id": str(shipment_id), "result": "held"}
+
+        def held(reason: str) -> dict[str, Any]:
+            out["reason"] = reason
+            return out
+
+        begin = start_at()
+        if begin is None:
+            raise ValidationError("IMS_SHIPMENT_STOCK_START_AT must be configured")
+        shipment = await self._shipment(shipment_id)
+        out["awb"] = shipment.awb
+        events = await self._events(shipment_id)
+        if not self._is_courier_shipment(shipment, events):
+            return held("not_a_courier_shipment")
+        scans = self._scans(events)
+        returned = _first(scans, ShipmentStatus.RTO_DELIVERED)
+        if returned is None or not returned.courier_timed:
+            return held("rto_time_unproven")
+        if returned.event.event_timestamp < begin:
+            return held("rto_before_start")
+        # A preview takes no lock and writes nothing, so it can run read-only.
+        state = await self._lock(shipment) if apply else await self._state(shipment.id)
+        moved = await self._movements(shipment.id)
+        if any(m.movement_kind == KIND_PRE_COUNT_RETURN for m in moved):
+            out["result"] = "already_credited"
+            return out
+        if moved:
+            return held("stock_already_moved")
+        if state is not None and (
+            state.return_confirmed_at is not None or state.manual_handled_at is not None
+        ):
+            return held("return_already_recorded")
+        left = [
+            s.event.event_timestamp
+            for s in scans
+            if s.courier_timed
+            and s.status in _LEFT_WAREHOUSE
+            and s.status != ShipmentStatus.RTO_DELIVERED  # the return is no proof of leaving
+        ]
+        if shipment.pickup_date is not None:
+            left.append(shipment.pickup_date)
+        if not left:
+            return held("no_proof_it_left_before_count")
+        out["left_at"] = _iso(min(left))
+        if min(left) >= counted_at:
+            return held("left_after_count")
+        others = await self.session.scalar(
+            select(func.count())
+            .select_from(Shipment)
+            .where(Shipment.order_id == shipment.order_id, Shipment.id != shipment.id)
+        )
+        if (
+            others
+            or await self._allocated_elsewhere(shipment.order_id, shipment.id)
+            or await self._other_parcels_on_record(shipment)
+        ):
+            return held("order_has_other_parcels")
+        items = await self._items_of_order(shipment.order_id)
+        if not items or any(not (i.sku or "").strip() or i.quantity <= 0 for i in items):
+            return held("line_without_sku")
+        skus = {i.sku.strip() for i in items}
+        rules = await self._active_rules(skus)
+        unmapped = sorted(skus - set(rules))
+        if unmapped:
+            out["skus"] = unmapped
+            return held("sku_not_approved")
+        rule_items = {
+            i.id: i
+            for i in (
+                await self.session.execute(
+                    select(ImsItem).where(
+                        ImsItem.id.in_({r.ims_item_id for rs in rules.values() for r in rs})
+                    )
+                )
+            ).scalars()
+        }
+        blocked = await inactive_keys(self.session)
+        if any(
+            not i.is_active or i.kind != KIND_FINISHED or sku_key(i.sku) in blocked
+            for i in rule_items.values()
+        ) or any(sku_key(sku) in blocked for sku in rules):
+            return held("mapped_item_inactive")
+        plan: dict[str, dict[str, Any]] = {}
+        for line in items:
+            for rule in rules[line.sku.strip()]:
+                item = rule_items[rule.ims_item_id]
+                entry = plan.setdefault(
+                    group_key(item),
+                    {"item": item, "quantity": 0, "unit": rule.count_unit, "breakdown": []},
+                )
+                if entry["unit"].casefold() != rule.count_unit.casefold():
+                    return held("conflicting_count_units")
+                units = line.quantity * rule.units_per_sale
+                entry["quantity"] += units
+                entry["breakdown"].append(
+                    {
+                        "sku": line.sku.strip(),
+                        "order_item_id": str(line.id),
+                        "sold_quantity": line.quantity,
+                        "units_per_sale": rule.units_per_sale,
+                        "units": units,
+                        "rule_id": str(rule.id),
+                    }
+                )
+        warehouse = await warehouse_402(self.session)
+        if warehouse is None:
+            return held("warehouse_402_unavailable")
+        out["products"] = [
+            {"product": k, "sku": e["item"].sku, "units": e["quantity"], "unit": e["unit"]}
+            for k, e in sorted(plan.items())
+        ]
+        out["rto_delivered_at"] = _iso(returned.event.event_timestamp)
+        if not apply:
+            out["result"] = "would_credit"
+            return out
+        locked = await self.ims._lock_balances(  # noqa: SLF001
+            (warehouse.id, e["item"].id) for e in plan.values()
+        )
+        now = datetime.now(UTC)
+        reference = new_reference("RTO")
+        for key, entry in sorted(plan.items()):
+            movement = ImsShipmentMovement(
+                id=uuid.uuid4(),
+                idempotency_key=f"{shipment.id}:{warehouse.id}:{key}:{KIND_PRE_COUNT_RETURN}",
+                movement_kind=KIND_PRE_COUNT_RETURN,
+                shipment_id=shipment.id,
+                order_id=shipment.order_id,
+                awb=shipment.awb,
+                warehouse_id=warehouse.id,
+                product_key=key,
+                ims_item_id=entry["item"].id,
+                quantity=entry["quantity"],
+                count_unit=entry["unit"],
+                sku_breakdown=entry["breakdown"],
+                trigger_event_id=returned.event.id,
+                courier_event_at=returned.event.event_timestamp,
+                actor_user_id=self.actor.id if self.actor else None,
+            )
+            self.session.add(movement)
+            await self.session.flush()  # the unique key rejects a second credit here
+            self.ims._move(  # noqa: SLF001
+                locked[(warehouse.id, entry["item"].id)],
+                entry["quantity"],
+                "shipment_return_in",
+                item=entry["item"],
+                reference_no=reference,
+                occurred_at=now,
+                notes=self._note("RTO Delivered (parcel left before the opening count)", shipment),
+                shipment_movement_id=movement.id,
+            )
+        state.rto_delivered_at = returned.event.event_timestamp
+        state.return_confirmed_by = None
+        state.return_confirmed_at = now
+        state.return_notes = PRE_COUNT_NOTE
+        self._set(state, STOCK_RETURN_CONFIRMED, PRE_COUNT_RETURN)
+        await self.audit.record(
+            user=self.actor,
+            action="ims.shipment_pre_count_return_credited",
+            entity_type="shipment",
+            entity_id=str(shipment.id),
+            new_value={
+                "reference_no": reference,
+                "awb": shipment.awb,
+                "warehouse_id": str(warehouse.id),
+                "left_at": out["left_at"],
+                "counted_at": counted_at.isoformat(),
+                "rto_delivered_at": out["rto_delivered_at"],
+                "products": out["products"],
+            },
+        )
+        out["result"] = "credited"
+        out["reference_no"] = reference
+        return out
 
     async def confirm_return(
         self,

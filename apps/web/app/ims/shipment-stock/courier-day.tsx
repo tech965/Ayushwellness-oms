@@ -26,6 +26,7 @@ const STOCK_TEXT: Record<CourierDayRow["stock_status"], string> = {
   deducted: "Stock deducted",
   rto_awaiting_receipt: "Deducted · RTO awaiting receipt",
   rto_added: "Deducted · RTO added back",
+  rto_added_before_count: "Left before the count · RTO added",
   rto_received_nothing_sellable: "Deducted · RTO received, nothing sellable",
   rto_received_without_deduction: "RTO received (never deducted)",
   not_deducted: "Not deducted",
@@ -195,10 +196,21 @@ function DayTotals({ s }: { s: NonNullable<CourierDay["summary"]> }) {
 /** Shipments (IST day, default today) with a Picked Up or RTO Delivered
  * scan, one row per AWB. Any earlier day can be picked. The courier status is
  * shown as it is; the stock columns are the movements actually recorded. */
-export function CourierDayShipments({ status }: { status?: "picked_up" | "rto_delivered" }) {
+export function CourierDayShipments({
+  status,
+  day: dayProp,
+  onDayChange,
+}: {
+  status?: "picked_up" | "rto_delivered"
+  /** The parent can own the day so it stays the same when the view changes. */
+  day?: string
+  onDayChange?: (day: string) => void
+}) {
   const automationOn = useActivation().data?.controls?.warehouse_402_stock
   const today = istDateKey(new Date())
-  const [day, setDay] = React.useState(today)
+  const [ownDay, setOwnDay] = React.useState(today)
+  const day = dayProp ?? ownDay
+  const setDay = onDayChange ?? setOwnDay
   const [search, setSearch] = React.useState("")
   const [page, setPage] = React.useState(1)
   const [pageSize, setPageSize] = React.useState(25)

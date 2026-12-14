@@ -14,7 +14,7 @@ from app.services.shiprocket_webhook_service import ShiprocketWebhookService
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from tests.ims_shipment_stock_helpers import World, activate, courier_time
+from tests.ims_shipment_stock_helpers import World, activate, courier_time, hold_automatic_rto
 
 HOOK = "/api/v1/webhooks/shiprocket/tracking"
 SHIP = "/api/v1/ims/shipment-stock"
@@ -23,6 +23,7 @@ SECRET = "test-secret"
 
 async def _setup(db: AsyncSession, monkeypatch) -> World:
     activate(monkeypatch)
+    hold_automatic_rto(monkeypatch)
     monkeypatch.setattr(settings, "SHIPROCKET_WEBHOOK_SECRET", SECRET)
     db.add(
         Integration(

@@ -38,6 +38,7 @@ from app.models.ims import KIND_FINISHED, ImsBalance, ImsItem, ImsLedger
 from app.models.ims_rto import ImsRtoReceipt
 from app.models.ims_shipment_stock import (
     KIND_DEDUCTION,
+    KIND_PRE_COUNT_RETURN,
     KIND_RESTORATION,
     STOCK_AWAITING_RETURN,
     STOCK_BLOCKED,
@@ -469,7 +470,7 @@ async def _rows(session: AsyncSession, day: date, ids: list[uuid.UUID]) -> list[
         else set()
     )
     moved: dict[uuid.UUID, dict[str, list[dict[str, Any]]]] = defaultdict(
-        lambda: {KIND_DEDUCTION: [], KIND_RESTORATION: []}
+        lambda: {KIND_DEDUCTION: [], KIND_RESTORATION: [], KIND_PRE_COUNT_RETURN: []}
     )
     for movement, item in (
         await session.execute(
@@ -515,10 +516,12 @@ async def _rows(session: AsyncSession, day: date, ids: list[uuid.UUID]) -> list[
         scan = scans.get(sid, {})
         state = states.get(sid)
         deducted = moved[sid][KIND_DEDUCTION]
-        added = moved[sid][KIND_RESTORATION]
+        added = moved[sid][KIND_RESTORATION] + moved[sid][KIND_PRE_COUNT_RETURN]
         order_lines = lines.get(shipment.order_id, [])
         if deducted and added:
             stock_status = "rto_added"
+        elif added:
+            stock_status = "rto_added_before_count"
         elif deducted and state is not None and state.return_confirmed_at is not None:
             stock_status = "rto_received_nothing_sellable"
         elif deducted and state is not None and state.status == STOCK_AWAITING_RETURN:

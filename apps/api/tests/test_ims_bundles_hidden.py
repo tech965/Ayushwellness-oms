@@ -101,14 +101,14 @@ async def test_bundles_are_hidden_everywhere_and_numbers_agree(
 
     overview = (await mgr.get("/api/v1/ims/stock?page_size=200")).json()["data"]
     totals = {row["name"]: row["total"] for row in overview["items"]}
-    assert totals[NORMAL[1]] == 30
+    assert totals["Sleep Gummies (30)"] == 30
     assert not [n for n in totals if mentions_bundle(n)], totals
 
     picker = (await mgr.get("/api/v1/ims/catalog/variants")).json()["data"]["items"]
     assert not [c for c in picker if mentions_bundle(c["label"])]
 
     history = (await mgr.get("/api/v1/ims/ledger?page_size=100")).json()["data"]["items"]
-    assert {h["item"]["name"] for h in history} == {NORMAL[1]}
+    assert {h["item"]["name"] for h in history} == {"Sleep Gummies (30)"}
     assert sorted((h["movement_type"], h["quantity_delta"]) for h in history) == [
         ("adjustment_out", -20),
         ("inward", 50),
@@ -116,7 +116,7 @@ async def test_bundles_are_hidden_everywhere_and_numbers_agree(
 
     summary = (await mgr.get("/api/v1/ims/ledger/item-summary")).json()["data"]["items"]
     assert [(r["item"]["name"], r["inward"], r["outward"], r["closing"]) for r in summary] == [
-        (NORMAL[1], 50, 20, 30)
+        ("Sleep Gummies (30)", 50, 20, 30)
     ]
     assert not mentions_bundle(json.dumps((await mgr.get("/api/v1/ims/ledger/summary")).json()))
 

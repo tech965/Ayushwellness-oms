@@ -21,7 +21,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from tests.conftest import _engine
-from tests.ims_shipment_stock_helpers import World, activate, courier_time
+from tests.ims_shipment_stock_helpers import World, activate, courier_time, hold_automatic_rto
 
 pytestmark = [
     pytest.mark.asyncio,
@@ -194,7 +194,8 @@ async def test_simultaneous_sweeps_deduct_each_shipment_once(world: World):
     assert await _count(world.db, ImsShipmentMovement) == 4
 
 
-async def test_simultaneous_return_confirmations_restore_once(world: World):
+async def test_simultaneous_return_confirmations_restore_once(world: World, monkeypatch):
+    hold_automatic_rto(monkeypatch)  # a held return: staff record it, and only once
     shipment_id, awb = await world.parcel(quantity=9)
     await world.travel(awb, "PICKED UP", OFD, "RTO DELIVERED")
     [movement] = await world.movements(shipment_id)
@@ -237,3 +238,33 @@ async def test_sibling_awbs_cannot_both_claim_the_whole_order(world: World, roun
     results = await _together(*[claim(s) for s in siblings])
 
     assert sorted(isinstance(r, ConflictError) for r in results) == [False, True], results
+
+
+async def test_simultaneous_rto_delivered_webhooks_credit_once(world: World):
+    shipment_id, awb = await world.parcel(quantity=9)
+    await world.travel(awb, "PICKED UP", OFD)
+    assert await world.balance("SKU-A") == 91
+
+    results = await _together(*[_deliver(awb, "RTO DELIVERED", 90 + i) for i in range(8)])
+
+    assert not [r for r in results if isinstance(r, Exception)], results
+    assert await world.balance("SKU-A") == 100  # the 9 deducted units, once
+    assert len(await world.movements(shipment_id, "restoration")) == 1
+    assert await _count(world.db, ImsLedger, ImsLedger.movement_type == "shipment_return_in") == 1
+    assert await world.status(shipment_id) == ("return_confirmed", "auto_rto_credit")
+    await _assert_ledger_matches_balances(world.db)
+
+
+async def test_rto_delivered_racing_reconciles_and_sweeps_credits_once(world: World):
+    shipment_id, awb = await world.parcel(quantity=5)
+    await world.travel(awb, "PICKED UP", OFD)
+
+    jobs = [_deliver(awb, "RTO DELIVERED", 90), _deliver(awb, "RTO DELIVERED", 91)]
+    jobs += [_reconcile(shipment_id) for _ in range(4)] + [sweep(_Session) for _ in range(2)]
+    results = await _together(*jobs)
+
+    assert not [r for r in results if isinstance(r, Exception)], results
+    assert await world.balance("SKU-A") == 100
+    assert await world.balance("SKU-A", world.w251) == 50
+    assert len(await world.movements(shipment_id, "restoration")) == 1
+    await _assert_ledger_matches_balances(world.db)

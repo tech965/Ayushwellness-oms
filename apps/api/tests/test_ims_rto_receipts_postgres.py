@@ -26,7 +26,7 @@ from app.services.nimbuspost_webhook_service import NimbusPostWebhookService
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from tests.conftest import _engine
-from tests.ims_shipment_stock_helpers import World, activate
+from tests.ims_shipment_stock_helpers import World, activate, hold_automatic_rto
 from tests.test_ims_rto_receipts import receipt_lines, returned_parcel, twin
 from tests.test_ims_shipment_stock_nimbuspost import nimbus_parcel, payload, send
 from tests.test_ims_shipment_stock_postgres import (
@@ -52,6 +52,7 @@ _Session = async_sessionmaker(bind=_engine, expire_on_commit=False, autoflush=Fa
 @pytest.fixture(autouse=True)
 def _active(monkeypatch):
     activate(monkeypatch)
+    hold_automatic_rto(monkeypatch)
 
 
 @pytest.fixture

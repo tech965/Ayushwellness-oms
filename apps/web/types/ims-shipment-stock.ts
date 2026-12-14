@@ -278,6 +278,7 @@ export type CourierDayStockStatus =
   | "deducted"
   | "rto_awaiting_receipt"
   | "rto_added"
+  | "rto_added_before_count"
   | "rto_received_nothing_sellable"
   | "rto_received_without_deduction"
   | "not_deducted"

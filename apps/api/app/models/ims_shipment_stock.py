@@ -62,6 +62,9 @@ STOCK_STATUSES = (
 
 KIND_DEDUCTION = "deduction"
 KIND_RESTORATION = "restoration"
+# Stock that came back from a parcel dispatched BEFORE the opening count: the
+# count never held it and nothing was deducted, so there is no deduction to restore.
+KIND_PRE_COUNT_RETURN = "pre_count_return"
 
 
 class ImsSkuUnitRule(Base, UUIDPrimaryKeyMixin):
@@ -196,7 +199,8 @@ class ImsShipmentMovement(Base, UUIDPrimaryKeyMixin):
         ),
         CheckConstraint("quantity > 0", name="ck_ims_shipment_movements_qty"),
         CheckConstraint(
-            f"movement_kind IN ('{KIND_DEDUCTION}', '{KIND_RESTORATION}')",
+            f"movement_kind IN ('{KIND_DEDUCTION}', '{KIND_RESTORATION}', "
+            f"'{KIND_PRE_COUNT_RETURN}')",
             name="ck_ims_shipment_movements_kind",
         ),
         CheckConstraint(

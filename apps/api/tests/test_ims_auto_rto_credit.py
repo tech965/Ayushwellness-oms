@@ -233,3 +233,69 @@ async def test_automatic_credits_are_listed_for_reports_and_audited(world: World
         )
         == 1
     )
+
+
+# ---------------------------------------------------------------- NimbusPost
+async def test_nimbuspost_rto_delivered_credits_the_deduction_once_with_no_staff(
+    world: World,
+):
+    from tests.test_ims_shipment_stock_nimbuspost import nimbus_parcel, send, travel
+
+    shipment_id, awb, _ = await nimbus_parcel(world, ("SKU-A", 4))  # 12 units
+    await travel(world, awb, "PKD", "OFD")
+    assert await world.balance("SKU-A") == 88
+    for hours, code in enumerate(("RT", "RT-IT", "RT-OFD", "RT-UD"), start=60):
+        await send(world.db, awb, code, hours)  # return journey: nothing yet
+        assert await world.balance("SKU-A") == 88, code
+
+    await send(world.db, awb, "RT-DL", 90)
+
+    assert await world.status(shipment_id) == ("return_confirmed", "auto_rto_credit")
+    assert await world.balance("SKU-A") == 100
+    [restoration] = await world.movements(shipment_id, "restoration")
+    assert (restoration.quantity, restoration.warehouse_id) == (12, world.w402)
+    assert restoration.actor_user_id is None
+    assert await world.balance("SKU-A", world.w251) == 50
+
+    for hours in (91, 92):  # repeated RT-DL, retries and sweeps
+        await send(world.db, awb, "RT-DL", hours)
+    await sweep(_TestSessionLocal)
+    await sweep(_TestSessionLocal)
+    assert await world.balance("SKU-A") == 100
+    assert len(await world.movements(shipment_id, "restoration")) == 1
+    assert await world.shipment_ledger_rows() == 2
+
+
+async def test_nimbuspost_return_without_a_deduction_credits_nothing(world: World):
+    from tests.test_ims_shipment_stock_nimbuspost import nimbus_parcel, send
+
+    shipment_id, awb, _ = await nimbus_parcel(world, ("SKU-A", 2))
+    await send(world.db, awb, "RT-DL", 90)  # never picked up, never deducted
+    assert await world.balance("SKU-A") == 100
+    assert await world.movements(shipment_id) == []
+    assert await world.movements(shipment_id, "restoration") == []
+    assert await world.shipment_ledger_rows() == 0
+
+
+async def test_nimbuspost_split_order_returns_only_the_returned_parcels_units(world: World):
+    from app.models.shipment import Shipment
+
+    from tests.test_ims_shipment_stock_nimbuspost import send, travel
+
+    order_id, rows = await world.order(("SKU-A", 5))
+    awbs = []
+    for quantity in (2, 3):
+        awb = f"NP{order_id.hex[:6].upper()}{quantity}"
+        shipment = Shipment(order_id=order_id, awb=awb, source_system="nimbuspost", external_id=awb)
+        world.db.add(shipment)
+        await world.db.commit()
+        await world.confirm(shipment.id, {rows["SKU-A"]: quantity})
+        awbs.append((shipment.id, awb))
+    for _, awb in awbs:
+        await travel(world, awb, "PKD", "OFD")
+    assert await world.balance("SKU-A") == 100 - 15
+
+    await send(world.db, awbs[0][1], "RT-DL", 90)
+
+    assert await world.balance("SKU-A") == 100 - 9  # only the first parcel's 6 units
+    assert await world.status(awbs[1][0]) == ("deducted", None)

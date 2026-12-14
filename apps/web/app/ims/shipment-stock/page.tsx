@@ -43,6 +43,7 @@ import {
   useSkuRules,
 } from "@/services/ims-shipment-stock"
 import { ActivityTab } from "./activity"
+import { istDateKey } from "@/lib/ist-date"
 import { CourierDayShipments } from "./courier-day"
 import { InventoryHistory } from "./inventory-history"
 import { SummaryBox } from "./overview"
@@ -847,6 +848,8 @@ const HISTORY_VIEWS = [
  * stock), Warehouse 402 balances, or every stock movement actually recorded. */
 function HistoryViews() {
   const [view, setView] = React.useState("today")
+  // One selected day for all three courier views, so switching view keeps it.
+  const [day, setDay] = React.useState(() => istDateKey(new Date()))
   return (
     <div className="space-y-4">
       <div role="radiogroup" aria-label="History view" className="flex flex-wrap gap-2">
@@ -870,6 +873,8 @@ function HistoryViews() {
       ) : (
         <CourierDayShipments
           key={view}
+          day={day}
+          onDayChange={setDay}
           status={view === "today" ? undefined : (view as "picked_up" | "rto_delivered")}
         />
       )}

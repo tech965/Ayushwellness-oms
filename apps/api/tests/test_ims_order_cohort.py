@@ -214,7 +214,7 @@ async def test_a_multi_sku_order_is_counted_once_with_every_line_converted(db_se
     assert rep["orders_total"] == 1 and rep["statuses"][oc.DELIVERED] == 1
     assert product(rep, "Paan Flavour")[oc.DELIVERED] == 4  # 2 x AW-HM-PN-120 = 4 Outer
     assert product(rep, "Brain Fuel Capsules")[oc.DELIVERED] == 9  # 3 x AW-BF-CP-90
-    assert product(rep, "Sleep Gummies")[oc.DELIVERED] == 8  # 4 x AW-SG-GM-60
+    assert product(rep, "Sleep Gummies (30)")[oc.DELIVERED] == 8  # 4 x AW-SG-GM-60
     units = rep["unit_totals"]
     assert (units["Outer"]["ordered"], units["Bottle"]["ordered"], units["Jar"]["ordered"]) == (
         4,
@@ -259,12 +259,12 @@ async def test_beauty_gummies_60_pack_is_two_jars_never_four(db_session):
     assert one(rep, "B2")["lines"][0]["ordered_units"] == 6
 
 
-async def test_the_conversion_table_is_the_verified_one_and_all_15_products_always_appear(
+async def test_the_conversion_table_is_the_verified_one_and_all_16_products_always_appear(
     db_session,
 ):
     rep = await report(db_session)  # an empty month
     listed = [p["name"] for c in rep["categories"] for p in c["products"]]
-    assert listed == [p.name for p in PRODUCTS] and len(listed) == 15
+    assert listed == [p.name for p in PRODUCTS] and len(listed) == 16
     assert all(p["ordered"] == 0 for c in rep["categories"] for p in c["products"])
     assert [c["category"] for c in rep["categories"]] == [
         "Herbal Masala",
@@ -709,7 +709,7 @@ async def test_excel_has_six_sheets_and_matches_the_report(db_session):
         assert summary[f"Ordered quantity ({unit})"] == rep["unit_totals"][unit]["ordered"]
 
     prod = list(book["Product-wise Quantities"].iter_rows(min_row=2, values_only=True))
-    assert len(prod) == 15
+    assert len(prod) == 16
     for row in prod:
         p = product(rep, row[1])
         assert (row[2], row[3], row[4]) == (p["unit"], p["ordered"], p[oc.DELIVERED])
